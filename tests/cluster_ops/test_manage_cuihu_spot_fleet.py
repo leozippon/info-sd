@@ -67,6 +67,8 @@ def test_list_filters_pool_and_pages(monkeypatch):
 
     def api(endpoint, payload):
         requests.append((endpoint, payload))
+        if payload["status_list"] == [fleet.UNSCHEDULABLE]:
+            return dict(job_info_list=[], result_total=-1)
         items = [dict(job(2, 10003, i), job_name="infosd-test") for i in range(100)]
         if payload["offset"]:
             items = [dict(job(1, 10003, 1), job_name="infosd-test", pool_id="other"),
@@ -75,7 +77,7 @@ def test_list_filters_pool_and_pages(monkeypatch):
 
     monkeypatch.setattr(client, "api", api)
     assert len(list(client.jobs("infosd-"))) == 100
-    assert [req["offset"] for _, req in requests] == [0, 100]
+    assert [req["offset"] for _, req in requests] == [0, 100, 0]
     assert all(req["pool_id_list"] == [fleet.POOL] for _, req in requests)
 
 

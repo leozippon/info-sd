@@ -70,28 +70,28 @@ class Cuihu:
         return json.loads(self.request("api", endpoint, json.dumps(payload)))["data"]
 
     def jobs(self, prefix):
-        offset = 0
         seen = set()
-        while True:
-            data = self.api("job/list", dict(pool_id_list=[POOL], limit=100, offset=offset,
-                                            order_by=["-job.created_at"],
-                                            status_list=sorted(ACTIVE | STOPPING | {UNSCHEDULABLE})))
-            batch = data["job_info_list"] or []
-            fresh = 0
-            for job in batch:
-                ident = job["job_id"]
-                if ident not in seen:
-                    seen.add(ident)
-                    fresh += 1
-                    if (job.get("pool_id") == POOL and job.get("resource_type") == 1
-                            and job.get("job_name", "").startswith(prefix)):
-                        yield job
-            offset += len(batch)
-            total = data.get("result_total")
-            if len(batch) < 100 or (isinstance(total, int) and total >= 0 and offset >= total):
-                break
-            if not fresh:
-                raise ValueError("Cuihu job pagination repeated a page")
+        # Query live jobs separately from recent unschedulable entries so thousands
+        # of historical unschedulable pool records never trigger endless pagination.
+        for statuses, max_pages in ((sorted(ACTIVE | STOPPING), 20), ([UNSCHEDULABLE], 1)):
+            offset = 0
+            for _ in range(max_pages):
+                data = self.api("job/list", dict(pool_id_list=[POOL], limit=100, offset=offset,
+                                                order_by=["-job.created_at"], status_list=statuses))
+                batch = data["job_info_list"] or []
+                fresh = 0
+                for job in batch:
+                    ident = job["job_id"]
+                    if ident not in seen:
+                        seen.add(ident)
+                        fresh += 1
+                        if (job.get("pool_id") == POOL and job.get("resource_type") == 1
+                                and job.get("job_name", "").startswith(prefix)):
+                            yield job
+                offset += len(batch)
+                total = data.get("result_total")
+                if len(batch) < 100 or (isinstance(total, int) and total >= 0 and offset >= total) or not fresh:
+                    break
 
     def submit(self, name, count, command, *, environment=None):
         env = checked_environment(environment or {})
