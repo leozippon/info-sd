@@ -21,6 +21,7 @@ $$
 | :--- | :--- |
 | `src/infosd/core/` | Canonical `InfoSD` symbol contract (`notation.py`), single-source `MuonWithAdamW` optimizer (`optimizers.py`), Foldseek `3Di` and $SE(3)$ backbone geometry (`fold_geometry.py`, `pdb_utils.py`), atomic SHA-256 receipt I/O (`io.py`), amino-acid alphabet (`amino_acids.py`), and numerical precision policy (`precision_policy.py`) |
 | `src/infosd/closed_loop/` | Closed-loop theoretical verification ([foundational-plm-theory.md](foundational-plm-theory.md), Chapters 6–7): strictly proportional Transformer ladder (`d = 32L`, `L = 1..20`, discrete `3Di`, sequence, and $SE(3)$ conditioning plus heterogeneous heads), block-step and 7-pass disjoint-mask Prequential MDL estimators, clustered/cluster-free/pruning/conditional demand solvers, random-pool $c_{\infty,q}$ calibration, and $\eta$-aligned training dynamics with multi-task probes |
+| `src/infosd/capacity_scaling/` | Matched parameter ladders, three-way cross-fitted likelihood evaluation, saturation bounds, clustered scaling fits and blind predictions |
 | `src/infosd/synthetic_pool/` | Exact block-tree synthetic Hamiltonian pools (`100M`-token and tunable motif-sharing $\alpha \in \{0.5, 0.7, 1.0\}$ pools), exact analytical `AR` and `MLM-15%` Bayes entropies, paired $(S, X)$ ground-truth demand, zero-leakage and statistical prequential baseline diagnostics |
 | `src/infosd/architectures/` | Controlled architecture mechanisms across dense, depth-looped, depth-selective `AttnRes` / `mHC` residual routing, and sparse `MoE` capacity expansion |
 | `src/infosd/supply_demand/` | Variable-length `NaturalBundle` corpus packing, fold-disjoint split verification, three-tier holdout and downstream `MegaScale` / `ProteinGym` / contact evaluators, distributed lease coordination, and live heartbeat watchdogs |
@@ -44,3 +45,18 @@ $$
    - Supply–demand alignment (`run_alignment_dynamics.py` and `analyze_closed_loop.py`) locks pre-registered $P^* = K_{\mathrm{reuse}} / c$ (using $K_{\mathrm{reuse}}(S \mid X)$ directly for structure-conditioned groups) and evaluates proportional grids $L \in \{1..16\}$ across $E \in \{0, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 40, 80, 150\}$ on three-tier calibrated losses, capacity decomposition, zero-shot `MegaScale` and `ProteinGym` mutation ranking, unseen-fold burial $R^2$ and contact probes, and low-temperature generation reproduction rate.
 2. **Full-Corpus Pretraining and Downstream Adaptation (`scripts/panmodal_arena/`, `scripts/epistasis_specialization/`)**:
    - Scales the verified sizing and calibration principles to multi-node document-packed pretraining over the sealed dual-track megacorpus, asynchronous 4-GPU milestone evaluation, and branch-budgeted mid-training specialization for multi-mutant epistasis and enzyme engineering.
+
+## Clustered capacity scaling
+
+The [focused dense MLM study](../configs/capacity_scaling/p0_dense_2d_study.json) varies the family count $M$ and sequences per family $n$. It fits a separate clustered law for each planted synthetic exponent. The natural fit uses the new breadth and depth cohorts. The older $n=32$ sweep and depth series are references. Blind predictions use only the target cluster counts. Regret compares calibrated homolog loss at the predicted scale, interpolated in log parameter count, with the best calibrated rung in bits/res. Predictions outside the measured ladder have no regret estimate.
+
+Run these commands from the project root on shared storage with the frozen wide synthetic pools, their analytical summary, and the natural source archives available.
+
+```sh
+python scripts/capacity_scaling/stage_p0_2d_datasets.py
+python scripts/capacity_scaling/build_p0_manifest.py
+```
+
+Each synthetic cell uses a family and depth prefix of the frozen wide pool extended with equilibrium draws from its Hamiltonian. The first 96 sequences per family are preserved. All cells for a given exponent share the same three homolog and three unseen-fold splits. Staging reuses analytical demand cells from the wide pool’s summary and computes missing cells from its frozen Hamiltonian. It writes the resulting table to the synthetic grid and the project’s synthetic controls directory. The reported Bayes gain range measures variation across planted exponents.
+
+Use `results/capacity_scaling/manifests/p0_dense_mlm.json` with the [Spot queue](../scripts/capacity_scaling/run_spot_queue.py). A nonempty `planned_tokens` map identifies an offline manifest. Rebuild it after staging to use measured sequence lengths. Run `python scripts/capacity_scaling/analyze_p0_2d_scaling.py` to write `results/capacity_scaling/p0_dense_2d_summary.json`. The summary lists missing analytical cells and ladders. Only accepted scales with bootstrap uncertainty enter the weighted fits. Isotonic crossings and one-sided bounds remain diagnostics.

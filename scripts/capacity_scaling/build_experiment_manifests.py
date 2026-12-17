@@ -39,6 +39,30 @@ def _variants(config, spec, name, wave):
             yield f"{name}_{key}", "secondary", options, ("mlm_15",), _rungs(spec, "secondary_")
 
 
+def make_task(
+    config, dataset, role, arch, obj, rung, options, train, homolog, folds, random_pool, d, large
+):
+    """Keep trainer inputs and resumable output paths identical across studies."""
+    stem = Path(dataset) / arch / obj / rung
+    return dict(
+        dataset=dataset,
+        role=role,
+        arch=arch,
+        objective=obj,
+        rung=rung,
+        model=options,
+        compile=True,
+        early_stop=True,
+        train_path=str(train),
+        holdout_H_paths=homolog,
+        holdout_F_paths=folds,
+        is_random_pool=random_pool,
+        gpus_per_task=large if d >= 15000000 and rung >= "r11" else 1,
+        output_path=str((Path(config["output_root"]) / stem).with_suffix(".json")),
+        checkpoint_path=str((Path(config["checkpoint_root"]) / stem).with_suffix(".pt")),
+    )
+
+
 def build_manifest(config, wave, *, large_task_gpus=None):
     large = config["large_task_gpus"] if large_task_gpus is None else large_task_gpus
     if wave not in WAVES or large < 1:
@@ -55,24 +79,22 @@ def build_manifest(config, wave, *, large_task_gpus=None):
             d = spec.get("D", 0)
             for dataset, role, options, objectives, rungs in _variants(config, spec, name, wave):
                 for arch, obj, rung in itertools.product(ARCH_NAMES, objectives, rungs):
-                    stem = Path(dataset) / arch / obj / rung
-                    task = dict(
-                        dataset=dataset,
-                        role=role,
-                        arch=arch,
-                        objective=obj,
-                        rung=rung,
-                        model=options,
-                        compile=True,
-                        early_stop=True,
-                        train_path=str(train),
-                        holdout_H_paths=homolog,
-                        holdout_F_paths=folds,
-                        is_random_pool=spec.get("is_random_pool", False),
-                        gpus_per_task=large if d >= 15000000 and rung >= "r11" else 1,
-                        output_path=str((Path(config["output_root"]) / stem).with_suffix(".json")),
-                        checkpoint_path=str((Path(config["checkpoint_root"]) / stem).with_suffix(".pt")),
+                    task = make_task(
+                        config,
+                        dataset,
+                        role,
+                        arch,
+                        obj,
+                        rung,
+                        options,
+                        train,
+                        homolog,
+                        folds,
+                        spec.get("is_random_pool", False),
+                        d,
+                        large,
                     )
+                    stem = task["output_path"]
                     if tasks.setdefault(stem, task) != task:
                         raise ValueError(f"Conflicting tasks for {stem}")
     return dict(wave=wave, tasks=list(tasks.values()))

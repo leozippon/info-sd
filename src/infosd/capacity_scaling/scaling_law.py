@@ -7,6 +7,7 @@ import math
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.special import expit
+from scipy.stats import spearmanr
 
 from .data import H_0
 
@@ -61,8 +62,10 @@ def _log_scale(params, eps):
 def _tail_gate(x, y, weights):
     iso = _pav(y, weights)
     gain = H_0 - iso
-    if gain[-1] - gain[0] < 0.03:
+    if gain[-1] < 0.03:
         return "refused_no_signal"
+    if gain[-1] - gain[0] < 0.02:
+        return "saturated_below_grid"
     span = np.flatnonzero(x[-1] - x >= math.log(2) - 1e-12)
     if not len(span):
         return "refused_unsaturated"
@@ -86,7 +89,12 @@ def _fit_curve(x, y, sigma, initial=None):
         return np.column_stack((np.ones_like(x), tau * sp, b * p, b * (sp - p * u))) / sigma[:, None]
 
     grid_starts = [
-        (np.clip(y[-1], 0.01, H_0), np.clip((y[0] - y[-1]) / max(center - x[0], 1e-3), 0.001, 4.0), center, tau)
+        (
+            np.clip(y[-1], 0.01, H_0),
+            np.clip((y[0] - y[-1]) / max(center - x[0], 1e-3), 0.001, 4.0),
+            center,
+            tau,
+        )
         for center in np.quantile(x, [0.3, 0.6, 0.85])
         for tau in (0.35, 1.5)
     ]
@@ -94,7 +102,9 @@ def _fit_curve(x, y, sigma, initial=None):
         first = least_squares(residual, initial, jac=jacobian, method="trf", bounds=bounds)
         if first.success and not _pinned(first, bounds, indices=(0, 1, 2)):
             return "ok", first.x
-    fits = (least_squares(residual, start, jac=jacobian, method="trf", bounds=bounds) for start in grid_starts)
+    fits = (
+        least_squares(residual, start, jac=jacobian, method="trf", bounds=bounds) for start in grid_starts
+    )
     best = min((f for f in fits if f.success), key=lambda f: f.cost, default=None)
     if best is None:
         return "refused_fit_failed", None
@@ -111,6 +121,9 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         n_rungs=len(rows),
         P_sat=None,
         P_sat_lower_bound=None,
+        P_sat_upper_bound=None,
+        delta_h_reuse_max=None,
+        delta_h_cluster_at_max=None,
         L_inf=None,
         b=None,
         x_0=None,
@@ -124,7 +137,7 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         regret=None,
         rho_cluster=None,
     )
-    result["P_iso_0.01"] = None
+    result.update({"P_iso_0.01": None, "P_iso_0.02": None})
     result.update({f"P_sat_{eps}": None for eps in EPSILONS})
     if len(rows) < max(4, min_rungs):
         return dict(result, status="refused_insufficient_rungs")
@@ -143,8 +156,15 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
     weights = 1 / sigma**2
     iso = _pav(y_raw, weights)
     gate = _tail_gate(x, y_raw, weights)
-    if gate:
+    if gate in ("refused_no_signal", "refused_unsaturated"):
         return dict(result, status=gate, P_sat_lower_bound=top if gate == "refused_unsaturated" else None)
+    for eps in (0.01, 0.02):
+        result[f"P_iso_{eps}"] = math.exp(np.interp(-iso[-1] - eps, -iso, x))
+    result["delta_h_reuse_max"] = float(H_0 - iso[-1])
+    result["delta_h_cluster_at_max"] = float(rows[-1]["L_F_cal"] - iso[-1])
+    if gate == "saturated_below_grid":
+        result["P_iso_0.01"] = rows[0]["P_total"]
+        return dict(result, status=gate, P_sat_upper_bound=rows[0]["P_total"])
     status, params = _fit_curve(x, iso, sigma)
     if status != "ok":
         return dict(result, status=status)
@@ -158,7 +178,9 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         above_ladder = 0
         for _ in range(bootstrap_draws):
             sample = fitted + (iso - fitted) * rng.choice([-1.0, 1.0], len(iso)) + rng.normal(0.0, se)
-            if _tail_gate(x, sample, weights):
+            draw_gate = _tail_gate(x, sample, weights)
+            if draw_gate:
+                above_ladder += int(draw_gate == "refused_unsaturated")
                 continue
             status, draw = _fit_curve(x, sample, sigma, params)
             if status == "ok":
@@ -167,21 +189,19 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
                 # interval when the overall censoring gate permits inference.
                 above_ladder += int(value > x[-1])
                 logs.append(value)
-        result["censored_fraction"] = (bootstrap_draws - len(logs) + above_ladder) / bootstrap_draws
-        if result["censored_fraction"] > 0.1:
+        result["censored_fraction"] = above_ladder / bootstrap_draws
+        if result["censored_fraction"] > 0.25:
             return dict(result, status="refused_bootstrap_censored", P_sat_lower_bound=top)
+        if len(logs) < max(20, int(0.4 * bootstrap_draws)):
+            return dict(result, status="refused_insufficient_bootstrap")
         result["ci_lo"], result["ci_hi"] = np.exp(np.quantile(logs, [0.025, 0.975])).tolist()
-        if len(logs) > 1:
-            q84, q16 = np.quantile(logs, [0.84134475, 0.15865525])
-            result["se_ln_p_sat"] = float(max(1e-6, 0.5 * (q84 - q16)))
-        else:
-            result["se_ln_p_sat"] = None
+        q84, q16 = np.quantile(logs, [0.84134475, 0.15865525])
+        result["se_ln_p_sat"] = float(max(1e-6, 0.5 * (q84 - q16)))
     level, b, center, tau = params.tolist()
-    ln_iso = np.interp(-iso[-1] - 0.01, -iso, x)
+    ln_iso = math.log(result["P_iso_0.01"])
     regret = y_raw - level
     for eps in EPSILONS:
         result[f"P_sat_{eps}"] = math.exp(_log_scale(params, eps))
-    result["P_iso_0.01"] = math.exp(ln_iso)
     return dict(
         result,
         status="ok",
@@ -239,8 +259,8 @@ def _fit_law(items, form):
         "P_global": (1e-3, 1e12),
         "A_coeff": (1e-8, 1e12),
         "B": (1e-12, 1e12),
-        "alpha": (0.02, 1.05),
-        "beta": (0.02, 1.05),
+        "alpha": (0.02, 1.25),
+        "beta": (0.02, 1.25),
         "gamma": (0.02, 8.0),
         "n_half": (1.001, 1e6),
         "kappa": (0.001, 1e4),
@@ -277,12 +297,18 @@ def _fit_law(items, form):
     if np.linalg.matrix_rank(fit.jac) < len(names):
         return dict(empty, status="refused_unidentified")
     params = unpack(fit.x)
+    predictions = [_prediction(params, form, data) for data in inputs]
+    uncertainty = {}
+    if "alpha" in params:
+        uncertainty = _alpha_stats(params["alpha"], fit, names.index("alpha"))
     return dict(
+        **uncertainty,
+        r2_log=_r2(y, np.log(predictions), sigma),
         status="ok",
         saturation_form=form,
         parameters=params,
         **params,
-        predictions=[_prediction(params, form, data) for data in inputs],
+        predictions=predictions,
         weighted_log_error=2 * float(fit.cost),
     )
 
@@ -324,3 +350,207 @@ def evaluate_regret_bracket(rung_records, p_hat, *, L_inf=None):
             )
         )
     return bracket
+
+
+def _r2(y, fitted, sigma):
+    total = np.sum(((y - np.average(y, weights=sigma**-2)) / sigma) ** 2)
+    return float(1 - np.sum(((y - fitted) / sigma) ** 2) / total) if total > 0 else None
+
+
+def _parameter_se(jac, residuals, index):
+    # Absolute input SEs set a lower bound. Inflate for excess residual variance.
+    dof = len(residuals) - jac.shape[1]
+    scale = max(1, float(residuals @ residuals) / dof) if dof else 1
+    return math.sqrt(scale) * float(np.linalg.norm(np.linalg.pinv(jac)[index]))
+
+
+def _alpha_stats(alpha, fit, index):
+    se = alpha * _parameter_se(fit.jac, fit.fun, index)
+    return dict(alpha_hat=alpha, alpha_se=se, alpha_ci95=[alpha - 1.96 * se, alpha + 1.96 * se])
+
+
+def _measurements(rows):
+    p = np.asarray([r["P_sat"] for r in rows], dtype=float)
+    se = np.asarray([r["se_ln_p_sat"] for r in rows], dtype=float)
+    if not np.isfinite(p + se).all() or np.any(p <= 0) or np.any(se < 0):
+        raise ValueError("Invalid saturation scale or log SE")
+    return p, np.maximum(se, 1e-6)
+
+
+def _fit_slice(rows, axis, p_global_fixed=None):
+    inter = axis == "M"
+    rows = [r for r in rows if r.get("status", "ok") == "ok" and r.get("P_sat") is not None]
+    fixed = "n" if inter else "M"
+    if len({r.get(fixed) for r in rows}) > 1:
+        raise ValueError(f"Expected fixed {fixed}")
+    x = np.array([r[axis] for r in rows], dtype=float)
+    if np.any(x < 1) or not np.isfinite(x).all():
+        raise ValueError("Invalid slice coordinates")
+    if len(np.unique(x)) < 4:
+        return dict(status="refused_insufficient_data", predictions=None)
+    p, sigma = _measurements(rows)
+    y = np.log(p)
+
+    # Scale the nonnegative intercept linearly so the pure power law is attainable.
+    def unpack(theta):
+        base = p_global_fixed if p_global_fixed is not None else float(theta[-1] * p.min())
+        coeff, exponent = map(math.exp, theta[:2])
+        if inter:
+            return base + coeff * x**exponent, dict(P_0=base, B=coeff)
+        half = 1 + math.exp(theta[2])
+        t = (x - 1) ** exponent
+        return base + coeff * t / (t + (half - 1) ** exponent), dict(
+            P_base=base, C=coeff, gamma=exponent, n_half=half
+        )
+
+    def residual(theta):
+        return (np.log(unpack(theta)[0]) - y) / sigma
+
+    if inter:
+        bounds = [(-50, 50), (math.log(0.02), math.log(1.25))]
+        starts = [[y.mean() - a * np.log(x).mean(), math.log(a)] for a in (0.5, 1.0)]
+    else:
+        bounds = [(-50, 50), (math.log(0.02), math.log(8)), (-7, math.log(1e6))]
+        starts = [[y.max(), 0, math.log(h)] for h in (1, 16, 128)]
+    if p_global_fixed is None:
+        bounds.append((0 if inter else 1e-10, np.inf))
+        for start in starts:
+            start.append(0.8)
+    limits = np.asarray(bounds).T
+    fits = (least_squares(residual, start, bounds=limits) for start in starts)
+    fit = min((f for f in fits if f.success), key=lambda f: f.cost, default=None)
+    if fit is None:
+        return dict(status="refused_fit_failed")
+    if _pinned(fit, limits, (0, 1) if inter else None):
+        return dict(status="refused_bound_pinned")
+    if np.linalg.matrix_rank(fit.jac) < len(fit.x):
+        return dict(status="refused_unidentified")
+    predicted, params = unpack(fit.x)
+    if inter:
+        params.update(_alpha_stats(math.exp(fit.x[1]), fit, 1))
+        shifted = p - params["P_0"]
+        params["alpha_loglog"] = (
+            float(np.polyfit(np.log(x), np.log(shifted), 1)[0]) if np.all(shifted > 0) else None
+        )
+        params["alpha_loglog_raw"] = float(np.polyfit(np.log(x), y, 1)[0])
+    return dict(
+        status="ok",
+        **params,
+        r2_log=_r2(y, np.log(predicted), sigma),
+        predictions=predicted.tolist(),
+        **{axis: x.tolist()},
+    )
+
+
+def fit_inter_cluster_slice_power_law(rows, *, p_global_fixed=None):
+    """Fit a fixed-depth offset power law and report shifted and raw OLS slopes."""
+    if p_global_fixed is not None and not 0 <= p_global_fixed < math.inf:
+        raise ValueError("Invalid fixed global scale")
+    return _fit_slice(rows, "M", p_global_fixed)
+
+
+def fit_intra_cluster_slice_hill(rows):
+    """Fit the Hill curve with zero cluster contribution at depth one."""
+    return _fit_slice(rows, "n")
+
+
+def _tracking_stats(rows):
+    result = dict(n_cells=len(rows), status="refused_insufficient_data")
+    if not rows:
+        return result
+    p, sigma = _measurements(rows)
+    k = np.array([r["K_reuse_true_bits"] for r in rows], dtype=float)
+    if not np.isfinite(k).all() or np.any(k <= 0):
+        raise ValueError("Expected positive finite reusable demand")
+    c = k / p
+    result["c_eff_bits_per_param"] = dict(
+        median=float(np.median(c)),
+        mean=float(c.mean()),
+        std=float(c.std()),
+        cv=float(c.std() / c.mean()),
+        max_min_ratio=float(c.max() / c.min()),
+    )
+    if len(rows) < 3 or np.ptp(k) == 0:
+        return result
+    x, y = np.log(k), np.log(p)
+    design = np.column_stack([np.ones_like(x), x]) / sigma[:, None]
+    theta, _, rank, _ = np.linalg.lstsq(design, y / sigma, rcond=None)
+    if rank < 2:
+        return dict(result, status="refused_unidentified")
+    a, beta = theta.tolist()
+    return dict(
+        result,
+        status="ok",
+        a=a,
+        beta_K=beta,
+        beta_K_se=_parameter_se(design, design @ theta - y / sigma, 1),
+        r2_log=_r2(y, a + beta * x, sigma),
+        r_log=float(np.corrcoef(x, y)[0, 1]) if np.ptp(y) else None,
+        rho=float(spearmanr(k, p).statistic) if np.ptp(y) else None,
+    )
+
+
+def evaluate_synthetic_mdl_tracking(rows, true_demand_by_cell):
+    """Match accepted measurements to analytical cells keyed by (alpha, M, n)."""
+    matched, groups, missing = [], {}, []
+    for row in rows:
+        if row.get("status", "ok") != "ok" or row.get("P_sat") is None:
+            continue
+        alpha, m, n = key = (row["alpha"], row["M"], row["n"])
+        truth = true_demand_by_cell.get(key)
+        if truth is None:
+            missing.append(key)
+            continue
+        if truth.get("D_tokens", row["D"]) != row["D"]:
+            raise ValueError(f"Demand token count mismatch for {key}")
+        group = groups.setdefault((m, n), {})
+        if alpha in group:
+            raise ValueError(f"Duplicate measurement for {key}")
+        point = {k: row[k] for k in ("alpha", "M", "n", "D", "P_sat", "se_ln_p_sat")}
+        point.update(
+            delta_h_reuse_max=row.get("delta_h_reuse_max"),
+            demand_source=truth.get("source"),
+            K_reuse_true_bits=truth["K_reuse_true_bits"],
+            K_cluster_true_bits=truth.get("K_cluster_true_bits"),
+            delta_h_reuse_star=truth.get("delta_h_reuse_star"),
+        )
+        matched.append(point)
+        group[alpha] = point
+    alphas = (0.5, 0.7, 1.0)
+    triplets = []
+    for (m, n), group in sorted(groups.items()):
+        if not all(a in group for a in alphas):
+            continue
+        points = [group[a] for a in alphas]
+        if len({r["D"] for r in points}) != 1:
+            raise ValueError("Cross-alpha triplet has unequal token counts")
+        p = [r["P_sat"] for r in points]
+        k = [r["K_reuse_true_bits"] for r in points]
+        star = [r["delta_h_reuse_star"] for r in points]
+        triplets.append(
+            dict(
+                M=m,
+                n=n,
+                D=points[0]["D"],
+                P_sat=p,
+                K_reuse_true_bits=k,
+                delta_h_reuse_max=[r["delta_h_reuse_max"] for r in points],
+                delta_h_reuse_star=star,
+                delta_h_star_range=max(star) - min(star) if None not in star else None,
+                strict_monotonic=p[0] < p[1] < p[2],
+                P_ratio=p[2] / p[0],
+                K_ratio=k[2] / k[0],
+            )
+        )
+    return dict(
+        global_fit=_tracking_stats(matched),
+        by_alpha={str(a): _tracking_stats([r for r in matched if r["alpha"] == a]) for a in alphas},
+        cells=matched,
+        missing_truth=missing,
+        triplet_alphas=list(alphas),
+        triplets=triplets,
+        n_triplets=len(triplets),
+        monotonic_fraction=sum(t["strict_monotonic"] for t in triplets) / len(triplets)
+        if triplets
+        else None,
+    )

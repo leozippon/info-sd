@@ -69,7 +69,7 @@ def test_saturation_and_regret(tmp_path):
         )
         for r in rows
     ]
-    summary = analyze(receipts, bootstrap_draws=10)
+    summary = analyze(receipts, bootstrap_draws=25)
     assert {r["dataset"] for r in summary["blind"]} == {"m64_16m", "m1024_16m", "uniform"}
     assert all(r["P_hat"] is None for r in summary["blind"])
     # Translate the same ladder along log P according to a known clustered law.
@@ -85,7 +85,7 @@ def test_saturation_and_regret(tmp_path):
             )
             for r in receipts[:len(rows)]
         )
-    summary = analyze(receipts, bootstrap_draws=10)
+    summary = analyze(receipts, bootstrap_draws=25)
     scored = [r for r in summary["blind"] if r["saturation_form"] == "logarithmic"]
     assert len(scored) == 3 and all(r["P_hat"] > 0 and r["bracket"] for r in scored)
     write_summaries(summary, tmp_path)
@@ -167,7 +167,7 @@ def test_scan_waits_once_for_late_sidecar(tmp_path, monkeypatch):
 
 def test_saturation_refusals():
     rows = _ladder()
-    flat = [dict(r, L_H_cal=3.0) for r in rows]
+    flat = [dict(r, L_H_cal=math.log2(20)) for r in rows]
     assert estimate_saturation_scale(flat)["status"] == "refused_no_signal"
     rising = [dict(r, L_H_cal=4 - 0.03 * i) for i, r in enumerate(rows)]
     result = estimate_saturation_scale(rising)

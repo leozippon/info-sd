@@ -1,0 +1,39 @@
+{
+  "base_study": "clustered_scaling_study.json",
+  "arch": "dense_transformer",
+  "objective": "mlm_15",
+  "alphas": [0.5, 0.7, 1.0],
+  "synthetic": {
+    "breadth": {
+      "96": [16, 32, 64, 128, 256, 512, 1024, 2048, 4096],
+      "256": [16, 32, 64, 128, 256, 512, 1024, 2048],
+      "512": [16, 32, 64, 128, 256, 512]
+    },
+    "depth": {
+      "64": [1, 8, 16, 32, 64, 128],
+      "256": [1, 8, 16, 32, 64, 128]
+    }
+  },
+  "natural": {
+    "planning_mean_length": 182,
+    "breadth": {
+      "64": [4, 8, 16, 32, 64, 128, 256, 512, 1024],
+      "128": [8, 16, 32, 64, 128, 200],
+      "256": [8, 16, 32, 64, 128, 150],
+      "512": [4, 8, 16, 32, 60]
+    },
+    "depth": {
+      "150": [1, 8, 16, 32, 64, 128],
+      "60": [1, 8, 16, 32, 64, 128, 256]
+    },
+    "large": ["n64_M512", "n64_M1024", "n128_M200", "n256_M128", "n256_M150", "n512_M32", "n512_M60"],
+    "blind": ["cath25m_full", "uniform_D56p0M", "uniform_D16p0M", "m64_16m", "m1024_16m", "pruned_ncap64", "unpruned_matched_ncap64"],
+    "measured_tokens": {
+      "inter_cluster_M512": 2981749, "inter_cluster_M1024": 5884127, "inter_cluster_M2048": 11838954,
+      "intra_cluster_n256": 3024886, "intra_cluster_n430": 7163935,
+      "intra_cluster_deep_n512": 2572869, "intra_cluster_deep_n1024": 5154331,
+      "pruned_ncap32": 8411065, "pruned_ncap64": 14217294,
+      "unpruned_matched_ncap32": 8411224, "unpruned_matched_ncap64": 14221661
+    }
+  }
+}
