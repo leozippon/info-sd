@@ -44,13 +44,13 @@
     },
     {
       "name": "intra_cluster_deep_n{value}", "role": "diagnostic", "values": [1, 2, 4, 8],
-      "min_rung": "r00", "max_rung": "r07",
+      "min_rung": "r00", "max_rung": "r07", "primary_mlm": true,
       "train": "capacity_scaling/intra_cluster_deep/train_n{value}.npz",
       "holdout_H": "holdout_H_deep_set{split}.npz"
     },
     {
       "name": "intra_cluster_deep_n{value}", "role": "diagnostic", "values": [16, 32, 64, 128, 256, 512, 1024],
-      "min_rung": "r00", "max_rung": "r08",
+      "min_rung": "r00", "max_rung": "r08", "primary_mlm": true,
       "train": "capacity_scaling/intra_cluster_deep/train_n{value}.npz",
       "holdout_H": "holdout_H_deep_set{split}.npz"
     },
@@ -93,7 +93,7 @@
     },
     {
       "name": "inter_cluster_M2048", "role": "blind",
-      "min_rung": "r03", "max_rung": "r11",
+      "min_rung": "r03", "max_rung": "r11", "primary_mlm": true,
       "train": "demand_scaling/inter_cluster_n32/train_M2048.npz",
       "holdout_H": "reserved_M2048_set{split}.npz"
     },
@@ -105,7 +105,7 @@
     },
     {
       "name": "pruned_ncap64", "role": "blind",
-      "min_rung": "r03", "max_rung": "r11",
+      "min_rung": "r03", "max_rung": "r11", "primary_mlm": true,
       "train": "capacity_scaling/cath25m_pruned/train_25m_pruned_ncap64.npz",
       "holdout_H": "reserved_25m_seen_set{split}.npz"
     },
@@ -117,7 +117,7 @@
     },
     {
       "name": "unpruned_matched_ncap64", "role": "blind",
-      "min_rung": "r03", "max_rung": "r11",
+      "min_rung": "r03", "max_rung": "r11", "primary_mlm": true,
       "train": "capacity_scaling/cath25m_pruned/train_25m_unpruned_matched_ncap64.npz",
       "holdout_H": "reserved_25m_unpruned_matched_ncap64_set{split}.npz"
     },
@@ -150,7 +150,7 @@
     },
     {
       "name": "uniform_D56p0M", "role": "passive",
-      "min_rung": "r04", "max_rung": "r12",
+      "min_rung": "r04", "max_rung": "r12", "primary_mlm": true,
       "D": 56000000,
       "train": "cpreq_invariance/natural_uniform/train_uniform_D56p0M.npz",
       "holdout_H": "holdout_H_uniform_set{split}.npz"

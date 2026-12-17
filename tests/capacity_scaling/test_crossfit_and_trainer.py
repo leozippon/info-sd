@@ -1,13 +1,16 @@
 """Blind selection and exact recovery of a preempted CPU run."""
 
+import json
 import math
+
 import numpy as np
 import pytest
 import torch
 
+from scripts.capacity_scaling import rescore_receipt_trajectories
 from src.infosd.capacity_scaling import trainer
 from src.infosd.capacity_scaling.backbones import build_backbone, count_backbone_parameters
-from src.infosd.capacity_scaling.data import load_archive
+from src.infosd.capacity_scaling.data import H_0, load_archive
 from src.infosd.capacity_scaling.evaluator import (
     cache_split_logits,
     cross_fit_logits,
@@ -15,6 +18,7 @@ from src.infosd.capacity_scaling.evaluator import (
     select_cross_fitted_trajectory_optimum,
     solve_temperature_calibration,
 )
+from src.infosd.core.io import write_json_with_sha256
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -57,18 +61,94 @@ def test_calibration_and_independent_pool_selection():
     for a, b in zip(original, changed):
         for k in ("tau_H", "tau_F", "L_H_pool_cal", "delta_cal_H_pool"):
             assert a["folds"][0][k] == b["folds"][0][k]
-    result = select_cross_fitted_trajectory_optimum(original)
+    for row in original[1]["folds"]:
+        row["delta_cal_H_pool"] = row["delta_cal_F_pool"] = 1.5
+    for best, late in zip(original[1]["folds"], original[2]["folds"]):
+        late["L_H_pool_cal"] = best["L_H_pool_cal"] - 0.01
+        late["L_F_pool_cal"] = best["L_F_pool_cal"] + 0.13
+    result = select_cross_fitted_trajectory_optimum(original[::-1])
     assert result["calibration_status"] == "ok"
     assert [r["step"] for r in result["selected_folds"]] == [1] * 3
     assert result["SE_3"] == pytest.approx(
         np.std([r["L_H_test_cal"] for r in original[1]["folds"]], ddof=1) / math.sqrt(3)
     )
     assert select_cross_fitted_trajectory_optimum(changed)["selected_folds"][0]["step"] == 1
-    for point in original:
-        point["folds"][1]["delta_cal_F_pool"] = 0.06
-    refused = select_cross_fitted_trajectory_optimum(original)
-    assert refused["calibration_status"] == "refused_miscalibrated"
-    assert refused["L_H_cal"] is refused["L_F_cal"] is None
+    relaxed = select_cross_fitted_trajectory_optimum(original, f_collapse_margin=0.14)
+    assert [r["step"] for r in relaxed["selected_folds"]] == [2] * 3
+    for invalid in (
+        {"tau_H_at_bound": True}, {"tau_F_at_bound": True},
+        {"L_F_pool_cal": H_0 + 0.06}, {"L_H_pool_cal": H_0 + 0.06},
+        {"L_H_pool_cal": float("-inf")}, {"L_F_pool_cal": float("nan")},
+    ):
+        trajectory = []
+        for point in original:
+            folds = point["folds"].copy()
+            folds[1] = dict(folds[1], **invalid)
+            trajectory.append(dict(point, folds=folds))
+        assert select_cross_fitted_trajectory_optimum(trajectory) == dict(
+            calibration_status="refused_miscalibrated",
+            L_H_cal=None, L_F_cal=None, L_T=None, SE_3=None, selected_folds=[],
+        )
+
+
+def _point(step, h, f=4.0):
+    folds = [
+        dict(
+            fold=s, tau_H_at_bound=False, tau_F_at_bound=False,
+            L_H_pool_cal=h, L_F_pool_cal=f, delta_cal_H_pool=0.2, delta_cal_F_pool=0.2,
+            L_T_test=2.0, L_H_test=3.5, L_F_test=4.0,
+            L_H_test_cal=3.5, L_F_test_cal=4.0, delta_cal_H_test=0.0, delta_cal_F_test=0.0,
+        )
+        for s in range(3)
+    ]
+    return dict(step=step, folds=folds)
+
+
+def test_regime_stop_uses_only_pool_deterioration():
+    trajectory = [_point(5, 3.0), _point(15, 3.1), _point(25, 3.1), _point(35, 3.1)]
+    assert not trainer._regime_stop(trajectory, 101)
+    assert trainer._regime_stop(trajectory, 100)
+    trajectory[1]["folds"][0]["delta_cal_H_pool"] = 0
+    assert not trainer._regime_stop(trajectory, 100)
+    trajectory[1] = _point(15, 3.02)
+    assert not trainer._regime_stop(trajectory, 100)
+
+
+def test_rescore_receipt_trajectories(tmp_path, capsys):
+    root, output = tmp_path / "receipts", tmp_path / "copies"
+    relative = "dense_transformer/ar/r00.json"
+    path = root / relative
+    doc = dict(config={}, trajectory=[_point(10, 3.0, H_0 + 0.01)], L_H_cal=None)
+    write_json_with_sha256(path, doc)
+    write_json_with_sha256(root / "random.json", {"config": {"is_random_pool": True}})
+    write_json_with_sha256(root / "wave.json", {"wave": "full", "tasks": []})
+    write_json_with_sha256(root / "summary.json", {"saturation": [], "fits": []})
+    (root / ".partial.json").write_text("{")
+
+    def run(*args):
+        rescore_receipt_trajectories.main(["--receipts", str(root), *args])
+        return json.loads(capsys.readouterr().out)
+
+    expected = dict(scanned=2, rescored=1, changed=1, status_counts={"ok": 1})
+    assert run("--dry-run") == expected
+    assert json.loads(path.read_text()) == doc
+    assert run("--output-dir", str(output)) == expected
+    assert list(output.rglob("*.json")) == [output / relative]
+    assert trainer.valid_receipt(output / relative)
+    scored = json.loads((output / relative).read_text())
+    assert scored["L_H_cal"] == 3.5 and scored["selected_folds"][0]["step"] == 10
+    assert json.loads(path.read_text()) == doc
+    assert run() == expected
+    assert trainer.valid_receipt(path) and json.loads(path.read_text()) == scored
+    assert run("--dry-run") == dict(expected, changed=0)
+    assert run("--max-loss-margin", "0") == dict(expected, status_counts={"refused_miscalibrated": 1})
+    assert trainer.valid_receipt(path)
+    assert json.loads(path.read_text()) == dict(
+        doc, calibration_status="refused_miscalibrated", L_F_cal=None, L_T=None, SE_3=None, selected_folds=[]
+    )
+    path.write_text("{")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        run()
 
 
 def _task(tmp_path):
@@ -114,6 +194,8 @@ def test_adaptive_schedule_and_resume(tmp_path, monkeypatch):
     schedule = trainer.compute_adaptive_schedule(4096)
     assert (schedule["B_tok"], schedule["lr_scale"], schedule["S_total"]) == (2048, 0.35, 6000)
     assert schedule["milestones"][0] == 0 and schedule["milestones"][-1] == 6000
+    assert trainer.compute_adaptive_schedule(20000)["milestones"][1] == 75
+    assert trainer.compute_adaptive_schedule(20000, s_min=20000)["milestones"][1] == 250
     assert trainer.compute_adaptive_schedule(64_000_000)["S_total"] == 24000
     task = _task(tmp_path)
     baseline = trainer.run_capacity_scaling(dict(task, output_path=str(tmp_path / "baseline.json")))

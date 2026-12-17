@@ -61,7 +61,8 @@ def compute_adaptive_schedule(
     else:
         steps = math.ceil(max_epochs * d / batch)
     steps = min(s_max, max(s_min, steps))
-    milestones = sorted({0, steps, *np.geomspace(1, steps, n_milestones - 1).round().astype(int).tolist()})
+    first = min(steps, max(1, _warmup_steps(steps) // 4))
+    milestones = sorted({0, steps, *np.geomspace(first, steps, n_milestones - 1).round().astype(int).tolist()})
     return dict(
         B_tok=batch, lr_scale=max(0.35, math.sqrt(batch / 65536.0)), S_total=steps, milestones=milestones
     )
@@ -168,15 +169,16 @@ def _updates(split, budget, world, seed):
     return groups
 
 
-def _regime_stop(trajectory, total, threshold):
+def _regime_stop(trajectory, total):
     if len(trajectory) < 4 or trajectory[-1]["step"] < 0.35 * total:
         return False
-    best = select_cross_fitted_trajectory_optimum(trajectory[:-3], threshold)
+    best = select_cross_fitted_trajectory_optimum(trajectory[:-3])
     if best["calibration_status"] != "ok":
         return False
+    best_pool = float(np.mean([r["L_H_pool_cal"] for r in best["selected_folds"]]))
     return all(
-        np.mean([r["L_H_test_cal"] for r in point["folds"]]) > best["L_H_cal"] + 0.03
-        and np.mean([r["delta_cal_H_test"] for r in point["folds"]]) > 0.15
+        np.mean([r["L_H_pool_cal"] for r in point["folds"]]) > best_pool + 0.03
+        and np.mean([r["delta_cal_H_pool"] for r in point["folds"]]) > 0.15
         for point in trajectory[-3:]
     )
 
@@ -310,7 +312,6 @@ def run_capacity_scaling(task, *, device="cpu"):
     if checkpoint.exists():
         state = load_checkpoint(checkpoint, model, optimizer, task)
     trajectory = state["trajectory"]
-    threshold = task.get("delta_cal_threshold", 0.05)
     if random_pool:
         plateau_args = dict(
             density=density,
@@ -340,7 +341,7 @@ def run_capacity_scaling(task, *, device="cpu"):
                     plateau = _plateau(trajectory, **plateau_args)
                     state["stopped"] = step >= 0.25 * total and plateau["c_inf"] is not None
                 else:
-                    state["stopped"] = _regime_stop(trajectory, total, threshold)
+                    state["stopped"] = _regime_stop(trajectory, total)
         done = step == total or state["stopped"]
         if done or (step and interval and step % interval == 0):
             save_checkpoint(checkpoint, model, optimizer, task, **state)
@@ -372,7 +373,7 @@ def run_capacity_scaling(task, *, device="cpu"):
     metrics = (
         _plateau(trajectory, **plateau_args)
         if random_pool
-        else select_cross_fitted_trajectory_optimum(trajectory, threshold)
+        else select_cross_fitted_trajectory_optimum(trajectory)
     )
     receipt = dict(
         config=task,

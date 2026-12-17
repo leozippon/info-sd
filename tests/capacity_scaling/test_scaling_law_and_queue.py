@@ -282,6 +282,7 @@ def test_manifest_waves_and_checksum(tmp_path):
     config = json.loads(DEFAULT_CONFIG.read_text())
     assert WAVES == ("primary_ar", "primary_mlm", "secondary", "full")
     manifests = {wave: build_manifest(config, wave, large_task_gpus=4) for wave in WAVES}
+    assert [len(manifests[wave]["tasks"]) for wave in WAVES] == [1101, 1101, 177, 2379]
     full = manifests["full"]["tasks"]
     staged = [task for wave in WAVES[:-1] for task in manifests[wave]["tasks"]]
     assert len({t["output_path"] for t in full}) == len(full) == len(staged)
@@ -308,14 +309,12 @@ def test_manifest_waves_and_checksum(tmp_path):
         ],
         (4, 12): ["uniform_D56p0M"],
     }
-    ar_only = {"inter_cluster_M2048", "pruned_ncap64", "unpruned_matched_ncap64", "uniform_D56p0M"}
     expected = {wave: set() for wave in WAVES[:-1]}
     for (lo, hi), names in windows.items():
         for name in names:
             for rung in LADDER_RUNGS[lo : hi + 1]:
                 expected["primary_ar"].add((name, "ar", rung))
-                if name not in ar_only and "_deep_" not in name:
-                    expected["primary_mlm"].add((name, "mlm_15", rung))
+                expected["primary_mlm"].add((name, "mlm_15", rung))
     for objective in ("ar", "mlm_15"):
         for rung in LADDER_RUNGS[1:8]:
             expected["secondary"].add(("random_natural_freq_64m", objective, rung))

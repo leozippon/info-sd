@@ -139,16 +139,21 @@ def evaluate_milestone_three_tier(model, bundle, *, step, batch_tokens=65536, lo
         model.train(was_training)
 
 
-def select_cross_fitted_trajectory_optimum(trajectory, delta_cal_threshold=0.05):
+def select_cross_fitted_trajectory_optimum(trajectory, *, f_collapse_margin=0.12, max_loss_margin=0.05):
+    """Select on calibrated pool losses, then report the blind test folds."""
+    ordered = sorted(trajectory, key=lambda point: point["step"])
+    max_loss = H_0 + max_loss_margin
     selected = []
     for s in range(3):
         candidates = []
-        for point in trajectory:
+        min_f_pool_cal = float("inf")
+        for point in ordered:
             row = point["folds"][s]
-            if all(
-                not row[f"tau_{tier}_at_bound"] and row[f"delta_cal_{tier}_pool"] <= delta_cal_threshold
-                for tier in ("H", "F")
-            ):
+            h, f = row["L_H_pool_cal"], row["L_F_pool_cal"]
+            if row["tau_H_at_bound"] or row["tau_F_at_bound"] or not (math.isfinite(h) and math.isfinite(f)):
+                continue
+            min_f_pool_cal = min(min_f_pool_cal, f)
+            if h <= max_loss and f <= max_loss and f <= min_f_pool_cal + f_collapse_margin:
                 candidates.append((point["step"], row))
         if not candidates:
             return dict(
