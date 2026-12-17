@@ -40,28 +40,48 @@ def test_dedup_and_structure_upgrade(tmp_path, monkeypatch):
         assert np.all(data["struct_3di_flat"][60:] == 20)
 
 
+def test_structural_search_clamps_scores(tmp_path, monkeypatch):
+    monkeypatch.setattr(stage, "structures", lambda db, root, ids: root)
+
+    def fake_run(config, tool, action, source, target, output, *args):
+        assert tool == "foldseek" and action == "easy-search"
+        output.write_text("s1_A s2_A 1.004 60 0.0\ns1_A s2_A -0.001 60 inf\n")
+
+    monkeypatch.setattr(stage, "run", fake_run)
+    assert list(stage.search({}, None, tmp_path, [1], [2], structural=True)) == [
+        (1, 1.0, 60, 0.0),
+        (1, 0.0, 60, float("inf")),
+    ]
+
+
 def test_partition_and_staging(tmp_path, monkeypatch):
-    # Three singleton F parents, three leaking parents, then eight eligible ones.
+    # Three singleton F parents, three leaking parents, then 32 eligible ones.
     config = load_config(stage.MMSEQS_CONFIG)
     config.update(
         fold_size=1, threads=2, data_root=str(tmp_path / "data"), output_root=str(tmp_path / "results")
     )
-    config["natural"] = dict(breadth={"4": [4, 8, 12]}, depth={"8": [1, 2, 4]}, large=[])
-    tokens = np.random.default_rng(41).integers(0, 20, (3 + 11 * 12 + 1, 64), dtype=np.uint8)
+    config["natural"] = dict(breadth={"4": [4, 8, 40, 64]}, depth={"8": [1, 2, 4, 8, 64]}, large=[])
+    width = 72
+    first = 4 + 3 * width
+    second = first + width
+    tokens = np.random.default_rng(41).integers(0, 20, (3 + 35 * width + 1, 64), dtype=np.uint8)
     source = tmp_path / "pool.npz"
     np.savez(source, tokens_flat=tokens.ravel(), offsets=np.arange(len(tokens) + 1) * 64)
     db = sqlite3.connect(":memory:")
     lengths, structured, audit = stage.ingest(db, [source])
     structured[1:4] = True
-    structured[28] = True
+    structured[4 + 2 * width] = True
     for i in np.flatnonzero(structured):
         db.execute(
             "UPDATE pool SET ca=?,z=? WHERE id=?", (np.ones((64, 3), np.float16).tobytes(), bytes(64), int(i))
         )
 
+    cluster_thresholds = []
+
     def fake_run(config, tool, action, source, target, output, *args):
         if action == "easy-linclust":
             threshold = args[args.index("--min-seq-id") + 1]
+            cluster_thresholds.append(threshold)
             assert args[-4:] == ("-c", 0.8, "--cov-mode", 0)
             ids = [int(line[2:]) for line in source.read_text().splitlines() if line.startswith(">")]
             with Path(f"{target}_cluster.tsv").open("w") as stream:
@@ -70,40 +90,53 @@ def test_partition_and_staging(tmp_path, monkeypatch):
                     if threshold == 0.9 and i == len(tokens):
                         rep = 1
                     if threshold == 0.3 and i > 3:
-                        rep = i - (i - 4) % 12
-                    if threshold == 0.5 and (i - 4) % 12 == 1:
+                        rep = i - (i - 4) % width
+                    if threshold == 0.5 and (i - 4) % width == 1:
                         rep = i - 1
-                    if threshold == 0.5 and i == 43 and 52 in ids:
-                        rep = 52
+                    if threshold == 0.5 and i in (first + 3, first + 4):
+                        rep = second
                     stream.write(f"s{rep}\ts{i}\n")
             return
         assert action == "easy-search"
         if tool == "foldseek":
             assert args[args.index("--alignment-type") + 1] == 1
-            output.write_text("s28_A s1_A 0.50 60 0.001\n")
+            output.write_text(f"s{4 + 2 * width}_A s1_A 0.50 60 0.001\n")
         elif ">s1\n" in target.read_text():
             assert "-s" in args and 7.5 in args and 1000 in args
-            output.write_text("s5 s1 30 55 0.01\ns17 s2 20 55 0.001\ns40 s3 29.99 55 0.002\n")
+            output.write_text(f"s5 s1 30 55 0.01\ns{5 + width} s2 20 55 0.001\ns{first} s3 29.99 55 0.002\n")
         else:
-            assert ">s40\n" in source.read_text()
-            output.write_text("s40 s42 50 50 0.01\ns41 s42 49.99 50 0.01\n")
+            assert f">s{first}\n" in source.read_text()
+            output.write_text(
+                f"s{first} s{first + 2} 50 50 0.01\ns{first + 1} s{first + 2} 49.99 50 0.01\n"
+            )
+
+    split_homologs = stage.split_homologs
+
+    def check_refinement(ids, labels, subclusters):
+        np.testing.assert_array_equal(labels[subclusters[ids]], labels[ids])
+        assert subclusters[[first + 3, first + 4, second, second + 1]].tolist() == [
+            first + 3, first + 3, second, second
+        ]
+        return split_homologs(ids, labels, subclusters)
 
     monkeypatch.setattr(stage, "run", fake_run)
+    monkeypatch.setattr(stage, "split_homologs", check_refinement)
     train, labels, folds, held = stage.partition(
         config, db, tmp_path, lengths, structured, audit, np.random.default_rng(22)
     )
-    assert audit["reclustered_parents"] == 1
+    assert cluster_thresholds == [0.9, 0.3, 0.5]
+    assert audit["crossed_parents"] == 1
     assert audit["purged_clusters"] == 3 and audit["nonredundant"] == len(tokens) - 1
     assert audit["F_sequence"]["max_retained"] < 30
     assert audit["H_sequence"]["max_retained"] < 50
     assert audit["H_sequence"]["purged"] == 1
-    assert min(train) == 41 and set(np.concatenate(folds)) == {1, 2, 3}
+    assert min(train) == first + 1 and set(np.concatenate(folds)) == {1, 2, 3}
     seen = set(train)
     for h in held:
         rows = {i for group in h.values() for i in group}
         assert seen.isdisjoint(rows)
         seen.update(rows)
-    assert len(seen) == 8 * 12 - 1
+    assert len(seen) == 32 * width - 1
     assert set(labels[train]) == set(held[0])
     config["fold_size"] = 1024
     monkeypatch.setattr(stage, "blind_slices", lambda *args: [])
@@ -111,7 +144,7 @@ def test_partition_and_staging(tmp_path, monkeypatch):
     stage.materialize(config, db, root, train, labels, lengths, structured, folds, held, audit)
     write_json_with_sha256(root / stage.MMSEQS_AUDIT, audit)
     manifest = build_manifest(config)
-    assert len(manifest["tasks"]) == 40 and audit["breadth_available"]["4"] == 8
+    assert len(manifest["tasks"]) == 70 and audit["breadth_available"]["4"] == 32
     tasks = {t["dataset"]: t for t in manifest["tasks"]}
     narrow = tasks["mmseqs_n4_M4"]
     full = tasks["mmseqs_n4_M8"]
@@ -123,6 +156,47 @@ def test_partition_and_staging(tmp_path, monkeypatch):
         full["train_path"], full["holdout_H_paths"], full["holdout_F_paths"], min_holdout_sequences=1
     )
     assert bundle.cluster_counts.tolist() == [4] * 8
+
+
+def test_calibration_adapts_to_available_families():
+    families = {i: np.arange(n) for i, n in enumerate([512] * 20 + [128] * 40 + [64] * 20)}
+    natural = dict(depth={"64": [1, 4, 8, 16, 32, 64, 128, 256, 512]}, breadth={"128": [32, 64, 128]})
+    audit = {}
+    cells = list(stage.calibration_slices(natural, families, audit))
+    coords = [cell for _, _, cell in cells]
+    assert [cell["n"] for cell in coords if cell["M"] == 64] == [1, 4, 8, 16, 32, 64]
+    assert all(cell["cohort"] == 64 for cell in coords if cell["M"] == 64)
+    assert dict(M=20, n=512, cohort=512) in coords
+    assert coords.count(dict(M=60, n=128, cohort=128)) == 1
+    assert audit["depth_available"]["64"]["512"] == 20
+    assert audit["breadth_available"] == {"128": 60}
+    with pytest.raises(ValueError, match="reachable depths"):
+        list(stage.calibration_slices(dict(natural, depth={"64": [1, 4, 8, 16, 32, 128]}), families, {}))
+    with pytest.raises(ValueError, match="breadth"):
+        list(stage.calibration_slices(dict(natural, breadth={"512": [32, 64]}), families, {}))
+
+
+def test_blind_adapts_to_available_shallow_families():
+    labels = np.repeat(np.arange(256), 80)
+    lengths = np.full(len(labels), 100)
+    train = np.arange(len(labels))
+    families = dict(stage.groups(train, labels))
+    blind = dict(stage.blind_slices(train, labels, lengths, families, full=(2000000,), contrast=1000000))
+    assert len(np.unique(labels[blind["mmseqs_shallow_many_1m"]])) == 256
+    assert len(np.unique(labels[blind["mmseqs_deep_few_1m"]])) == 128
+    del families[255]
+    with pytest.raises(ValueError, match="shallow contrast"):
+        list(stage.blind_slices(train, labels, lengths, families))
+
+
+def test_draw_widens_tail_and_uses_closest_sum():
+    lengths = np.array([51] + [60] * 20)
+    draw = stage.exact_draw(np.arange(len(lengths)), lengths, 1200)
+    assert lengths[draw].sum() == 1200
+    lengths = np.array([100, 100])
+    for budget, expected in ((140, 100), (160, 200)):
+        draw = stage.exact_draw(np.arange(len(lengths)), lengths, budget)
+        assert lengths[draw].sum() == expected
 
 
 def test_blind_matching_and_matrix(tmp_path):

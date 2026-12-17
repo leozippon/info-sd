@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from contextlib import closing
+from datetime import datetime, timezone
 import hashlib
 from itertools import islice
 import math
@@ -129,7 +130,7 @@ def run(config, tool, *args):
     subprocess.run([config[tool], *map(str, args), "--threads", str(config["threads"])], check=True)
 
 
-def cluster(config, db, work, ids, identity, size, *, labels=None):
+def cluster(config, db, work, ids, identity, size):
     """Return an exhaustive member-to-representative mapping indexed by pool ID."""
     with TemporaryDirectory(dir=work) as directory:
         root = Path(directory)
@@ -148,8 +149,7 @@ def cluster(config, db, work, ids, identity, size, *, labels=None):
             "--cov-mode",
             0,
         )
-        if labels is None:
-            labels = np.zeros(size, np.int64)
+        labels = np.zeros(size, np.int64)
         labels[ids] = -1
         with (root / "groups_cluster.tsv").open() as stream:
             for line in stream:
@@ -175,6 +175,7 @@ def search(config, db, work, query, target, *, structural=False):
     tool = "foldseek" if structural else "mmseqs"
     if not len(query) or not len(target):
         return
+    lower, upper, ceiling = (-0.05, 1.25, 1.0) if structural else (-0.1, 100.1, 100.0)
     with TemporaryDirectory(dir=work) as directory:
         root = Path(directory)
         if structural:
@@ -217,12 +218,13 @@ def search(config, db, work, query, target, *, structural=False):
                         if (
                             q not in members
                             or t not in targets
-                            or not 0 <= score <= (1 if structural else 100)
+                            or not math.isfinite(score)
+                            or not lower <= score <= upper
                             or length <= 0
-                            or not math.isfinite(e)
-                            or e < 0
+                            or not e >= 0
                         ):
                             raise ValueError("Invalid search result")
+                        score = min(ceiling, max(0.0, score))
                         yield q, score, length, e
 
 
@@ -269,13 +271,19 @@ def split_homologs(ids, labels, subclusters):
     return held
 
 
+def progress(step):
+    print(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} Finished {step}", flush=True)
+
+
 def partition(config, db, work, lengths, structured, audit, rng):
     size = len(lengths)
     ids = np.arange(1, size)
     nonredundant = cluster(config, db, work, ids, 0.9, size)
+    progress("cluster 0.9")
     ids = ids[nonredundant[ids] == ids]
     del nonredundant
     labels = cluster(config, db, work, ids, 0.3, size)
+    progress("cluster 0.3")
     counts = np.bincount(labels[ids], minlength=size)
     audit.update(nonredundant=len(ids), clusters=int(np.count_nonzero(counts)))
     # Prefer annotated chains from small clusters. Reserve each parent only once.
@@ -296,12 +304,14 @@ def partition(config, db, work, lengths, structured, audit, rng):
     audit["F_structures"] = int(structured[fold_ids].sum())
     audit["candidate_structures"] = int(structured[train].sum())
     bad, audit["F_sequence"] = screen(search(config, db, work, train, fold_ids), tier="F", labels=labels)
+    progress("F sequence search")
     structural, audit["F_structure"] = screen(
         search(config, db, work, train[structured[train]], fold_ids[structured[fold_ids]], structural=True),
         tier="F",
         labels=labels,
         structural=True,
     )
+    progress("F structural search")
     bad.update(structural)
     audit["purged_clusters"] = len(bad)
     audit["F_purged_sequences"] = int(counts[list(bad)].sum())
@@ -310,16 +320,17 @@ def partition(config, db, work, lengths, structured, audit, rng):
     if not len(eligible):
         raise ValueError("No eligible training clusters")
     sub = cluster(config, db, work, eligible, 0.5, size)
-    # Batch the common case. If greedy 50% clustering reached across a
-    # parent boundary, rerun affected parents in isolation before assigning H.
-    crossed = np.unique(labels[eligible[labels[sub[eligible]] != labels[eligible]]])
-    audit["reclustered_parents"] = len(crossed)
-    if len(crossed):
-        mixed = eligible[np.isin(labels[eligible], crossed)]
-        for _, members in groups(mixed, labels):
-            cluster(config, db, work, members, 0.5, size, labels=sub)
-        if np.any(labels[sub[mixed]] != labels[mixed]):
-            raise ValueError("Cross-parent homolog group")
+    parents = labels[eligible]
+    crossed = set(parents[labels[sub[eligible]] != parents])
+    audit["crossed_parents"] = len(crossed)
+    if crossed:
+        representatives = {}
+        for i, parent_id in zip(eligible, parents, strict=True):
+            key = int(parent_id), int(sub[i])
+            sub[i] = representatives.setdefault(key, int(i))
+        del representatives
+    del parents
+    progress("cluster 0.5")
     held = split_homologs(eligible, labels, sub)
     del sub
     homologs = [np.array([i for rows in h.values() for i in rows], dtype=np.int64) for h in held]
@@ -330,6 +341,7 @@ def partition(config, db, work, lengths, structured, audit, rng):
     audit["H_candidate_sequences"] = len(train)
     # Screen across all parents as well as within each parent.
     rejected, audit["H_sequence"] = screen(search(config, db, work, train, h_ids), tier="H", labels=labels)
+    progress("H sequence search")
     train = train[~np.isin(train, list(rejected))]
     retained = set(np.unique(labels[train]))
     for h in held:
@@ -352,63 +364,83 @@ def partition(config, db, work, lengths, structured, audit, rng):
 
 
 def exact_draw(ids, lengths, budget):
-    """Take a prefix, resolving its last few sequences by exact integer subset sum."""
+    """Take a prefix and choose a tail with the closest attainable residue count."""
     prefix = np.cumsum(lengths[ids], dtype=np.int64)
     stop = int(prefix.searchsorted(budget))
     if stop == len(ids):
         raise ValueError(f"Insufficient residues for {budget}")
     if prefix[stop] == budget:
         return ids[: stop + 1]
-    start = max(0, stop - 8)
+    start = max(0, stop - 20)
     remaining = budget - (int(prefix[start - 1]) if start else 0)
+    tolerance = max(384, int(0.001 * budget))
+    # The prefix through stop already reaches the budget and bounds any useful overshoot.
+    limit = remaining + min(tolerance, int(prefix[stop]) - budget)
     parent = {0: None}
     for i in ids[start:]:
         n = int(lengths[i])
         for value in list(parent):
-            if value + n <= remaining:
+            if value + n <= limit:
                 parent.setdefault(value + n, (value, i))
         if remaining in parent:
-            tail = []
-            while remaining:
-                remaining, chosen = parent[remaining]
-                tail.append(chosen)
-            return np.concatenate([ids[:start], tail])
-    raise ValueError(f"No exact residue match for {budget}")
+            break
+    best = min(parent, key=lambda value: (abs(value - remaining), value))
+    if abs(best - remaining) > tolerance:
+        raise ValueError(f"No residue match within {tolerance} for {budget}")
+    tail = []
+    while best:
+        best, chosen = parent[best]
+        tail.append(chosen)
+    return np.concatenate([ids[:start], np.asarray(tail, dtype=ids.dtype)])
 
 
 def calibration_slices(natural, families, audit):
     """Use the same depth-ranked families and prefixes for both calibration axes."""
-    requested = defaultdict(set)
-    for m, depths in natural["depth"].items():
-        for n in depths:
-            requested[int(m), n].add("depth")
+    requested = {}
+    audit["depth_available"] = {}
+    for m_str, depths in natural["depth"].items():
+        m_req = int(m_str)
+        available = {n: sum(len(rows) >= n for rows in families.values()) for n in depths}
+        audit["depth_available"][m_str] = {str(n): count for n, count in available.items()}
+        reachable = [n for n in available if available[n] >= m_req]
+        if len(reachable) < 5 or max(reachable) < 64:
+            raise ValueError(f"Insufficient reachable depths for M={m_req}")
+        cohort = max(reachable)
+        for n in reachable:
+            requested[m_req, n] = cohort
+        deepest = max(available)
+        if 16 <= available[deepest] < m_req:
+            requested[available[deepest], deepest] = deepest
     audit["breadth_available"] = {}
     for depth, widths in natural["breadth"].items():
         n = int(depth)
         available = sum(len(rows) >= n for rows in families.values())
         audit["breadth_available"][depth] = available
+        if available < 32:
+            raise ValueError(f"Insufficient paired families for breadth at n={n}")
         for m in widths:
-            requested[min(m, available), n].add("breadth")
-    for (m, n), axes in requested.items():
+            requested[min(m, available), n] = n
+    for (m, n), cohort in requested.items():
         selected = list(islice(families.values(), m))
         if m == 0 or len(selected) < m or len(selected[-1]) < n:
             raise ValueError(f"Insufficient paired families at M={m}, n={n}")
         yield (
             f"mmseqs_n{n}_M{m}",
             np.concatenate([rows[:n] for rows in selected]),
-            dict(M=m, n=n, cohort=n if "breadth" in axes else max(natural["depth"][str(m)])),
+            dict(M=m, n=n, cohort=cohort),
         )
 
 
 def blind_slices(
     train, labels, lengths, families, *, full=(16000000, 48000000), contrast=12000000, deep=128, shallow=2048
 ):
+    if len(families) < 256:
+        raise ValueError("Insufficient paired clusters for the shallow contrast")
+    eff_shallow = min(shallow, len(families))
     for budget in full:
         draw = exact_draw(train, lengths, budget)
         yield f"mmseqs_full_{budget // 1000000}m", draw
-    if len(families) < shallow:
-        raise ValueError("Insufficient paired clusters for the shallow contrast")
-    for name, count in (("deep_few", deep), ("shallow_many", shallow)):
+    for name, count in (("deep_few", deep), ("shallow_many", eff_shallow)):
         selected = list(islice(families.values(), count))
         # Interleave prefixes so the shallow draw cannot be dominated by the head.
         ordered = np.concatenate(selected)
@@ -501,6 +533,7 @@ def stage(config):
         work = Path(directory)
         with closing(sqlite3.connect(work / "pool.sqlite")) as db:
             lengths, structured, audit = ingest(db, config["inputs"])
+            progress("ingest")
             audit.update(
                 seed=config["seed"],
                 identity=[0.9, 0.3, 0.5],
@@ -521,6 +554,7 @@ def stage(config):
             train, labels, folds, held = splits
             staging.mkdir(parents=True, exist_ok=True)
             materialize(config, db, staging, train, labels, lengths, structured, folds, held, audit)
+            progress("materialize")
             write_json_with_sha256(staging / MMSEQS_AUDIT, audit)
             staging.rename(root)
     manifest = build_manifest(config)
