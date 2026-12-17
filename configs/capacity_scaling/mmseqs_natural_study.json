@@ -60,9 +60,10 @@
   "strict_30": "/mnt/c20250608/liuzipeng/data/zos_staging/strict_30.dmnd",
   "homolog_50": "/mnt/c20250608/liuzipeng/data/zos_staging/homolog_50.dmnd",
   "foldseek_shield": "/mnt/c20250608/liuzipeng/data/zos_staging/foldseek_target_db/shield_db",
-  "mmseqs": "mmseqs",
-  "foldseek": "foldseek",
-  "diamond": "diamond",
+  "forbidden_accs": "layer1_forbidden_accs.txt.gz",
+  "mmseqs": "/mnt/c20250608/liuzipeng/envs/plm/bin/mmseqs",
+  "foldseek": "/mnt/c20250608/liuzipeng/envs/plm/bin/foldseek",
+  "diamond": "/mnt/c20250608/liuzipeng/data/zos_staging/bin/diamond",
   "blind": {
     "D_cal": 4000000,
     "multipliers": [

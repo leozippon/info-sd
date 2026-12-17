@@ -60,15 +60,16 @@ def test_fetch_passes_signed_requests_only_on_stdin(monkeypatch, capsys):
                     response = {"keys": [fetcher.FOLDSEEK + "shield_db"], "next": "next page"}
             else:
                 assert "stub-secret" not in input
-                response = {"failed": [], "downloaded": 6}
+                response = {"failed": [], "downloaded": 8}
         return SimpleNamespace(returncode=0, stdout=json.dumps(response))
 
     monkeypatch.setattr(fetcher.subprocess, "run", run)
-    assert fetcher.fetch("compute", [22], 2) == (6, 6)
+    assert fetcher.fetch("compute", [22], 2) == (8, 8)
     objects = calls[-1]["objects"]
     assert urlsplit(objects["uniref90_chunk0022.fa.gz"]).path == (
         f"/test/{fetcher.PREFIX}raw/seq_sources/uniref90_chunk0022.fa.gz"
     )
+    assert "bin/diamond" in objects and "layer1_forbidden_accs.txt.gz" in objects
     assert "foldseek_target_db/shield_db.index" in objects
     assert capsys.readouterr() == ("", "")
 

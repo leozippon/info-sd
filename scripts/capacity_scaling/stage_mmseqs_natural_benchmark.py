@@ -83,6 +83,7 @@ def prepare_inputs(config, root, chunk_source, *, proxy=None, curated=True):
 
     inputs = [fetch(str(path)) for path in config["inputs"]]
     layer1 = config.get("layer1")
+    forbidden = config.get("forbidden_accs")
     if chunk_source is not None:
         chunk_source = str(chunk_source)
         indices = config.get("uniref90_chunk_indices", range(21, 63))
@@ -93,11 +94,15 @@ def prepare_inputs(config, root, chunk_source, *, proxy=None, curated=True):
         inputs.extend(fetch(prefix + config["uniref90_chunks"].format(chunk=i)) for i in indices)
         if layer1 == "layer1_clean_acc_fam.tsv.gz":
             layer1 = prefix + layer1
+        if forbidden == "layer1_forbidden_accs.txt.gz":
+            forbidden = prefix + forbidden
     prepared = dict(config, inputs=inputs)
     if curated and layer1:
         prepared["layer1"] = fetch(str(layer1))
-    if forbidden := config.get("forbidden_accs"):
-        prepared["forbidden_accs"] = fetch(forbidden)
+    if forbidden and (chunk_source is not None or forbidden != "layer1_forbidden_accs.txt.gz"):
+        prepared["forbidden_accs"] = fetch(str(forbidden))
+    else:
+        prepared.pop("forbidden_accs", None)
     return prepared
 
 

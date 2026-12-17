@@ -66,6 +66,8 @@ def download(root, proxy, key, url):
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(partial, destination)
+            if destination.parent.name == "bin":
+                destination.chmod(0o755)
         finally:
             if partial is not None:
                 partial.unlink(missing_ok=True)
@@ -199,7 +201,8 @@ def fetch(compute, chunks, workers):
     if FOLDSEEK + "shield_db" not in foldseek:
         raise RuntimeError("Foldseek shield database is missing from ZOS")
     objects = {name: PREFIX + "shield/" + name for name in
-               ("layer1_clean_acc_fam.tsv.gz", "strict_30.dmnd", "homolog_50.dmnd")}
+               ("layer1_clean_acc_fam.tsv.gz", "layer1_forbidden_accs.txt.gz",
+                "strict_30.dmnd", "homolog_50.dmnd", "bin/diamond")}
     objects.update((key.removeprefix(PREFIX + "shield/"), key) for key in foldseek)
     for index in chunks:
         name = f"uniref90_chunk{index:04d}.fa.gz"
