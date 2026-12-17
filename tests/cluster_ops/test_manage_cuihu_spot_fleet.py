@@ -71,7 +71,7 @@ def test_list_filters_pool_and_pages(monkeypatch):
         if payload["offset"]:
             items = [dict(job(1, 10003, 1), job_name="infosd-test", pool_id="other"),
                      dict(job(4, 10003, 2), job_name="unsupervised")]
-        return dict(job_info_list=items, result_total=102)
+        return dict(job_info_list=items, result_total=-1)
 
     monkeypatch.setattr(client, "api", api)
     assert len(list(client.jobs("infosd-"))) == 100

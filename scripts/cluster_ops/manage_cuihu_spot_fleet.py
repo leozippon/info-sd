@@ -29,10 +29,13 @@ SPOT_SPECS = {8: "ls-dboyajaxpavswku6", 4: "ls-dboyajaywp7i5xo7",
 FORBIDDEN_NAMES = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "NVIDIA_VISIBLE_DEVICES"}
 FORBIDDEN_PREFIXES = ("INFINI_", "MIZAR_", "AICODER_")
 ACTIVE = {10000, 10001, 10002, 10003, 10012}
+PENDING = {10000, 10001, 10002}
 STOPPING = {10004, 10006, 10013}
 QUEUED, UNSCHEDULABLE = 10001, 10008
 QUEUE_TIMEOUT = 180
 BACKOFF = 600
+MAX_LAUNCHES_PER_TICK = 12
+MAX_PENDING_JOBS = 8
 LOG = logging.getLogger(__name__)
 
 
@@ -85,7 +88,7 @@ class Cuihu:
                         yield job
             offset += len(batch)
             total = data.get("result_total")
-            if len(batch) < 100 or (isinstance(total, int) and offset >= total):
+            if len(batch) < 100 or (isinstance(total, int) and total >= 0 and offset >= total):
                 break
             if not fresh:
                 raise ValueError("Cuihu job pagination repeated a page")
@@ -214,8 +217,13 @@ def reconcile(client, tasks, prefix, args, stopped, blocked_until=None):
                 and status_age(job, now) > QUEUE_TIMEOUT):
             client.stop(job)
     launches = scale_plan(pending, active, blocked, args.slots_per_gpu)
-    LOG.info("remaining=%d workers=%d blocked_specs=%s launches=%s",
-             len(pending), len(active), sorted(blocked), Counter(launches))
+    in_flight = sum(job["status"] in PENDING for job in jobs if not (
+        job["status"] == QUEUED and worker_size(job) in blocked and status_age(job, now) > QUEUE_TIMEOUT
+    ))
+    budget = min(MAX_LAUNCHES_PER_TICK, max(0, MAX_PENDING_JOBS - in_flight))
+    launches = launches[:budget]
+    LOG.info("remaining=%d workers=%d in_flight=%d blocked_specs=%s launches=%s",
+             len(pending), len(active), in_flight, sorted(blocked), Counter(launches))
     for i, count in enumerate(launches):
         if stopped.is_set():
             break
