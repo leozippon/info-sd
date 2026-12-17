@@ -28,6 +28,9 @@ def run_task(task, device="cuda"):
         torch.cuda.set_device(local)
     distributed = int(os.environ.get("WORLD_SIZE", 1)) > 1
     if distributed:
+        if device == "cuda" and "TORCHINDUCTOR_CACHE_DIR" in os.environ and "CUDA_VISIBLE_DEVICES" in os.environ:
+            devices = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
+            os.environ["TORCHINDUCTOR_CACHE_DIR"] = f"/tmp/inductor_cache_gpu{devices[local]}_slot0"
         dist.init_process_group("nccl" if device == "cuda" else "gloo")
     try:
         run_capacity_scaling(task, device=torch.device("cuda", local) if device == "cuda" else "cpu")

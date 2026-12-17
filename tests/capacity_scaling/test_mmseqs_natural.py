@@ -1,281 +1,338 @@
-"""CPU fixtures for sequence ingestion, search boundaries and paired MLM slices."""
+"""Exercise natural staging, strict inputs and interruption recovery."""
 
-import sqlite3
+import argparse
+from contextlib import closing
+import gzip
+from io import StringIO
 from pathlib import Path
+import sqlite3
+import subprocess
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
 from scripts.capacity_scaling import stage_mmseqs_natural_benchmark as stage
-from scripts.capacity_scaling.build_p0_manifest import build_manifest, load_config
-from src.infosd.capacity_scaling.data import load_archive, load_dataset_bundle
-from src.infosd.core.io import write_json_with_sha256
+from src.infosd.capacity_scaling.staging import sampled_grid
+from src.infosd.capacity_scaling.study import load_config
 
 
-def test_dedup_and_structure_upgrade(tmp_path, monkeypatch):
-    rows = np.random.default_rng(10).integers(0, 20, (4, 60), dtype=np.uint8)
-    rows[-1, 5] = 20
-    source = tmp_path / "seq.npz"
-    np.savez(source, tokens=rows)
-    root = tmp_path / "struct3d_shards"
-    (root / "chains").mkdir(parents=True)
-
-    class Shard:
-        tokens = rows[0]
-        offsets = [0, 60]
-        coords_ncaco = np.ones((60, 4, 3), np.float16)
-        coord_mask = np.ones(60)
-        z1_3di = np.full(60, 3, np.uint8)
-
-    monkeypatch.setattr(stage, "Struct3DMegacorpusShard", lambda path: Shard())
-    db = sqlite3.connect(":memory:")
-    lengths, structured, audit = stage.ingest(db, [source, root])
-    assert audit["exact_unique"] == 3 and np.flatnonzero(structured).tolist() == [1]
-    ids = np.array([1, 2])
-    stage.archive(tmp_path, "paired", db, ids, lengths, lengths, structured)
-    with np.load(tmp_path / "paired.npz") as data:
-        assert data["coord_mask_flat"].sum() == 60
-        assert np.all(data["ca_coords_flat"][:60] == 1)
-        assert np.all(data["struct_3di_flat"][:60] == 3)
-        assert np.all(data["struct_3di_flat"][60:] == 20)
-
-
-def test_structural_search_clamps_scores(tmp_path, monkeypatch):
-    monkeypatch.setattr(stage, "structures", lambda db, root, ids: root)
-
-    def fake_run(config, tool, action, source, target, output, *args):
-        assert tool == "foldseek" and action == "easy-search"
-        output.write_text("s1_A s2_A 1.004 60 0.0\ns1_A s2_A -0.001 60 inf\n")
-
-    monkeypatch.setattr(stage, "run", fake_run)
-    assert list(stage.search({}, None, tmp_path, [1], [2], structural=True)) == [
-        (1, 1.0, 60, 0.0),
-        (1, 0.0, 60, float("inf")),
-    ]
-
-
-def test_partition_and_staging(tmp_path, monkeypatch):
-    # Three singleton F parents, three leaking parents, then 32 eligible ones.
-    config = load_config(stage.MMSEQS_CONFIG)
-    config.update(
-        fold_size=1, threads=2, data_root=str(tmp_path / "data"), output_root=str(tmp_path / "results")
-    )
-    config["natural"] = dict(breadth={"4": [4, 8, 40, 64]}, depth={"8": [1, 2, 4, 8, 64]}, large=[])
-    width = 72
-    first = 4 + 3 * width
-    second = first + width
-    tokens = np.random.default_rng(41).integers(0, 20, (3 + 35 * width + 1, 64), dtype=np.uint8)
-    source = tmp_path / "pool.npz"
-    np.savez(source, tokens_flat=tokens.ravel(), offsets=np.arange(len(tokens) + 1) * 64)
-    db = sqlite3.connect(":memory:")
-    lengths, structured, audit = stage.ingest(db, [source])
-    structured[1:4] = True
-    structured[4 + 2 * width] = True
-    for i in np.flatnonzero(structured):
-        db.execute(
-            "UPDATE pool SET ca=?,z=? WHERE id=?", (np.ones((64, 3), np.float16).tobytes(), bytes(64), int(i))
-        )
-
-    cluster_thresholds = []
-
-    def fake_run(config, tool, action, source, target, output, *args):
-        if action == "easy-linclust":
-            threshold = args[args.index("--min-seq-id") + 1]
-            cluster_thresholds.append(threshold)
-            assert args[-4:] == ("-c", 0.8, "--cov-mode", 0)
-            ids = [int(line[2:]) for line in source.read_text().splitlines() if line.startswith(">")]
-            with Path(f"{target}_cluster.tsv").open("w") as stream:
-                for i in ids:
-                    rep = i
-                    if threshold == 0.9 and i == len(tokens):
-                        rep = 1
-                    if threshold == 0.3 and i > 3:
-                        rep = i - (i - 4) % width
-                    if threshold == 0.5 and (i - 4) % width == 1:
-                        rep = i - 1
-                    if threshold == 0.5 and i in (first + 3, first + 4):
-                        rep = second
-                    stream.write(f"s{rep}\ts{i}\n")
-            return
-        assert action == "easy-search"
-        if tool == "foldseek":
-            assert args[args.index("--alignment-type") + 1] == 1
-            output.write_text(f"s{4 + 2 * width}_A s1_A 0.50 60 0.001\n")
-        elif ">s1\n" in target.read_text():
-            assert "-s" in args and 7.5 in args and 1000 in args
-            output.write_text(f"s5 s1 30 55 0.01\ns{5 + width} s2 20 55 0.001\ns{first} s3 29.99 55 0.002\n")
-        else:
-            assert f">s{first}\n" in source.read_text()
-            output.write_text(
-                f"s{first} s{first + 2} 50 50 0.01\ns{first + 1} s{first + 2} 49.99 50 0.01\n"
-            )
-
-    split_homologs = stage.split_homologs
-
-    def check_refinement(ids, labels, subclusters):
-        np.testing.assert_array_equal(labels[subclusters[ids]], labels[ids])
-        assert subclusters[[first + 3, first + 4, second, second + 1]].tolist() == [
-            first + 3, first + 3, second, second
+def test_ingest_joins_clean_accessions_and_resumes(tmp_path):
+    layer = tmp_path / "annotations.tsv"
+    layer.write_text("A\tPF:one\nB\tOMG:bucket\nC\tCATH:2.40.50.1\nE\tPF:one\n"
+                     "F\tIPR:ignored\nG\tPF:left\nH\tPF:right\n")
+    chunks = tmp_path / "uniref90.fasta"
+    chunks.write_text(f">UniRef90_A\n{'A' * 50}\n>UniRef90_B\n{'C' * 50}\n"
+                      f">UniRef90_C BFD\n{'D' * 50}\n>UniRef90_D\n{'G' * 50}\n"
+                      f">UniRef90_E\n{'X' * 50}\n>UniRef90_F\n{'C' * 50}\n"
+                      f">UniRef90_G\n{'W' * 50}\n>UniRef90_H\n{'W' * 50}\n")
+    curated = tmp_path / "curated.npz"
+    np.savez(curated, accessions=["C", "A", "OMG:C"], sequences=["R" * 60, "A" * 50, "T" * 70])
+    path = tmp_path / "01_ingest.sqlite"
+    config = dict(inputs=[str(chunks), str(curated)], layer1=str(layer))
+    stage.ingest(config, path, curated=True)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT family,length(tokens) FROM pool ORDER BY id").fetchall() == [
+            ("PF:one", 50), ("CATH:2.40.50.1", 60),
         ]
-        return split_homologs(ids, labels, subclusters)
+        assert not db.execute("PRAGMA index_list(pool)").fetchall()
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+    chunks.unlink()
+    stage.ingest(config, path, curated=True)
+
+
+def test_curated_archive_accepts_integer_ids_and_explicit_families(tmp_path):
+    source = tmp_path / "curated.npz"
+    np.savez(source, seq_ids=np.arange(5), sequences=[aa * 50 for aa in "ACDFG"],
+             cluster_names=["CATH:1.2.3.4", "PF:one", "OMG:bucket", "BFD", "unassigned"],
+             cluster_ids=[0, 1, 2, 3, 4], cath_h=["", "", "PF:one", "", "CATH:2.3.4.5"])
+    rows = list(stage.archive_rows(source, curated=True))
+    assert [(ident, family) for ident, _, _, _, family in rows] == [
+        ("0", "CATH:1.2.3.4"), ("1", "PF:one"), ("4", "CATH:2.3.4.5"),
+    ]
+
+
+def test_unsupervised_ingest_keeps_unannotated_accessions(tmp_path, monkeypatch):
+    chunks = tmp_path / "chunk.fa"
+    chunks.write_text("".join(f">UniRef90_{header}\n{aa * 50}\n" for header, aa in (
+        ("A", "A"), ("B OMG:bucket", "C"), ("C BFD", "D"), ("D", "F"),
+    )))
+    forbidden = tmp_path / "forbidden.txt.gz"
+    forbidden.write_bytes(gzip.compress(b"D\n"))
+    monkeypatch.setattr(stage, "open_text", lambda path: gzip.open(path, "rt") if path == forbidden else path.open())
+    config = dict(inputs=[str(chunks)], layer1="missing", forbidden_accs=str(forbidden))
+    prepared = stage.prepare_inputs(config, tmp_path, None, curated=False)
+    pool = tmp_path / "pool.sqlite"
+    stage.ingest(prepared, pool, curated=False)
+    with closing(sqlite3.connect(pool)) as db:
+        assert db.execute("SELECT tokens,family FROM pool").fetchall() == [(b"A".translate(stage.ENCODE) * 50, None)]
+
+
+def test_cluster_checkpoints_cascaded_mode(tmp_path, monkeypatch):
+    def fake_run(config, tool, method, source, prefix, scratch, *args):
+        assert (tool, method) == ("mmseqs", "easy-cluster")
+        assert args == ("--min-seq-id", 0.3, "-c", 0.8, "--cov-mode", 0, "-s",
+                        config.get("cluster_sensitivity", 5.7), "--cluster-mode", 0)
+        prefix.with_name("groups_cluster.tsv").write_text("s1\ts1\ns1\ts2\n")
 
     monkeypatch.setattr(stage, "run", fake_run)
-    monkeypatch.setattr(stage, "split_homologs", check_refinement)
-    train, labels, folds, held = stage.partition(
-        config, db, tmp_path, lengths, structured, audit, np.random.default_rng(22)
-    )
-    assert cluster_thresholds == [0.9, 0.3, 0.5]
-    assert audit["crossed_parents"] == 1
-    assert audit["purged_clusters"] == 3 and audit["nonredundant"] == len(tokens) - 1
-    assert audit["F_sequence"]["max_retained"] < 30
-    assert audit["H_sequence"]["max_retained"] < 50
-    assert audit["H_sequence"]["purged"] == 1
-    assert min(train) == first + 1 and set(np.concatenate(folds)) == {1, 2, 3}
-    seen = set(train)
-    for h in held:
-        rows = {i for group in h.values() for i in group}
-        assert seen.isdisjoint(rows)
-        seen.update(rows)
-    assert len(seen) == 32 * width - 1
-    assert set(labels[train]) == set(held[0])
-    config["fold_size"] = 1024
-    monkeypatch.setattr(stage, "blind_slices", lambda *args: [])
-    root = Path(config["data_root"])
-    stage.materialize(config, db, root, train, labels, lengths, structured, folds, held, audit)
-    write_json_with_sha256(root / stage.MMSEQS_AUDIT, audit)
-    manifest = build_manifest(config)
-    assert len(manifest["tasks"]) == 70 and audit["breadth_available"]["4"] == 32
-    tasks = {t["dataset"]: t for t in manifest["tasks"]}
-    narrow = tasks["mmseqs_n4_M4"]
-    full = tasks["mmseqs_n4_M8"]
-    shallow = tasks["mmseqs_n1_M8"]
-    assert shallow["holdout_H_paths"] == full["holdout_H_paths"]
-    assert load_archive(narrow["train_path"]).sequences() < load_archive(full["train_path"]).sequences()
-    assert load_archive(shallow["train_path"]).sequences() < load_archive(full["train_path"]).sequences()
-    bundle = load_dataset_bundle(
-        full["train_path"], full["holdout_H_paths"], full["holdout_F_paths"], min_holdout_sequences=1
-    )
-    assert bundle.cluster_counts.tolist() == [4] * 8
+    monkeypatch.setattr(stage, "fasta", lambda db, path, ids: path)
+    path = tmp_path / "03_cluster30.tsv"
+    ids = np.arange(1, 3)
+    assert stage.cluster({}, None, path, ids, 0.3, 3).tolist() == [0, 1, 1]
+    path.unlink()
+    assert stage.cluster({"cluster_sensitivity": 6.1}, None, path, ids, 0.3, 3).tolist() == [0, 1, 1]
+    monkeypatch.setattr(stage, "run", lambda *args: pytest.fail("completed clustering repeated"))
+    assert stage.cluster({}, None, path, ids, 0.3, 3).tolist() == [0, 1, 1]
 
 
-def test_calibration_adapts_to_available_families():
-    families = {i: np.arange(n) for i, n in enumerate([512] * 20 + [128] * 40 + [64] * 20)}
-    natural = dict(depth={"64": [1, 4, 8, 16, 32, 64, 128, 256, 512]}, breadth={"128": [32, 64, 128]})
-    audit = {}
-    cells = list(stage.calibration_slices(natural, families, audit))
-    coords = [cell for _, _, cell in cells]
-    assert [cell["n"] for cell in coords if cell["M"] == 64] == [1, 4, 8, 16, 32, 64]
-    assert all(cell["cohort"] == 64 for cell in coords if cell["M"] == 64)
-    assert dict(M=20, n=512, cohort=512) in coords
-    assert coords.count(dict(M=60, n=128, cohort=128)) == 1
-    assert audit["depth_available"]["64"]["512"] == 20
-    assert audit["breadth_available"] == {"128": 60}
-    with pytest.raises(ValueError, match="reachable depths"):
-        list(stage.calibration_slices(dict(natural, depth={"64": [1, 4, 8, 16, 32, 128]}), families, {}))
-    with pytest.raises(ValueError, match="breadth"):
-        list(stage.calibration_slices(dict(natural, breadth={"512": [32, 64]}), families, {}))
+def test_foldseek_resumes_first_batch(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(config, tool, method, query, target, result, scratch, *args):
+        calls.append(query)
+        if len(calls) == 2:
+            raise RuntimeError("preempted")
+        result.write_text(f"s{1 if len(calls) == 1 else 2}_A s3_A 0.7 65 1e-4\n")
+
+    monkeypatch.setattr(stage, "run", fake_run)
+    monkeypatch.setattr(stage, "structures", lambda db, path, ids: path)
+    args = (dict(structure_batch_size=1), None, tmp_path, np.array([1, 2]), np.array([3]))
+    with pytest.raises(RuntimeError, match="preempted"):
+        list(stage.search(*args, structural=True))
+    assert (tmp_path / "batch_0000.tsv").exists()
+    assert not (tmp_path / "batch_0001.tsv").exists()
+    assert list(stage.search(*args, structural=True)) == [(1, 0.7, 1e-4), (2, 0.7, 1e-4)]
+    assert len(calls) == 3
 
 
-def test_blind_adapts_to_available_shallow_families():
-    labels = np.repeat(np.arange(256), 80)
-    lengths = np.full(len(labels), 100)
-    train = np.arange(len(labels))
-    families = dict(stage.groups(train, labels))
-    blind = dict(stage.blind_slices(train, labels, lengths, families, full=(2000000,), contrast=1000000))
-    assert len(np.unique(labels[blind["mmseqs_shallow_many_1m"]])) == 256
-    assert len(np.unique(labels[blind["mmseqs_deep_few_1m"]])) == 128
-    del families[255]
-    with pytest.raises(ValueError, match="shallow contrast"):
-        list(stage.blind_slices(train, labels, lengths, families))
+def test_structural_folds_span_quantiles_and_homolog_cap():
+    parent = np.r_[0, np.repeat(np.arange(1, 25), np.arange(1, 25))]
+    ids = np.arange(1, len(parent))
+    rng = np.random.default_rng(5)
+    folds, reserved = stage.stratified_folds(ids, parent, parent > 0, 4, rng)
+    assert all(len(fold) == 4 for fold in folds)
+    assert len(set(reserved)) == 12
+    for fold in folds:
+        assert set((parent[fold] - 1) // 6) == set(range(4))
+    train, held = stage.split_homologs(ids, parent, np.arange(len(parent)), rng)
+    h = np.concatenate(held)
+    assert max(np.bincount(parent[h])) == 4
+    assert len(np.unique(h)) == len(h)
+    assert not set(h).intersection(train)
+    assert all(stage.screen([(10, 29.0, 1e-5)], parent, mode="strict"))
+    assert stage.screen([(1, 0.51, 1.0)], parent, mode="structure") == {1}
 
 
-def test_draw_widens_tail_and_uses_closest_sum():
-    lengths = np.array([51] + [60] * 20)
-    draw = stage.exact_draw(np.arange(len(lengths)), lengths, 1200)
-    assert lengths[draw].sum() == 1200
-    lengths = np.array([100, 100])
-    for budget, expected in ((140, 100), (160, 200)):
-        draw = stage.exact_draw(np.arange(len(lengths)), lengths, budget)
-        assert lengths[draw].sum() == expected
-
-
-def test_blind_matching_and_matrix(tmp_path):
-    rng = np.random.default_rng(36)
-    labels = np.repeat(np.arange(2048), np.where(np.arange(2048) < 128, 600, 128))
-    lengths = rng.integers(140, 240, size=len(labels))
-    train = rng.permutation(len(labels))
-    families = dict(stage.groups(train, labels))
-    blind = dict(stage.blind_slices(train, labels, lengths, families))
-    assert len(blind) == 8
-    for name, ids in blind.items():
-        assert len(np.unique(ids)) == len(ids)
-        if name.endswith("m"):
-            assert lengths[ids].sum() == int(name.split("_")[-1][:-1]) * 1000000
-    for cap in (32, 64):
-        pruned = blind[f"mmseqs_pruned_ncap{cap}"]
-        matched = blind[f"mmseqs_unpruned_matched_ncap{cap}"]
-        assert np.bincount(labels[pruned]).max() == cap
-        assert lengths[pruned].sum() == lengths[matched].sum()
-    assert len(np.unique(labels[blind["mmseqs_deep_few_12m"]])) == 128
-    assert len(np.unique(labels[blind["mmseqs_shallow_many_12m"]])) == 2048
-    with pytest.raises(ValueError, match="Insufficient"):
-        stage.exact_draw(train[:10], lengths, 10000)
-    cfg = load_config(stage.MMSEQS_CONFIG)
-    cfg["data_root"] = str(tmp_path)
-    families = {i: np.arange(512) for i in range(1024)}
+def test_seeded_grid_preserves_geometry_and_nested_depth():
+    cfg = load_config()
+    cfg["grid"].update(depth_widths=[2], depth={"coarse_anchor": [1, 4, 16], "fine_fill": [2, 3]})
+    families = {k: np.arange(k * 10, k * 10 + 8) for k in range(10)}
     cells = [
-        dict(name=name, D=len(ids) * 180, role="calibration", homologs=name, **coords)
-        for name, ids, coords in stage.calibration_slices(cfg["natural"], families, {})
+        dict(name=f"cell_{n}", M=2, n=n, depth=["coarse_anchor"], breadth=[])
+        for n in (2, 4)
     ]
-    cells.extend(
-        dict(name=name, D=int(lengths[ids].sum()), role="blind", homologs=name) for name, ids in blind.items()
-    )
-    write_json_with_sha256(tmp_path / stage.MMSEQS_AUDIT, dict(cells=cells))
-    tasks = build_manifest(cfg)["tasks"]
-    assert 340 <= len(tasks) <= 420
-    assert all(
-        t["dataset"].startswith("mmseqs_") and t["objective"] == "mlm_15" and t["arch"] == "dense_transformer"
-        for t in tasks
-    )
+    one = [rows for _, rows in sampled_grid(cfg, cells, families, 0)]
+    two = [rows for _, rows in sampled_grid(cfg, cells, families, 1)]
+    assert set(one[0]) < set(one[1])
+    assert len(one[1]) == 8
+    assert not np.array_equal(one[1], two[1])
+    assert np.array_equal(one[0], next(iter(sampled_grid(cfg, cells, families, 0)))[1])
+    with pytest.raises(ValueError, match="eligible"):
+        list(sampled_grid(cfg, [dict(cells[1], M=15, breadth=["coarse_anchor"])], families, 0))
+    with pytest.raises(ValueError, match="four eligible depth rungs"):
+        list(sampled_grid(cfg, cells, {k: rows[:3] for k, rows in families.items()}, 0))
 
-    # Exercise the same analyzer on every generated rung, including all eight
-    # blind distributions, with known curve parameters and exact counts.
-    from scripts.capacity_scaling.analyze_p0_2d_scaling import analyze
-    from src.infosd.capacity_scaling.data import H_0
 
-    cells_by_name = {cell["name"]: cell for cell in cells}
-    receipts = []
-    for task in tasks:
-        item = cells_by_name[task["dataset"]]
-        d = item["D"]
-        if "M" in item:
-            counts = [item["n"]] * item["M"]
+def test_deeper_narrow_cohort_stays_paired_when_wide_cell_is_unreachable():
+    cfg = dict(seed=2, grid=dict(depth_widths=[2, 4], depth=dict(coarse_anchor=[1, 4, 8], fine_fill=[2, 3])))
+    families = {k: np.arange(10 * k, 10 * k + (8 if k < 2 else 4)) for k in range(6)}
+    cells = [
+        dict(name=f"M{m}_n{n}", M=m, n=n, breadth=m == 6, depth=m != 6)
+        for m, n in ((2, 4), (2, 8), (4, 8), (6, 4))
+    ]
+    excluded = {}
+    draws = {cell["name"]: rows for cell, rows in
+             sampled_grid(cfg, cells, families, 0, unstageable_cells=excluded)}
+    assert set(draws["M2_n4"]) < set(draws["M2_n8"])
+    assert len(draws["M6_n4"]) == 24
+    assert excluded == {"M4_n8": {"available_families": 2, "required": 4}}
+
+
+def test_blind_residue_draws_are_exact_nested_and_use_whole_clusters():
+    families = {k: np.arange(120 * k, 120 * k + (120 if k % 2 == 0 else 3)) for k in range(100)}
+    lengths = np.full(12000, 64)
+    cells = [
+        dict(name="blind_small", budget=64 * 123),
+        dict(name="blind_larger", budget=64 * 384),
+        dict(name="blind_larger_capped64", budget=64 * 384, cap=64),
+    ]
+    draws = {cell["name"]: ids for cell, ids in stage.blind_draws(dict(seed=1), cells, families, lengths, 0)}
+    assert set(draws["blind_small"]) < set(draws["blind_larger"])
+    for cell in cells:
+        ids = draws[cell["name"]]
+        assert lengths[ids].sum() == cell["budget"]
+        for k in np.unique(ids // 120):
+            assert sum(ids // 120 == k) == min(len(families[k]), cell.get("cap", 120))
+    with pytest.raises(ValueError, match="exact"):
+        list(stage.blind_draws(dict(seed=1), [dict(cells[0], budget=7777)], families, lengths, 0))
+
+def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
+    from src.infosd.capacity_scaling.data import load_dataset_bundle
+    from src.infosd.capacity_scaling.study import MMSEQS_CONFIG
+
+    config = load_config(MMSEQS_CONFIG)
+    config.pop("blind")
+    config.pop("chunk_source")
+    for shield in ("strict_30", "homolog_50", "foldseek_shield"):
+        config.pop(shield)
+    config.update(seed=9213, fold_size=8, data_root=str(tmp_path / "staged"), threads=1)
+    config["grid"] = dict(breadth_depths=[4], depth_widths=[8],
+                          breadth=dict(coarse_anchor=[8], fine_fill=[]),
+                          depth=dict(coarse_anchor=[1, 4, 8], fine_fill=[2, 3]))
+    count = 400
+    rows = np.zeros((count, 50), dtype=np.uint8)
+    index = np.arange(count)
+    rows[:, 0], rows[:, 1] = index % 20, index // 20
+    source = tmp_path / "clean.npz"
+    accessions = np.asarray([f"A{i}" for i in index])
+    np.savez(source, source_tag="afdb", accessions=accessions, tokens_flat=rows.ravel(),
+             offsets=np.arange(count + 1) * 50,
+             ca_coords_flat=np.tile(np.arange(50)[:, None] * np.array([[3.8, 0, 0]]), (count, 1)),
+             struct_3di_flat=np.zeros(count * 50, dtype=np.uint8))
+    layer = tmp_path / "layer1.tsv"
+    layer.write_text("".join(f"{a}\tPF:family_{i // 10}\n" for i, a in enumerate(accessions)))
+    config.update(inputs=[str(source)], layer1=str(layer))
+    calls = []
+
+    def fake_run(config, tool, method, *args):
+        calls.append((tool, method))
+        if method == "easy-cluster":
+            fasta, prefix, _, _, identity, *_ = args
+            ids = [stage.identifier(h) for h, _ in stage.fasta_records(fasta)]
+            lines = [f"s{i if identity != 0.3 else ((i - 1) // 10) * 10 + 1}\ts{i}\n" for i in ids]
+            prefix.with_name("groups_cluster.tsv").write_text("".join(lines))
         else:
-            counts = np.unique(labels[blind[item["name"]]], return_counts=True)[1].tolist()
-        t = (np.array(counts) - 1) ** 1.2
-        mass = (t / (t + 15**1.2)).sum()
-        demand = 1e5 + 50 * d**0.65 + 3e4 * mass**0.8
-        ceiling = 0.5 + 0.03 * np.log(d) + 0.04 * np.log1p(mass) + 0.25 * mass / len(counts)
-        p = 20000 * 2 ** int(task["rung"][1:])
-        loss = H_0 - ceiling + 0.04 * np.logaddexp(0, np.log(demand / p) / 0.5)
-        receipts.append(
-            dict(
-                dataset=item["name"],
-                arch=task["arch"],
-                objective=task["objective"],
-                D=d,
-                cluster_counts=counts,
-                config=task,
-                n_layers=4,
-                calibration_status="ok",
-                P_total=p,
-                L_H_cal=loss,
-                L_F_cal=4.0,
-                SE_3=0.002,
-            )
+            args[2].write_text("")
+
+    monkeypatch.setattr(stage, "run", fake_run)
+    inventory = stage.stage(config)
+    root = tmp_path / "staged"
+    assert inventory["unstageable_cells"] == {"mmseqs_natural_M8_n8": {"available_families": 0, "required": 8}}
+    for name, sizes in inventory.items():
+        if name == "unstageable_cells":
+            continue
+        assert set(sizes) == {"0", "1", "2"}
+        seen = []
+        for seed in range(3):
+            folder = root / f"seed_{seed}" / name
+            bundle = load_dataset_bundle(folder / "train.npz",
+                                         [folder / f"holdout_H_set{i}.npz" for i in range(3)],
+                                         [folder / f"holdout_F_set{i}.npz" for i in range(3)],
+                                         min_holdout_sequences=4, min_homolog_sequences=8)
+            assert bundle.train.total_tokens == sizes[str(seed)]
+            seen.append(tuple(bundle.train.seq_ids))
+        assert len(set(seen)) == 3
+    checkpoints = ("01_ingest.sqlite", "02_cluster90.tsv", "03_cluster30.tsv", "04_f_screen.npz",
+                   "05_subcluster50.tsv", "06_splits_ready.json")
+    assert all((root / name).is_file() for name in checkpoints)
+    n_calls = len(calls)
+    assert stage.stage(config) == inventory
+    assert len(calls) == n_calls
+
+def test_linked_holdout_repairs_interrupted_sidecar_publish(tmp_path):
+    from src.infosd.capacity_scaling.staging import linked_archive, write_archive
+    from src.infosd.capacity_scaling.trainer import valid_receipt
+
+    source = tmp_path / "parent.npz"
+    target = tmp_path / "child.npz"
+    write_archive(source, np.zeros(50, np.uint8), np.array([50]), np.array([1]))
+    target.hardlink_to(source)
+    assert not valid_receipt(target)
+    linked_archive(source, target)
+    assert valid_receipt(target)
+
+
+def test_selected_rclone_chunks_and_scoped_proxy(tmp_path, monkeypatch):
+    parser = argparse.ArgumentParser()
+    stage.add_natural_arguments(parser)
+    proxy = "http://example.invalid:1234"
+    args = parser.parse_args(["--uniref90-chunks", "22:23", "--max-sequences", "25", "--proxy", proxy])
+    calls = []
+
+    def run(command, *, check, env):
+        assert check
+        calls.append((command[2], env))
+        Path(command[-1]).write_bytes(b"downloaded")
+
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    config = dict(inputs=[], layer1="layer1_clean_acc_fam.tsv.gz", uniref90_chunks="chunk_{chunk:04d}.gz",
+                  uniref90_chunk_indices=[26, 30])
+    prepared = stage.prepare_inputs(stage.natural_options(config, args), tmp_path, "zos:chunks", proxy=args.proxy)
+    assert [Path(p).name for p in prepared["inputs"]] == ["chunk_0022.gz", "chunk_0023.gz"]
+    assert [location for location, _ in calls] == [
+        "zos:chunks/chunk_0022.gz", "zos:chunks/chunk_0023.gz", "zos:chunks/layer1_clean_acc_fam.tsv.gz",
+    ]
+    assert all(env["HTTPS_PROXY"] == proxy for _, env in calls)
+    assert "HTTPS_PROXY" not in stage.os.environ
+    assert prepared["max_sequences"] == 25
+    curated = stage.prepare_inputs(dict(config, inputs=["zos:curated.npz"]), tmp_path, "zos:chunks")
+    assert Path(curated["inputs"][0]).name == "curated.npz"
+    assert [location for location, _ in calls[3:]] == [
+        "zos:curated.npz", "zos:chunks/chunk_0026.gz", "zos:chunks/chunk_0030.gz",
+    ]
+    assert all(env is None for _, env in calls[3:])
+
+
+def test_ingest_streams_compressed_fasta_and_honors_cap(tmp_path, monkeypatch):
+    decoder = MagicMock()
+    decoder.__enter__.return_value = decoder
+    decoder.stdout = StringIO(f">UniRef90_A\n{'A' * 50}\n>UniRef90_B\n{'C' * 50}\n")
+    decoder.poll.return_value = None
+    popen = MagicMock(return_value=decoder)
+    monkeypatch.setattr(stage.shutil, "which", lambda _: "/tools/pigz")
+    monkeypatch.setattr(stage.subprocess, "Popen", popen)
+    fasta = tmp_path / "chunk.fa.gz"
+    layer1 = tmp_path / "layer.tsv"
+    layer1.write_text("A\tPF:first\nB\tPF:second\n")
+    pool = tmp_path / "pool.sqlite"
+    stage.ingest(dict(inputs=[str(fasta)], layer1=str(layer1), max_sequences=1), pool, curated=True)
+    assert popen.call_args.args[0] == ["/tools/pigz", "-dc", "--", str(fasta)]
+    decoder.terminate.assert_called_once()
+    with closing(sqlite3.connect(pool)) as db:
+        assert db.execute("SELECT family FROM pool").fetchall() == [("PF:first",)]
+
+    decoder.stdout = StringIO(f">UniRef90_A\n{'A' * 50}\n")
+    decoder.wait.return_value = decoder.returncode = 1
+    failed = tmp_path / "failed.sqlite"
+    with pytest.raises(subprocess.CalledProcessError):
+        stage.ingest(dict(inputs=[str(fasta)], layer1=str(layer1), max_sequences=1), failed, curated=True)
+    assert not failed.exists()
+
+
+def test_ingest_skips_forbidden_subdirectories_and_preserves_structure(tmp_path, caplog, monkeypatch):
+    root = tmp_path / "struct3d_shards"
+    (root / "foldseek_bfmd").mkdir(parents=True)
+    clean = root / "foldseek_cath50"
+    clean.mkdir()
+    coords = np.ones((50, 4, 3), dtype=np.float16)
+
+    def read_shard(path):
+        assert path == clean
+        return SimpleNamespace(
+            manifest={"source_tag": "cath"}, offsets=[0, 50], tokens=np.zeros(50, dtype=np.uint8),
+            coords_ncaco=coords, coord_mask=np.ones(50), z1_3di=np.zeros(50, dtype=np.uint8),
         )
-    result = analyze(receipts, {}, cfg, bootstrap_draws=0)
-    surfaces = result["fits"]["natural"]["continuous"]
-    assert all(row["metrics"]["blind_targets"] == 8 for row in surfaces.values())
-    assert surfaces["unified_shared_clustered"]["metrics"]["r2"] == pytest.approx(1)
-    assert not result["missing_ladders"]
+
+    monkeypatch.setattr(stage, "Struct3DMegacorpusShard", read_shard)
+    layer = tmp_path / "layer.tsv"
+    layer.write_text("A\tPF:one\n")
+    fasta = tmp_path / "chunk.fa"
+    fasta.write_text(f">UniRef90_A\n{'A' * 50}\n>UniRef90_A OMG:bad\n{'C' * 50}\n")
+    pool = tmp_path / "pool.sqlite"
+    stage.ingest(dict(inputs=[str(fasta), str(root)], layer1=str(layer)), pool, curated=False)
+    assert "Skipped 1 forbidden shard directories" in caplog.text
+    with closing(sqlite3.connect(pool)) as db:
+        assert db.execute("SELECT family, length(ca) FROM pool").fetchall() == [(None, 300)]

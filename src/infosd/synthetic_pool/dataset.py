@@ -28,7 +28,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from ..supply_demand.spec import SCALE_ORDER, SCALE_SPECS
+from ..supply_demand.spec import SCALE_SPECS
 from .hamiltonian import (
     ExactBlockTreeSolver,
     LN2,

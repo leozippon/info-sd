@@ -1,0 +1,68 @@
+{
+  "benchmark": "cath_pfam_benchmark",
+  "arch": "dense_transformer",
+  "objective": "mlm_15",
+  "data_root": "/mnt/c20250608/liuzipeng/infosd_datasets/cath_pfam_benchmark",
+  "output_root": "results/capacity_scaling/cath_pfam_benchmark",
+  "checkpoint_root": "checkpoints/capacity_scaling/cath_pfam_benchmark",
+  "seed": 20261217,
+  "fold_size": 1024,
+  "grid": {
+    "breadth_depths": [
+      32,
+      128,
+      512
+    ],
+    "breadth": {
+      "coarse_anchor": [
+        8,
+        32,
+        128,
+        512,
+        2048
+      ],
+      "fine_fill": [
+        16,
+        64,
+        256,
+        1024
+      ]
+    },
+    "depth_widths": [
+      64,
+      256
+    ],
+    "depth": {
+      "coarse_anchor": [
+        1,
+        8,
+        32,
+        128,
+        512,
+        2048
+      ],
+      "fine_fill": [
+        4,
+        16,
+        64,
+        256,
+        1024
+      ]
+    }
+  },
+  "inputs": [
+    "/mnt/c20250608/liuzipeng/infosd_datasets/supply_demand_alignment/train_m64_16m.npz",
+    "/mnt/c20250608/liuzipeng/infosd_datasets/demand_scaling/cath25m_full/train_25m.npz",
+    "/mnt/c20250608/liuzipeng/infosd_datasets/cpreq_invariance/natural_uniform/train_uniform_D56p0M.npz"
+  ],
+  "chunk_source": "/mnt/c20250608/liuzipeng/data/zos_staging",
+  "uniref90_chunk_indices": [22, 26, 30, 34, 38, 42, 46, 50, 54, 58],
+  "uniref90_chunks": "uniref90_chunk{chunk:04d}.fa.gz",
+  "layer1": "layer1_clean_acc_fam.tsv.gz",
+  "strict_30": "/mnt/c20250608/liuzipeng/data/zos_staging/strict_30.dmnd",
+  "homolog_50": "/mnt/c20250608/liuzipeng/data/zos_staging/homolog_50.dmnd",
+  "foldseek_shield": "/mnt/c20250608/liuzipeng/data/zos_staging/foldseek_target_db/shield_db",
+  "mmseqs": "mmseqs",
+  "foldseek": "foldseek",
+  "diamond": "diamond"
+}

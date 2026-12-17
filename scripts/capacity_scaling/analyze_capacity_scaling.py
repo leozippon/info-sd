@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import csv
+from statistics import mean
 import json
 import math
 from pathlib import Path
@@ -13,17 +14,25 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from src.infosd.capacity_scaling.scaling_law import (
+    aggregate_multiseed_rungs,
+    compare_capacity_surfaces,
+    cluster_histogram,
     estimate_saturation_scale,
     evaluate_regret_bracket,
     fit_clustered_scaling_law,
     fit_passive_scaling_law,
+    fit_inter_cluster_slice_power_law,
+    fit_intra_cluster_slice_hill,
+    evaluate_synthetic_mdl_tracking,
     predict_blind_p_sat,
+    optimal_intervals,
 )
+from src.infosd.capacity_scaling.study import TRUTH, UNSTAGEABLE, load_config, read_sealed_json, staged_cells, study_cells
 from src.infosd.capacity_scaling.trainer import valid_receipt
 from src.infosd.core.io import sha256_file, write_json_with_sha256
 
 
-def analyze(receipts, *, bootstrap_draws=400, min_rungs=8):
+def _analyze_legacy(receipts, *, bootstrap_draws, min_rungs):
     ladders = defaultdict(list)
     random_pools = []
     for row in receipts:
@@ -112,11 +121,136 @@ def analyze(receipts, *, bootstrap_draws=400, min_rungs=8):
     return dict(saturation=scales, fits=fits, blind=blind, random_pools=random_pools)
 
 
+def load_truth(path, *, master_seed=None):
+    doc = read_sealed_json(path)
+    if master_seed is not None and doc["master_seed"] != master_seed:
+        raise ValueError("Synthetic demand seed mismatch")
+    groups = defaultdict(dict)
+    for row in doc["cells"]:
+        key = row["alpha"], row["M"], row["n"]
+        seed = row.get("seed_idx", 0)
+        if seed in groups[key] or row["source"] != "synthetic_domain":
+            raise ValueError("Invalid or duplicate analytical cell")
+        groups[key][seed] = row
+    return groups
+
+
+def average_truth(groups, measurements):
+    truth = {}
+    for item in measurements:
+        key = item["alpha"], item["M"], item["n"]
+        by_seed = groups.get(key, {})
+        indices = item["seed_indices"]
+        if all(i in by_seed for i in indices):
+            rows = [by_seed[i] for i in indices]
+            if any(row["D_tokens"] != item["D"] for row in rows):
+                raise ValueError(f"Analytical token count mismatch for {key}")
+            truth[key] = dict(rows[0], **{
+                field: mean(r[field] for r in rows)
+                for field in ("K_reuse_true_bits", "K_cluster_true_bits", "delta_h_reuse_star")
+            })
+    return truth
+
+
+def ladder_metadata(rows, cell, base_seed):
+    seeds = {}
+    for r in rows:
+        seed = r.get("seed", r["config"].get("seed", base_seed))
+        idx = r.get("seed_idx", r["config"].get("seed_idx", seed - base_seed))
+        if idx not in (0, 1, 2):
+            raise ValueError(f"Unexpected seed index for {cell['name']}")
+        depth, frequency = cluster_histogram(r["cluster_counts"])
+        counts = dict(zip((str(int(n)) for n in depth), map(int, frequency), strict=True))
+        shape = (seed, r["D"], counts)
+        if seeds.setdefault(idx, shape) != shape:
+            raise ValueError(f"Inconsistent dataset within seed {idx} for {cell['name']}")
+        if "M" in cell and counts != {str(cell["n"]): cell["M"]}:
+            raise ValueError(f"Unexpected grid geometry for {cell['name']}")
+        budget = cell.get("budget", cell["M"] * cell["n"] * 256 if "alpha" in cell else r["D"])
+        if r["D"] != budget or ("cap" in cell and max(depth) > cell["cap"]):
+            raise ValueError(f"Unexpected budget or cap for {cell['name']}")
+    indices = sorted(seeds)
+    return dict(D=mean(seeds[i][1] for i in indices), cluster_counts=seeds[indices[0]][2],
+                cluster_counts_by_seed=[seeds[i][2] for i in indices], seed_indices=indices,
+                D_by_seed={i: seeds[i][1] for i in indices})
+
+
+def study_fits(items, config):
+    accepted = [r for r in items if r["status"] == "ok" and r["se_ln_p_sat"] is not None and "M" in r]
+    grid = config["grid"]
+    inter = {
+        n: fit_inter_cluster_slice_power_law([r for r in accepted if r["n"] == n and r["breadth"]])
+        for n in grid["breadth_depths"]
+    }
+    intra = {
+        m: fit_intra_cluster_slice_hill([r for r in accepted if r["M"] == m and r["depth"]])
+        for m in grid["depth_widths"]
+    }
+    calibration = [r for r in items if r["role"] == "calibration" and r["rungs"]]
+    blind = [r for r in items if r["role"] == "blind" and r["rungs"]]
+    return dict(inter_cluster=inter, intra_cluster=intra, joint=fit_clustered_scaling_law(accepted),
+                continuous=compare_capacity_surfaces(calibration, blind))
+
+
+def matched_residue_contrast(items):
+    full = items.get("blind_natural_16x")
+    capped = items.get("blind_natural_16x_capped64")
+    if not full or not capped:
+        return None
+    baseline = {r["P_total"]: r for r in full["rungs"]}
+    matches = []
+    for row in capped["rungs"]:
+        other = baseline.get(row["P_total"])
+        if other and row["seeds"] == other["seeds"]:
+            matches.append(dict(P_total=row["P_total"], seeds=row["seeds"],
+                                L_H_cal_capped_minus_full=row["L_H_cal"] - other["L_H_cal"]))
+    return dict(D=full["D"], P_sat_full=full["P_sat"], P_sat_capped=capped["P_sat"], matched_rungs=matches)
+
+
+def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs=8):
+    if config is None:
+        return _analyze_legacy(receipts, bootstrap_draws=bootstrap_draws, min_rungs=min_rungs)
+    unstageable = staged_cells(config).get(UNSTAGEABLE, {})
+    specs = {c["name"]: c for c in study_cells(config) if c["name"] not in unstageable}
+    ladders = defaultdict(list)
+    for row in receipts:
+        if ((row["arch"], row["objective"]) == (config["arch"], config["objective"])
+                and row["dataset"] in specs):
+            ladders[row["dataset"]].append(row)
+    if not ladders:
+        raise ValueError("No receipts for the selected study")
+    items = {}
+    for name, rows in sorted(ladders.items()):
+        cell = specs[name]
+        metadata = ladder_metadata(rows, cell, config["seed"])
+        rungs = aggregate_multiseed_rungs(rows)
+        estimate = estimate_saturation_scale(rungs, bootstrap_draws=bootstrap_draws, min_rungs=min_rungs)
+        items[name] = dict(dataset=name, arch=config["arch"], objective=config["objective"],
+                           optimal_intervals=optimal_intervals(rungs),
+                           **{k: v for k, v in cell.items() if k != "name"}, **metadata, **estimate,
+                           rungs=[{k: r[k] for k in ("rung", "P_total", "L_H_cal", "SE_3", "SEM", "n_seeds", "seeds")
+                                   if k in r} for r in rungs])
+    alpha_values = config.get("alphas", [])
+    if alpha_values:
+        fits = {str(alpha): study_fits([r for r in items.values() if r["alpha"] == alpha], config)
+                for alpha in alpha_values}
+    else:
+        fits = study_fits(list(items.values()), config)
+    synthetic = [r for r in items.values() if "alpha" in r and r["status"] == "ok"]
+    return dict(
+        benchmark=config["benchmark"], saturation=list(items.values()), fits=fits,
+        missing_ladders=sorted(specs.keys() - ladders.keys()), n_receipts=sum(map(len, ladders.values())),
+        unstageable_cells=unstageable,
+        blind_contrast=matched_residue_contrast(items),
+        mdl_tracking=evaluate_synthetic_mdl_tracking(synthetic, average_truth(truth or {}, synthetic)),
+    )
+
+
 def write_summaries(summary, output_dir):
     root = Path(output_dir)
     write_json_with_sha256(root / "summary.json", summary)
     for name, rows in summary.items():
-        if not rows:
+        if not rows or not isinstance(rows, list) or not isinstance(rows[0], dict):
             continue
         path = root / f"{name}.csv"
         with path.open("w", newline="") as f:
@@ -171,7 +305,10 @@ def load_receipts(sources):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--receipts", nargs="+", type=Path, default=[Path("results/capacity_scaling")])
+    parser.add_argument("--study", "--config", type=Path)
+    parser.add_argument("--data-root", type=Path)
+    parser.add_argument("--true-demand", type=Path)
+    parser.add_argument("--receipts", nargs="+", type=Path)
     parser.add_argument("--output-dir", type=Path, help="directory for summary.json and per-table CSV files")
     parser.add_argument("--output-json", "--output", dest="output_json", type=Path, help="summary JSON file")
     parser.add_argument("--bootstrap-draws", type=int, default=400)
@@ -182,11 +319,20 @@ def main():
         if output_json:
             parser.error("--output-dir names a JSON file but --output-json is also set")
         output_dir, output_json = None, output_dir
+    config = load_config(args.study) if args.study else None
+    if config and args.data_root:
+        config["data_root"] = str(args.data_root)
+    receipt_root = Path(config["output_root"]) if config else Path("results/capacity_scaling")
     if not (output_dir or output_json):
-        parser.error("one of --output-dir or --output-json/--output is required")
-
+        if config is None:
+            parser.error("Specify --output-dir or --output-json when no study is selected")
+        output_json = receipt_root / "summary.json"
+    truth_path = args.true_demand or (Path(config["data_root"]) / TRUTH if config else None)
+    truth = (load_truth(truth_path, master_seed=config["seed"] if config else None)
+             if truth_path and (args.true_demand or truth_path.exists()) else None)
     summary = analyze(
-        load_receipts(args.receipts), bootstrap_draws=args.bootstrap_draws, min_rungs=args.min_rungs
+        load_receipts(args.receipts or [receipt_root]), config=config, truth=truth,
+        bootstrap_draws=args.bootstrap_draws, min_rungs=args.min_rungs,
     )
     if output_dir:
         write_summaries(summary, output_dir)

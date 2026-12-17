@@ -169,9 +169,13 @@ def load_dataset_bundle(
     device="cpu",
     is_random_pool=False,
     min_holdout_sequences=32,
+    min_homolog_sequences=None,
     max_train_eval_seqs=MAX_TRAIN_EVAL_SEQS,
+    max_eval_seqs_per_fold=MAX_TRAIN_EVAL_SEQS,
     seed=0,
 ) -> DatasetBundle:
+    if max_eval_seqs_per_fold < 1:
+        raise ValueError("Expected a positive evaluation fold cap")
     train = load_archive(train_path)
     names, counts = np.unique(train.cluster_ids, return_counts=True)
     # A negative archive ID is local to that archive. Its synthetic row name
@@ -180,6 +184,8 @@ def load_dataset_bundle(
         names if train.named_clusters is None else train.cluster_ids[train.named_clusters]
     )
     eff_min_h = min(min_holdout_sequences, max(8, 2 * len(seen_cluster_names)))
+    if min_homolog_sequences is not None:
+        eff_min_h = min_homolog_sequences
     train_sequences = set() if is_random_pool else train.sequences()
     audit = {"train": train.counts()}
     splits = {"H": [], "F": []}
@@ -208,11 +214,20 @@ def load_dataset_bundle(
                     raise ValueError(f"Sequence overlap between {tier} splits in {label}")
                 held_out.update(sequences)
             audit[label] = dict(pre_filter=before, post_filter=split.counts())
+            if split.n_sequences > max_eval_seqs_per_fold:
+                # Audit the complete split before systematic sampling in cluster order.
+                rng = np.random.default_rng([seed, i, int(tier == "F")])
+                order = np.lexsort((rng.random(split.n_sequences), split.cluster_ids))
+                positions = (np.arange(max_eval_seqs_per_fold) + rng.random()) * (
+                    split.n_sequences / max_eval_seqs_per_fold
+                )
+                split = split.subset(order[positions.astype(int)])
+                audit[label]["evaluated"] = split.counts()
             splits[tier].append(split.to(device))
     train = train.to(device)
     return DatasetBundle(
         train,
-        train_eval_sets(train, max_train_eval_seqs, seed),
+        train_eval_sets(train, min(max_train_eval_seqs, max_eval_seqs_per_fold), seed),
         splits["H"],
         splits["F"],
         counts.astype(np.int64),
@@ -264,8 +279,9 @@ def plan_batches(split, batch_tokens, *, seed=None, rank=0, world_size=1):
     while start < len(sizes):
         end = min(len(sizes), start + max(1, batch_tokens // int(sizes[start])))
         while True:
-            width = int(widths[start:end].max())
             total = int(prefix[end] - prefix[start])
+            longest = int(sizes[start:end].max())
+            width = longest if total == longest * (end - start) else int(widths[start:end].max())
             if end == start + 1 or (total <= batch_tokens and total > 0.98 * width * (end - start)):
                 break
             end = start + max(
@@ -292,7 +308,6 @@ class Batch:
     input_ids: torch.Tensor
     targets: torch.Tensor
     valid_mask: torch.Tensor
-    valid_indices: torch.Tensor
     loss_indices: torch.Tensor
     struct_3di: torch.Tensor | None
     has_pad: bool
@@ -300,6 +315,7 @@ class Batch:
     def model_args(self):
         return dict(
             valid_mask=self.valid_mask,
+            has_pad=self.has_pad,
             loss_indices=self.loss_indices,
             struct_3di=self.struct_3di,
         )
@@ -308,7 +324,7 @@ class Batch:
 def make_batch(split, plan, objective, *, mask_pass=None):
     rows = plan.indices
     # Align the SDPA bias stride without charging alignment padding to the bucket.
-    width = ((plan.width + 7) // 8) * 8
+    width = ((plan.width + 7) // 8) * 8 if plan.has_pad else plan.width
     has_pad = plan.tokens != width * len(rows)
     pos = torch.arange(width, device=split.device)
     lengths = split.lengths[rows].long()
@@ -318,18 +334,18 @@ def make_batch(split, plan, objective, *, mask_pass=None):
     struct = split.struct_3di_flat
     if struct is not None:
         struct = struct[flat].long().masked_fill(~valid, STRUCT_3DI_PAD_ID)
-    indices = torch.arange(plan.tokens, device=split.device)
-    if has_pad:
-        gaps = (width - lengths).cumsum(0)
-        indices = indices + (gaps - (width - lengths)).repeat_interleave(lengths, output_size=plan.tokens)
     if objective == "ar":
         inputs = torch.nn.functional.pad(targets[:, :-1], (1, 0), value=SPECIAL_TOKEN_ID)
         inputs.masked_fill_(~valid, PAD_TOKEN_ID)
-        selected = indices
+        selected = (torch.nonzero_static(valid.flatten(), size=plan.tokens).flatten()
+                    if has_pad else torch.arange(plan.tokens, device=split.device))
     elif objective == "mlm_15":
         if mask_pass is None:
             k = plan.training_sites(objective)
-            selected = indices[torch.rand(plan.tokens, device=split.device).topk(k, sorted=False).indices]
+            keys = torch.rand(valid.shape, device=split.device)
+            if has_pad:
+                keys.masked_fill_(~valid, -1)
+            selected = keys.flatten().topk(k, sorted=False).indices
         else:
             n = plan.pass_counts[mask_pass]
             # SplitMix64 on (sequence, position). Mask signed shifts to zero-fill.
@@ -347,4 +363,4 @@ def make_batch(split, plan, objective, *, mask_pass=None):
         inputs.view(-1).index_fill_(0, selected, SPECIAL_TOKEN_ID)
     else:
         raise ValueError(f"Unknown objective {objective}")
-    return Batch(inputs, targets, valid, indices, selected, struct, has_pad)
+    return Batch(inputs, targets, valid, selected, struct, has_pad)

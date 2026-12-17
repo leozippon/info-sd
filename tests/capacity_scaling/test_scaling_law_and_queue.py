@@ -14,10 +14,8 @@ import pytest
 
 from scripts.capacity_scaling import analyze_capacity_scaling, run_spot_queue
 from scripts.capacity_scaling.analyze_capacity_scaling import analyze, write_summaries
-from scripts.capacity_scaling.build_experiment_manifests import DEFAULT_CONFIG, WAVES, build_manifest
-from scripts.capacity_scaling.run_capacity_scaling import read_manifest
 from scripts.capacity_scaling.run_spot_queue import acquire_lease, run_queue
-from src.infosd.capacity_scaling.backbones import ARCH_NAMES, LADDER_RUNGS
+from src.infosd.capacity_scaling.backbones import LADDER_RUNGS
 from src.infosd.capacity_scaling.scaling_law import (
     estimate_saturation_scale,
     evaluate_regret_bracket,
@@ -43,8 +41,10 @@ def test_saturation_and_regret(tmp_path):
     rows = _ladder()
     result = estimate_saturation_scale(rows, bootstrap_draws=40)
     assert result["status"] == "ok"
-    expected = 3e6 * math.expm1(0.01 / (0.12 * 0.6)) ** (-0.6)
+    expected = 3e6
     assert result["P_sat"] == pytest.approx(expected, rel=0.07)
+    assert result["P_knee"] == result["P_sat"]
+    assert result["turning_bracket"][0] < expected < result["turning_bracket"][1]
     assert result["ci_lo"] < result["P_sat"] < result["ci_hi"]
     assert result["isotonic_consistent"] and result["se_ln_p_sat"] > 0
     bracket = evaluate_regret_bracket(rows, expected)
@@ -95,8 +95,8 @@ def test_saturation_and_regret(tmp_path):
 
 def test_mid_wave_directory_analysis(tmp_path):
     root = tmp_path / "results/capacity_scaling"
-    manifest = build_manifest(json.loads(DEFAULT_CONFIG.read_text()), "primary_ar")
-    write_json_with_sha256(root / "manifests/primary_ar.json", manifest)
+    manifest = dict(wave="coarse_anchor", tasks=[])
+    write_json_with_sha256(root / "manifests/coarse_anchor.json", manifest)
     rungs = {"dense_transformer": 3, "sparse_moe": 2, "gated_conv": 2}
     for arch, count in rungs.items():
         for rung, row in zip(LADDER_RUNGS, _ladder()[:count]):
@@ -111,9 +111,9 @@ def test_mid_wave_directory_analysis(tmp_path):
                 config={"role": "calibration"},
             )
             write_json_with_sha256(root / f"inter_cluster_M4/{arch}/ar/{rung}.json", receipt)
-    (root / "inter_cluster_M4/gated_conv/ar/.r02.tmp.json").write_text("{")
+    (root / "inter_cluster_M4/gated_conv/ar/.p0217k.tmp.json").write_text("{")
     (root / ".rsync").mkdir()
-    (root / ".rsync/r02.json").write_text("{")
+    (root / ".rsync/p0217k.json").write_text("{")
 
     def run(*args):
         command = [sys.executable, "-B", analyze_capacity_scaling.__file__, "--bootstrap-draws", "10", *args]
@@ -139,7 +139,7 @@ def test_mid_wave_directory_analysis(tmp_path):
 
     result = run("--receipts", root / "manifests", "--output-json", tmp_path / "empty.json")
     assert result.returncode != 0 and "No run receipts found" in result.stderr
-    malformed = root / "inter_cluster_M4/gated_conv/ar/r03.json"
+    malformed = root / "inter_cluster_M4/gated_conv/ar/p0432k.json"
     write_json_with_sha256(malformed, {"arch": "gated_conv"})
     result = run("--output-json", tmp_path / "malformed.json")
     assert result.returncode != 0 and "KeyError: 'config'" in result.stderr
@@ -150,7 +150,7 @@ def test_mid_wave_directory_analysis(tmp_path):
 
 
 def test_scan_waits_once_for_late_sidecar(tmp_path, monkeypatch):
-    path = tmp_path / "r00.json"
+    path = tmp_path / "p0056k.json"
     write_json_with_sha256(path, {"config": {}})
     sidecar = Path(f"{path}.sha256")
     content = sidecar.read_text()
@@ -172,7 +172,7 @@ def test_saturation_after_precise_overcapacity_rebound():
     for row in rows[-2:]:
         row["L_H_cal"] += 0.17
     fit = estimate_saturation_scale(rows, bootstrap_draws=40)
-    expected = 3e6 * math.expm1(0.01 / (0.12 * 0.6)) ** (-0.6)
+    expected = 3e6
     assert fit["status"] == "ok"
     assert fit["P_sat"] == pytest.approx(expected, rel=0.1)
     assert fit["L_inf"] == pytest.approx(3, abs=0.003)
@@ -188,8 +188,7 @@ def test_saturation_refusals():
     assert result["status"] == "refused_unsaturated" and result["P_sat"] is None
     assert result["P_sat_lower_bound"] == rows[-1]["P_total"]
     sharp_elbow = estimate_saturation_scale(_ladder(0.04, 0), bootstrap_draws=40)
-    assert sharp_elbow["status"] == "ok" and sharp_elbow["tau_s"] == pytest.approx(0.10)
-    assert sharp_elbow["P_sat"] == pytest.approx(3e6, rel=0.15)
+    assert sharp_elbow["status"] == "refused_bound_pinned"
     wobbly = _ladder(0.5, 0.0005)
     wobbly[-3]["L_H_cal"] += 0.06
     wobbly[-1]["L_H_cal"] += 0.025
@@ -203,9 +202,9 @@ def test_saturation_refusals():
     assert all(pinned[k] is None for k in ("P_sat", "P_slope", "L_inf", "predictions", "P_sat_0.01"))
     rows[0]["n_layers"] = 3
     rows[1]["calibration_status"] = "refused_miscalibrated"
-    assert estimate_saturation_scale(rows[:9])["status"] == "refused_insufficient_rungs"
+    assert estimate_saturation_scale(rows[:8])["status"] == "refused_insufficient_rungs"
     censored = estimate_saturation_scale([dict(r, SE_3=0.1) for r in _ladder()], bootstrap_draws=20)
-    assert censored["status"] == "refused_bootstrap_censored" and censored["P_sat"] is None
+    assert censored["status"] == "ok" and censored["P_sat"] == pytest.approx(3e6, rel=0.05)
 
 
 @pytest.mark.parametrize("form", ["hill", "logarithmic"])
@@ -273,27 +272,46 @@ def test_lease_replacement_and_completed_skip(tmp_path):
     assert run_queue(tasks, ["0"], dry_run=True, max_tasks=1) == [str(receipt)]
 
 
-def test_queue_waits_for_peer_receipt(tmp_path, monkeypatch):
+def test_lease_heartbeat_keeps_owner_past_original_expiry(tmp_path):
+    path = tmp_path / "long-task.lease"
+    stale = 0.3
+    lease = acquire_lease(path, stale)
+    try:
+        token = path.read_text()
+        first = path.stat().st_mtime
+        deadline = time.monotonic() + 5
+        while path.stat().st_mtime <= first + stale and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert path.stat().st_mtime > first + stale
+        assert acquire_lease(path, stale) is None
+        assert path.read_text() == token
+    finally:
+        lease.release()
+
+
+def test_queue_waits_for_peer_receipt(tmp_path):
     path = tmp_path / "peer.json"
     tasks = [dict(output_path=str(path))]
     lease = acquire_lease(f"{path}.lease", 30)
     delays = []
 
-    def complete(seconds):
-        delays.append(seconds)
-        write_json_with_sha256(path, {"complete": True})
+    class Stop:
+        def is_set(self):
+            return False
 
-    monkeypatch.setattr(run_spot_queue.time, "sleep", complete)
+        def wait(self, seconds):
+            delays.append(seconds)
+            write_json_with_sha256(path, {"complete": True})
     try:
         assert run_queue(tasks, ["0"]) == []
         assert not delays
-        assert run_queue(tasks, ["0"], wait_for_peers=True, stale_lease_sec=30) == []
+        assert run_queue(tasks, ["0"], wait_for_peers=True, stale_lease_sec=30, stopped=Stop()) == []
         assert delays == [3.0]
     finally:
         lease.release()
 
 
-def _queue_worker(task, devices):
+def _queue_worker(task, devices, slot):
     if task["name"] == "failed":
         raise SystemExit(7)
     if task["name"] == "missing":
@@ -339,83 +357,27 @@ def test_queue_drains_siblings_and_remaining_tasks(tmp_path, monkeypatch, capsys
     assert not list(tmp_path.glob("*.lease"))
 
 
-def test_manifest_waves_and_checksum(tmp_path):
-    config = json.loads(DEFAULT_CONFIG.read_text())
-    assert WAVES == ("primary_ar", "primary_mlm", "secondary", "full")
-    manifests = {wave: build_manifest(config, wave, large_task_gpus=4) for wave in WAVES}
-    assert [len(manifests[wave]["tasks"]) for wave in WAVES] == [1137, 1137, 177, 2451]
-    full = manifests["full"]["tasks"]
-    staged = [task for wave in WAVES[:-1] for task in manifests[wave]["tasks"]]
-    assert len({t["output_path"] for t in full}) == len(full) == len(staged)
-    assert {t["output_path"]: t for t in full} == {t["output_path"]: t for t in staged}
-    assert all(t["compile"] and t["early_stop"] for t in full)
-    assert all(t["gpus_per_task"] == 1 for t in full if t["rung"] <= "r10")
-    assert {t["dataset"] for t in full if t["gpus_per_task"] == 4} == {
-        "m64_16m",
-        "m1024_16m",
-        "cath25m_full",
-        "uniform_D16p0M",
-        "uniform_D56p0M",
-    }
-    assert all(len(t["holdout_H_paths"]) == len(t["holdout_F_paths"]) == 3 for t in full)
-    windows = {
-        (0, 7): [
-            "inter_cluster_M4", "inter_cluster_M8", "inter_cluster_M16",
-            *(f"intra_cluster_{depth}n{n}" for depth in ("", "deep_") for n in (1, 2, 4, 8)),
-        ],
-        (0, 8): [
-            "inter_cluster_M32", "inter_cluster_M64", "uniform_D0p4M",
-            *(f"intra_cluster_n{n}" for n in (16, 32, 64, 128)),
-            *(f"intra_cluster_deep_n{n}" for n in (16, 32, 64, 128, 256, 512, 1024)),
-        ],
-        (1, 9): ["inter_cluster_M128", "inter_cluster_M256", "intra_cluster_n256", "uniform_D2p0M"],
-        (2, 11): ["intra_cluster_n430", "m64_16m", "inter_cluster_M512"],
-        (3, 12): [
-            "m1024_16m", "inter_cluster_M1024", "inter_cluster_M2048", "cath25m_full", "uniform_D16p0M",
-            "pruned_ncap32", "pruned_ncap64", "unpruned_matched_ncap32", "unpruned_matched_ncap64",
-        ],
-        (4, 12): ["uniform_D56p0M"],
-    }
-    expected = {wave: set() for wave in WAVES[:-1]}
-    for (lo, hi), names in windows.items():
-        for name in names:
-            for rung in LADDER_RUNGS[lo : hi + 1]:
-                expected["primary_ar"].add((name, "ar", rung))
-                expected["primary_mlm"].add((name, "mlm_15", rung))
-    for objective in ("ar", "mlm_15"):
-        for rung in LADDER_RUNGS[1:8]:
-            expected["secondary"].add(("random_natural_freq_64m", objective, rung))
-    variants = ("unconditioned", "conditioned", "subordinate_coarse", "subordinate_3di", "competition_3di")
-    for variant in variants:
-        for rung in LADDER_RUNGS[1:10]:
-            expected["secondary"].add((f"m64_16m_{variant}", "mlm_15", rung))
-    for wave, grid in expected.items():
-        tasks = manifests[wave]["tasks"]
-        assert len(tasks) == len(grid) * len(ARCH_NAMES)
-        for arch in ARCH_NAMES:
-            assert {(t["dataset"], t["objective"], t["rung"]) for t in tasks if t["arch"] == arch} == grid
-    assert all(t["is_random_pool"] == (t["dataset"] == "random_natural_freq_64m") for t in full)
-    blind = {"m64_16m", "m1024_16m", "intra_cluster_n256"}
-    assert all(t["role"] == "blind" for t in full if t["dataset"] in blind)
-    n256 = next(t for t in full if t["dataset"] == "intra_cluster_n256")
-    parent = Path(config["data_root"]) / "demand_scaling/intra_cluster_M64"
-    assert n256["train_path"] == str(parent / "train_n256.npz")
-    assert n256["holdout_H_paths"] == [str(parent / f"reserved_M64_set{i}.npz") for i in range(3)]
-    target = tmp_path / "study.json"
-    write_json_with_sha256(target, manifests["secondary"])
-    assert read_manifest(target) == manifests["secondary"]["tasks"]
-    target.write_text("{}")
-    with pytest.raises(ValueError, match="checksum"):
-        read_manifest(target)
+
+def _packed_worker(task, devices, slot):
+    task["ready"][task["index"]].set()
+    if task["index"] < 3:
+        assert all(flag.wait(30) for flag in task["ready"][:3])
+        assert not task["ready"][3].is_set()
+        task["checked"][task["index"]].set()
+        assert all(flag.wait(30) for flag in task["checked"])
+    write_json_with_sha256(task["output_path"], dict(device=devices[0], slot=slot))
 
 
-def test_manifest_defaults_and_root_relative_holdout():
-    config = json.loads(DEFAULT_CONFIG.read_text())
-    spec = dict(name="example", role="blind", train="sample/train.npz", holdout_H="shared/H{split}.npz")
-    config["datasets"] = [spec, spec]
-    tasks = build_manifest(config, "full")["tasks"]
-    assert len(tasks) == len(ARCH_NAMES) * len(LADDER_RUNGS)
-    assert tasks[0]["holdout_H_paths"][0] == str(Path(config["data_root"]) / "shared/H0.npz")
-    spec.update(min_rung="r05", max_rung="r04")
-    with pytest.raises(ValueError, match="rung window"):
-        build_manifest(config, "full")
+def test_three_slots_share_one_gpu(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_spot_queue, "_worker", _packed_worker)
+    ctx = mp.get_context("spawn")
+    ready, checked = [ctx.Event() for _ in range(4)], [ctx.Event() for _ in range(3)]
+    tasks = [
+        dict(index=i, P_total=56_000, D=5_000_000, ready=ready, checked=checked,
+             output_path=str(tmp_path / f"task_{i}.json"))
+        for i in range(4)
+    ]
+    assert len(run_queue(tasks, [0])) == 4
+    receipts = [json.loads(Path(t["output_path"]).read_text()) for t in tasks]
+    assert {r["slot"] for r in receipts[:3]} == {0, 1, 2}
+    assert all(r["device"] == "0" for r in receipts)

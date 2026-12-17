@@ -41,6 +41,8 @@ from .hamiltonian import (
     CONTACT_CUTOFF_ANGSTROM,
     DOMAIN_LENGTH,
     DOMAIN_HEADERS,
+    DOMAIN_SIGNATURE_SITES,
+    DOMAIN_SPARSE_SITES,
     domain_active_sites,
     DOMAIN_CONTACTS,
     N_DOMAINS,
@@ -1121,6 +1123,8 @@ def _domain_losses(ham):
     contact_gain, _ = _channel(ham.config.beta_contact, 5)
     anchor_gain = len(DOMAIN_HEADERS) * _channel(ham.config.beta_anchor, VOCAB_AA)[0] / SEQ_LEN
     site_gain *= domain_active_sites(ham.config) / DOMAIN_LENGTH
+    # Unknown favorites average to uniform for F. Known favorites help H even with no context.
+    site_gain += DOMAIN_SIGNATURE_SITES * _channel(ham.config.beta_cons, VOCAB_AA)[0] / DOMAIN_LENGTH
     global_gain *= len(ham.domain_pairs) / SEQ_LEN
     contact_gain *= ham.contact_edges.shape[1] / SEQ_LEN
     # Probability the other endpoint belongs to a different disjoint evaluation pass.
@@ -1158,7 +1162,9 @@ def domain_identification(solver, m, *, draws=16, visible=54):
             # Universal terms cancel. A singly visible contact endpoint has
             # uniform class marginal. Normalize visible active sites only.
             logp = -ham.site_fields[rows[:, None], obs, seq[obs]].sum(axis=1)
-            active = ham.site_fields[rows[:, None], obs].min(-1) < 0
+            sparse_obs = obs[obs < d * DOMAIN_LENGTH + 2 + DOMAIN_SPARSE_SITES]
+            active = ham.site_fields[rows[:, None], sparse_obs].min(-1) < 0
+            # Each visible signature has the same normalizer under every competing table.
             logp -= active.sum(1) * math.log((math.exp(ham.config.beta_site_sparse) + 3) / 4)
             interaction = ham.contact_couplings[
                 rows[:, None], np.arange(slots.start, slots.stop), seq[i], seq[j]
@@ -1175,16 +1181,18 @@ def domain_identification(solver, m, *, draws=16, visible=54):
     # Average over random supports. Maclaurin's inequality bounds the
     # expected product on a visible subset by the mean affinity to its size.
     active = domain_active_sites(ham.config)
-    available = DOMAIN_LENGTH - 2
+    available = DOMAIN_SPARSE_SITES
     _, affinity = _channel(ham.config.beta_site_sparse, 4)
     p = 1 / (1 + 3 * math.exp(-ham.config.beta_site_sparse))
     mixed = (math.sqrt(p) + math.sqrt(3 * (1 - p))) / 2
+    cons_affinity = _channel(ham.config.beta_cons, VOCAB_AA)[1]
+    cons_gap = DOMAIN_SIGNATURE_SITES * (1 - 1 / VOCAB_AA) * (1 - cons_affinity)
     average = 0.0
     for overlap in range(active + 1):
         probability = math.comb(active, overlap) * math.comb(available - active, active - overlap)
         probability /= math.comb(available, active)
         gap = overlap * 0.75 * (1 - affinity) + 2 * (active - overlap) * (1 - mixed)
-        average += probability * (1 - gap / DOMAIN_LENGTH) ** visible
+        average += probability * (1 - (gap + cons_gap) / DOMAIN_LENGTH) ** visible
     remaining = math.log1p((max(table_counts) - 1) * average) / LN2
     losses = _domain_losses(ham)
     cluster_gain = losses["L_F_mlm15_star"] - losses["L_H_mlm15_star"]
@@ -1236,7 +1244,9 @@ def _domain_demand(ham, ms, ns, eps, device):
     global_gain, ag = _channel(cfg.beta_hop1_pair, 5)
     site_gain, ah = _channel(cfg.beta_site_sparse, 4)
     contact_gain, aj = _channel(cfg.beta_contact, 5)
-    draws = np.arange(513, dtype=np.float64)
+    cons_gain, ac = _channel(cfg.beta_cons, VOCAB_AA)
+    max_multiplicity = max(np.bincount(col).max() for col in ham.motif_table_ids[:max(ms)].T)
+    draws = np.arange(max(513, int(max(ns) * max_multiplicity) + 8), dtype=np.float64)
     pairs = len(ham.domain_pairs)
     anchor_gain, aa = _channel(cfg.beta_anchor, VOCAB_AA)
     grammar = pairs * _discrete_curve(5, global_gain, draws)
@@ -1244,13 +1254,16 @@ def _domain_demand(ham, ms, ns, eps, device):
     # Divide the support entropy across preferences for the MI interpolation.
     # Bound the support and preference uncertainties separately below.
     active = domain_active_sites(cfg)
-    available = DOMAIN_LENGTH - 2
+    available = DOMAIN_SPARSE_SITES
     sites = 5 * active
     mask_bits = math.log2(math.comb(available, active))
     fields = sites * _discrete_curve(4 * 2 ** (mask_bits / sites), site_gain / 5, draws)
     permutations = math.factorial(5)
     contacts = DOMAIN_CONTACTS * _discrete_curve(2 * permutations, contact_gain, draws)
-    cluster = fields + contacts
+    cluster = fields + contacts + DOMAIN_SIGNATURE_SITES * _discrete_curve(VOCAB_AA, cons_gain, draws)
+    # The constant tail contributes zero excess, even when tables have very different depths.
+    grammar = grammar[:np.searchsorted(grammar, grammar[-1]) + 2]
+    cluster = cluster[:np.searchsorted(cluster, cluster[-1]) + 2]
     grid, identification = {}, {}
     for m in ms:
         counts = np.concatenate([np.unique(col, return_counts=True)[1] for col in ham.motif_table_ids[:m].T])
@@ -1274,6 +1287,7 @@ def _domain_demand(ham, ms, ns, eps, device):
             # Distinct permutations disagree in at least two of five rows.
             contact_residual = math.log2(1 + 119 * (0.6 + 0.4 * aj)**n + permutations * cross**n)
             residual += DOMAIN_CONTACTS * contact_residual
+            residual += DOMAIN_SIGNATURE_SITES * math.log2(1 + (VOCAB_AA - 1) * ac**n)
             global_residual = pairs * math.log2(1 + 4 * ag**(m * n))
             global_residual += len(DOMAIN_HEADERS) * math.log2(1 + 19 * aa**(m * n))
             cells[f"n{n}"] = dict(

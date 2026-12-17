@@ -116,7 +116,7 @@ def test_regime_stop_uses_only_pool_deterioration():
 
 def test_rescore_receipt_trajectories(tmp_path, capsys):
     root, output = tmp_path / "receipts", tmp_path / "copies"
-    relative = "dense_transformer/ar/r00.json"
+    relative = "dense_transformer/ar/p0056k.json"
     path = root / relative
     doc = dict(config={}, trajectory=[_point(10, 3.0, H_0 + 0.01)], L_H_cal=None)
     write_json_with_sha256(path, doc)
@@ -170,7 +170,7 @@ def _task(tmp_path):
     return dict(
         dataset="tiny",
         arch="dense_transformer",
-        rung="r00",
+        rung="p0056k",
         objective="mlm_15",
         train_path=archive("train", 12),
         holdout_H_paths=[archive(f"h{i}", 3) for i in range(3)],
@@ -185,23 +185,21 @@ def _task(tmp_path):
 @pytest.mark.parametrize("objective", ["ar", "mlm_15"])
 def test_full_split_coverage(tmp_path, objective):
     split = load_archive(_task(tmp_path)["train_path"])
-    logits, targets = cache_split_logits(build_backbone("sparse_moe", "r00", objective), split, objective, 48)
+    logits, targets = cache_split_logits(build_backbone("sparse_moe", "p0056k", objective), split, objective, 48)
+    if objective == "mlm_15":
+        model = build_backbone("dense_transformer", "p0056k")
+        fast = cache_split_logits(model, split, objective, 48, mask_passes=(0,))
+        assert len(fast[1]) == sum((split.lengths + 6) // 7)
+        with pytest.raises(ValueError, match="distinct"):
+            cache_split_logits(model, split, objective, mask_passes=(0, 0))
     assert logits.shape == (split.total_tokens, 20)
     assert torch.equal(targets.sort().values, split.tokens_flat.long().sort().values)
 
 
 @pytest.mark.parametrize("synthetic", [False, True])
 def test_adaptive_schedule_and_resume(tmp_path, monkeypatch, synthetic):
-    schedule = trainer.compute_adaptive_schedule(4096)
-    assert (schedule["B_tok"], schedule["lr_scale"], schedule["S_total"]) == (2048, 0.35, 6000)
-    assert schedule["milestones"][0] == 0 and schedule["milestones"][-1] == 6000
-    assert trainer.compute_adaptive_schedule(20000)["milestones"][1] == 75
-    assert trainer.compute_adaptive_schedule(20000, s_min=20000)["milestones"][1] == 250
-    assert trainer.compute_adaptive_schedule(29_999_999)["S_total"] == 24000
-    assert trainer.compute_adaptive_schedule(30_000_000)["S_total"] == 36000
-    assert trainer.compute_adaptive_schedule(56_000_000)["S_total"] == 36000
-    assert trainer.compute_adaptive_schedule(56_000_000, s_max=24000)["S_total"] == 24000
     task = _task(tmp_path)
+    task["schedule"].update(s_min=12, s_max=12, n_milestones=10)
     if synthetic:
         task.update(model=dict(dropout=0.1), weight_decay=0.05)
         task["schedule"]["cooldown_frac"] = 0.85
@@ -210,7 +208,11 @@ def test_adaptive_schedule_and_resume(tmp_path, monkeypatch, synthetic):
 
     def interrupt(*args, **state):
         save(*args, **state)
-        raise InterruptedError
+        if state["step"] == 5:
+            assert len(state["snapshots"]) == 4
+            assert all(v.dtype == torch.bfloat16 and v.device.type == "cpu"
+                       for snapshot in state["snapshots"].values() for v in snapshot.values())
+            raise InterruptedError
 
     with monkeypatch.context() as context:
         context.setattr(trainer, "save_checkpoint", interrupt)
@@ -221,16 +223,21 @@ def test_adaptive_schedule_and_resume(tmp_path, monkeypatch, synthetic):
     result = trainer.run_capacity_scaling(task)
     assert result["config"] == task
     assert result["trajectory"] == baseline["trajectory"]
-    assert result["steps_completed"] == 3 and trainer.valid_receipt(task["output_path"])
+    assert result["steps_completed"] == 12 and trainer.valid_receipt(task["output_path"])
+    assert not (tmp_path / "tiny.pt").exists()
+    assert result["screening_trajectory"] == baseline["screening_trajectory"]
+    assert len(result["trajectory"]) == 4 < len(result["screening_trajectory"])
+    assert result["trajectory"][-1]["step"] == 12
+    assert select_cross_fitted_trajectory_optimum(result["trajectory"])["L_H_cal"] == result["L_H_cal"]
     (tmp_path / "train.npz").unlink()
     assert trainer.run_capacity_scaling(task) == result
 
 
 def test_microbatch_caps_preserve_global_update_budget():
     budget = 65536
-    assert trainer._micro_batch_tokens(budget, 1, "r12") == 16384
-    assert trainer._micro_batch_tokens(budget, 1, "r11") == 32768
-    assert trainer._micro_batch_tokens(budget, 1, "r10") == budget
+    assert trainer._micro_batch_tokens(budget, 1, 1024) == 16384
+    assert trainer._micro_batch_tokens(budget, 1, 768) == 32768
+    assert trainer._micro_batch_tokens(budget, 1, 512) == budget
 
     lengths = torch.full((512,), 256)
     ids = np.arange(len(lengths))
@@ -272,20 +279,49 @@ def test_random_pool_empirical_prefix_and_holdout(tmp_path, monkeypatch):
     assert result["trajectory"][0]["c_used"] == 0 < result["c_used"]
     assert result["c_used"] == pytest.approx(96 * (entropy - result["L_T"]) / p)
     assert result["L_H_random"] > 0 and math.isfinite(result["L_H_random"])
-    checkpoint = torch.load(tmp_path / "tiny.pt", weights_only=False)
-    assert all(g["lr"] == g["peak_lr"] for g in checkpoint["optimizer"]["param_groups"])
+    assert not (tmp_path / "tiny.pt").exists()
+
+
+def test_balanced_schedule():
+    previous = 0
+    for d in np.geomspace(10_000, 500_000_000, 100).astype(int):
+        schedule = trainer.compute_adaptive_schedule(d)
+        batch, steps = schedule["B_tok"], schedule["S_total"]
+        assert 2048 <= batch <= 262144 and batch >= previous
+        assert 36 <= batch * steps / d <= 96
+        previous = batch
+        milestones = schedule["milestones"]
+        assert len(milestones) == len(set(milestones)) == 16
+        assert [milestones[i] for i in (0, 7, 8, 15)] == [round(f * steps) for f in (0.04, 0.4, 0.45, 1)]
+        assert schedule["cooldown_frac"] == 0.25
+
+
+def test_failed_receipt_preserves_candidates(tmp_path, monkeypatch):
+    task = _task(tmp_path)
+    def fail(*args):
+        raise OSError("write failed")
+    with monkeypatch.context() as ctx:
+        ctx.setattr(trainer, "write_json_with_sha256", fail)
+        with pytest.raises(OSError, match="write failed"):
+            trainer.run_capacity_scaling(task)
+    path = tmp_path / "tiny.pt"
+    state = torch.load(path, weights_only=False)["progress"]
+    assert state["step"] in state["snapshots"]
+    result = trainer.run_capacity_scaling(task)
+    assert result["screening_trajectory"] == state["trajectory"]
+    assert not path.exists()
 
 
 def test_synthetic_cooldown_and_residual_dropout():
-    assert trainer.wsd_multiplier(80, 100) == 1
+    assert trainer.wsd_multiplier(75, 100) == 1
     assert trainer.wsd_multiplier(80, 100, cooldown_frac=0.85) == pytest.approx(0.1 + 0.9 * 20 / 85)
     with pytest.raises(ValueError, match="cooldown_frac"):
         trainer.compute_adaptive_schedule(4096, cooldown_frac=0)
     schedule = trainer.compute_adaptive_schedule(16 * 96 * 256, s_min=2500, cooldown_frac=0.85)
-    assert schedule["S_total"] == 3840 and schedule["cooldown_frac"] == 0.85
+    assert schedule["S_total"] >= 2500 and schedule["cooldown_frac"] == 0.85
     inputs = torch.randint(20, (2, 16))
-    plain = build_backbone("dense_transformer", "r00")
-    regularized = build_backbone("dense_transformer", "r00", dropout=0.1)
+    plain = build_backbone("dense_transformer", "p0056k")
+    regularized = build_backbone("dense_transformer", "p0056k", dropout=0.1)
     regularized.load_state_dict(plain.state_dict())
     assert not torch.equal(regularized(inputs), regularized(inputs))
     assert torch.equal(regularized.eval()(inputs), plain(inputs))
@@ -356,7 +392,7 @@ def _distributed_worker(rank, rendezvous, task):
         assert result["steps_completed"] == 2
         split = load_archive(task["train_path"])
         torch.manual_seed(789)
-        model = build_backbone("dense_transformer", "r00", "ar")
+        model = build_backbone("dense_transformer", "p0056k", "ar")
         logits, targets = cache_split_logits(model, split, "ar", 48)
         assert logits.shape == (split.total_tokens, 20)
         assert torch.equal(targets.sort().values, split.tokens_flat.long().sort().values)
@@ -371,5 +407,17 @@ def test_uneven_distributed_training_and_evaluation(tmp_path):
         _distributed_worker, args=((tmp_path / "rendezvous").as_uri(), task), nprocs=2
     )
     assert trainer.valid_receipt(task["output_path"])
-    checkpoint = torch.load(tmp_path / "tiny.pt", weights_only=False)
-    assert len(checkpoint["rng"]) == 2
+    assert not (tmp_path / "tiny.pt").exists()
+
+def test_snapshots_cover_fold_optima_and_final():
+    model = torch.nn.Linear(2, 2)
+    snapshots, points = {}, []
+    for step in range(1, 10):
+        point = _point(step, 3.4)
+        for i, row in enumerate(point["folds"]):
+            row["L_H_pool_cal"] = 3 + abs(step - (i + 1)) * 0.01
+            row["L_H_test_cal"] = 0 if step == 8 else 4
+        points.append(point)
+        trainer._retain_candidates(model, points, snapshots, final=step == 9)
+        assert len(snapshots) <= 4
+    assert set(snapshots) == {1, 2, 3, 9}

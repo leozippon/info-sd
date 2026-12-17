@@ -1,112 +1,366 @@
-"""Build the unsupervised natural MLM study on shared storage."""
+"""Stage a resumable sequence-clustered natural benchmark on shared storage."""
 
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
-from contextlib import closing
-from datetime import datetime, timezone
+from contextlib import closing, contextmanager
 import hashlib
-from itertools import islice
-import math
+from itertools import chain
+import logging
+import os
 from pathlib import Path
+import math
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.capacity_scaling.build_p0_manifest import (
-    MMSEQS_AUDIT,
-    MMSEQS_CONFIG,
-    build_manifest,
-    load_config,
+from src.infosd.capacity_scaling.staging import (
+    cell_ready,
+    group_rows,
+    linked_archive,
+    publish_cell,
+    publish_path,
+    sampled_grid,
+    staging_lock,
+    write_archive,
+    write_npz,
 )
-from scripts.capacity_scaling.stage_p0_2d_datasets import _write_archive
+from src.infosd.capacity_scaling.study import (
+    INDEX,
+    MMSEQS_CONFIG,
+    SEED_INDICES,
+    UNSTAGEABLE,
+    WAVES,
+    cell_directory,
+    load_config,
+    seed_count,
+    staged_cells,
+    study_cells,
+)
 from src.infosd.core.amino_acids import AA20
-from src.infosd.core.io import write_json_with_sha256
+from src.infosd.core.io import write_json, write_json_with_sha256
+from src.infosd.capacity_scaling.trainer import valid_receipt
 from src.infosd.panmodal_arena.megacorpus import (
-    SequenceMegacorpusShard,
     Struct3DMegacorpusShard,
+    extract_uniprot_accession,
     write_ncaco_pdb_for_foldseek,
 )
 
 ALPHABET = AA20.encode()
 DECODE = bytes.maketrans(bytes(range(20)), ALPHABET)
 ENCODE = bytes.maketrans(ALPHABET, bytes(range(20)))
+VALID_TOKENS = bytes(range(20))
+FORBIDDEN = re.compile(r"OMG:|BFD|BFMD", re.IGNORECASE)
+LOG = logging.getLogger(__name__)
 
 
-def source_rows(path):
-    """Yield token bytes and optional aligned CA trace and 3Di tokens."""
-    if path.is_file():
-        with np.load(path, allow_pickle=False) as data:
-            if "sequences" in data:
-                for raw in data["sequences"]:
-                    seq = raw.encode() if isinstance(raw, str) else bytes(raw)
-                    yield seq.translate(ENCODE), None, None
-            elif "tokens_flat" in data:
-                tokens, offsets = data["tokens_flat"], data["offsets"]
-                if offsets[-1] != len(tokens):
-                    offsets = np.append(offsets, len(tokens))
-                if offsets[0] or np.any(np.diff(offsets) <= 0) or tokens.dtype != np.uint8:
-                    raise ValueError("Invalid flat input")
-                for a, b in zip(offsets, offsets[1:]):
-                    yield tokens[a:b].tobytes(), None, None
-            else:
-                rows = data["tokens"]
-                lengths = data.get("lengths", np.full(len(rows), rows.shape[1]))
-                for row, n in zip(rows, lengths, strict=True):
-                    if np.all((row[:n] >= 0) & (row[:n] < 20)):
-                        yield row[:n].astype(np.uint8).tobytes(), None, None
+def prepare_inputs(config, root, chunk_source, *, proxy=None, curated=True):
+    """Copy only the named input objects to the shared volume, or read them in place."""
+    cached = root / "inputs"
+    env = None if proxy is None else dict(os.environ, HTTP_PROXY=proxy, HTTPS_PROXY=proxy,
+                                          http_proxy=proxy, https_proxy=proxy)
+
+    def fetch(location):
+        remote = re.match(r"^[^/\\:]+:", location)
+        if remote is None:
+            if not Path(location).exists():
+                raise FileNotFoundError(location)
+            return location
+        key = hashlib.sha256(location.encode()).hexdigest()[:16]
+        name = Path(location[remote.end():]).name
+        if not name:
+            raise ValueError("Expected an object path on the rclone remote")
+        destination = cached / key / name
+        if not destination.is_file():
+            with publish_path(destination) as partial:
+                subprocess.run(["rclone", "copyto", location, str(partial)], check=True, env=env)
+        return str(destination)
+
+    inputs = [fetch(str(path)) for path in config["inputs"]]
+    layer1 = config.get("layer1")
+    if chunk_source is not None:
+        chunk_source = str(chunk_source)
+        indices = config.get("uniref90_chunk_indices", range(21, 63))
+        if (not indices or any(type(i) is not int or not 21 <= i <= 62 for i in indices)
+                or len(set(indices)) != len(indices)):
+            raise ValueError("UniRef90 chunk indices must be distinct integers from 21 through 62")
+        prefix = chunk_source if chunk_source.endswith(":") else f"{chunk_source.rstrip('/')}/"
+        inputs.extend(fetch(prefix + config["uniref90_chunks"].format(chunk=i)) for i in indices)
+        if layer1 == "layer1_clean_acc_fam.tsv.gz":
+            layer1 = prefix + layer1
+    prepared = dict(config, inputs=inputs)
+    if curated and layer1:
+        prepared["layer1"] = fetch(str(layer1))
+    if forbidden := config.get("forbidden_accs"):
+        prepared["forbidden_accs"] = fetch(forbidden)
+    return prepared
+
+
+@contextmanager
+def open_text(path):
+    if path.suffix != ".gz":
+        with path.open() as stream:
+            yield stream
         return
-    structured = path.name == "struct3d_shards"
-    for directory in sorted(path.iterdir()):
-        if not directory.is_dir() or directory.name.startswith("."):
-            continue
-        shard = (Struct3DMegacorpusShard if structured else SequenceMegacorpusShard)(directory)
-        for a, b in zip(shard.offsets, shard.offsets[1:]):
-            if not 50 <= b - a <= 384:
+    with subprocess.Popen([shutil.which("pigz") or "gzip", "-dc", "--", str(path)],
+                          stdout=subprocess.PIPE, text=True) as decoder:
+        try:
+            yield decoder.stdout
+        except BaseException:
+            if decoder.poll() is None:
+                decoder.terminate()
+            raise
+        finally:
+            decoder.stdout.close()
+        if decoder.wait():
+            raise subprocess.CalledProcessError(decoder.returncode, decoder.args)
+
+
+def fasta_records(path):
+    header, parts = None, []
+    with open_text(path) as stream:
+        for line in stream:
+            if line.startswith(">"):
+                if header is not None:
+                    yield header, "".join(parts).encode()
+                header, parts = line[1:].strip(), []
+            elif header is None:
+                raise ValueError(f"Missing FASTA header in {path.name}")
+            else:
+                parts.append(line.strip())
+    if header is not None:
+        yield header, "".join(parts).encode()
+
+
+def as_text(item):
+    return item.decode() if isinstance(item, bytes) else str(item)
+
+
+def archive_rows(path, *, curated):
+    with np.load(path, allow_pickle=False) as data:
+        ids = data.get("accessions")
+        if ids is None:
+            ids = data.get("seq_ids")
+        if ids is None or ids.dtype.kind not in ("SUiu" if curated else "SU"):
+            raise ValueError(f"{path.name} requires accession-bearing sequence IDs")
+        cluster_ids = data.get("cluster_ids") if curated and "cluster_names" in data else None
+        cluster_names = data["cluster_names"] if cluster_ids is not None else None
+        cath_h = data.get("cath_h") if curated else None
+        if cluster_ids is not None and (
+            cluster_ids.shape != ids.shape or cluster_ids.dtype.kind not in "iu"
+            or np.any(cluster_ids < 0) or np.any(cluster_ids >= len(cluster_names))
+        ):
+            raise ValueError(f"Invalid cluster IDs in {path.name}")
+        if cath_h is not None and cath_h.shape != ids.shape:
+            raise ValueError(f"Invalid cath_h labels in {path.name}")
+        source = as_text(data.get("source_tag", np.array("")).item()).lower()
+        if FORBIDDEN.search(source) or "omg" in source:
+            return
+        structured_source = any(marker in source for marker in ("cath", "afdb", "pdb"))
+        if not curated and not (source.startswith("uniref90") or structured_source):
+            raise ValueError(f"{path.name} must identify its clean UniRef90 or structural source")
+        flat = "tokens_flat" in data
+        if flat:
+            tokens, offsets = data["tokens_flat"], data["offsets"]
+            if len(offsets) == len(ids):
+                offsets = np.r_[offsets, len(tokens)]
+            if (len(offsets) != len(ids) + 1 or offsets[0] != 0 or offsets[-1] != len(tokens)
+                    or np.any(np.diff(offsets) <= 0)):
+                raise ValueError(f"Invalid offsets in {path.name}")
+        elif "sequences" in data:
+            sequences = data["sequences"]
+        else:
+            rows = data["tokens"]
+            lengths = data.get("lengths", np.full(len(rows), rows.shape[1]))
+        coords, states = data.get("ca_coords_flat"), data.get("struct_3di_flat")
+        if structured_source and not curated and coords is None:
+            raise ValueError(f"{path.name} has structural provenance but no coordinates")
+        if (coords is None) != (states is None) or (coords is not None and not flat):
+            raise ValueError(f"Expected aligned flat CA and 3Di arrays in {path.name}")
+        for i, ident in enumerate(ids):
+            ident = as_text(ident)
+            cluster_name = as_text(cluster_names[cluster_ids[i]]) if cluster_names is not None else ""
+            cath_name = as_text(cath_h[i]) if cath_h is not None else ""
+            if any(FORBIDDEN.search(value) for value in (ident, cluster_name, cath_name)):
+                continue
+            family = next((value for value in (cluster_name, cath_name) if value.startswith(("CATH:", "PF:"))), None)
+            if ids.dtype.kind in "iu" and family is None:
                 continue
             ca = z = None
-            if structured:
-                ca = shard.coords_ncaco[a:b, 1].copy()
-                ca[shard.coord_mask[a:b] == 0] = np.nan
-                z = shard.z1_3di[a:b].tobytes()
-            yield shard.tokens[a:b].tobytes(), ca, z
+            if flat:
+                a, b = offsets[i:i + 2]
+                row = tokens[a:b]
+                if coords is not None and np.isfinite(coords[a:b]).any():
+                    ca, z = coords[a:b], states[a:b].astype(np.uint8).tobytes()
+            elif "sequences" in data:
+                row = np.frombuffer(as_text(sequences[i]).encode().translate(ENCODE), np.uint8)
+            else:
+                row = rows[i, :lengths[i]]
+            if np.all((row >= 0) & (row < 20)):
+                yield ident, row.astype(np.uint8).tobytes(), ca, z, family
 
 
-def ingest(db, inputs):
-    """Disk-backed SHA index. A structural occurrence upgrades an earlier sequence."""
-    db.execute("CREATE TABLE pool(id INTEGER PRIMARY KEY, sha BLOB UNIQUE, tokens BLOB, ca BLOB, z BLOB)")
-    counts = {}
-    for path in inputs:
-        accepted = 0
-        for tokens, ca, z in source_rows(Path(path)):
-            if not 50 <= len(tokens) <= 384 or max(tokens) >= 20:
+def source_rows(path, *, curated):
+    if FORBIDDEN.search(path.name):
+        LOG.warning("Skipped 1 forbidden input at %s", path.name)
+        return
+    if path.is_dir():
+        if curated:
+            raise ValueError("Curated input requires accessions for the Layer-1 join")
+        directories = [p for p in sorted(path.iterdir()) if p.is_dir() and not p.name.startswith(".")]
+        skipped = sum(bool(FORBIDDEN.search(p.name)) for p in directories)
+        if skipped:
+            LOG.warning("Skipped %d forbidden shard directories under %s", skipped, path.name)
+        for directory in directories:
+            if FORBIDDEN.search(directory.name):
                 continue
-            if ca is not None and (ca.shape != (len(tokens), 3) or len(z) != len(tokens) or max(z) > 20):
-                raise ValueError("Misaligned structure")
-            key = hashlib.sha256(tokens.translate(DECODE)).digest()
-            db.execute(
-                """INSERT INTO pool(sha,tokens,ca,z) VALUES(?,?,?,?)
-                          ON CONFLICT(sha) DO UPDATE SET ca=excluded.ca,z=excluded.z
-                          WHERE pool.ca IS NULL AND excluded.ca IS NOT NULL""",
-                (key, tokens, None if ca is None else ca.astype(np.float16).tobytes(), z),
+            shard = Struct3DMegacorpusShard(directory)
+            tag = shard.manifest.get("source_tag", "")
+            if not tag or FORBIDDEN.search(tag):
+                continue
+            if not any(source in tag.lower() for source in ("cath", "afdb", "pdb")):
+                raise ValueError(f"Unrecognized structural source {tag}")
+            for a, b in zip(shard.offsets, shard.offsets[1:]):
+                if 50 <= b - a <= 384:
+                    ca = shard.coords_ncaco[a:b, 1].copy()
+                    ca[shard.coord_mask[a:b] == 0] = np.nan
+                    yield None, shard.tokens[a:b].tobytes(), ca, shard.z1_3di[a:b].tobytes(), None
+    elif path.suffix == ".npz":
+        yield from archive_rows(path, curated=curated)
+    else:
+        for header, seq in fasta_records(path):
+            if header.startswith("UniRef90_") and not FORBIDDEN.search(header):
+                yield header, seq.translate(ENCODE), None, None, None
+
+
+def load_layer1(path, curated):
+    families = {}
+    with open_text(path) as stream:
+        for line in stream:
+            acc, family, *_ = line.rstrip("\r\n").split("\t")
+            if FORBIDDEN.search(acc):
+                continue
+            if FORBIDDEN.search(family) or family.startswith("FORBIDDEN"):
+                family = None
+            elif curated and not family.startswith(("CATH:", "PF:")):
+                continue
+            else:
+                family = sys.intern(family)
+            previous = families.setdefault(acc, family)
+            if previous != family:
+                families[acc] = None
+    return families
+
+
+def pool_rows(inputs, families, *, curated, limit, forbidden_accs=frozenset()):
+    seen = {}
+    for source in inputs:
+        with closing(source_rows(source, curated=curated)) as rows:
+            for ident, tokens, ca, z, family in rows:
+                if not 50 <= len(tokens) <= 384 or tokens.translate(None, VALID_TOKENS):
+                    continue
+                if ident is not None:
+                    if not ident.strip() or FORBIDDEN.search(ident):
+                        continue
+                    accession = extract_uniprot_accession(ident)
+                    if accession in forbidden_accs:
+                        continue
+                    if curated:
+                        family = family or families.get(accession)
+                if curated and family is None:
+                    continue
+                if ca is not None:
+                    if ca.shape != (len(tokens), 3) or len(z) != len(tokens) or max(z) > 20:
+                        raise ValueError("Misaligned structure")
+                    if np.isfinite(ca).all(axis=1).sum() < 20:
+                        ca = z = None
+                key = hashlib.sha256(tokens).digest()[:16]
+                rowid = seen.get(key)
+                coords = None if ca is None else ca.astype(np.float16).tobytes()
+                if rowid is None:
+                    rowid = len(seen) + 1
+                    seen[key] = rowid
+                    yield (rowid, tokens, coords, z, family), None
+                    if rowid == limit:
+                        return
+                elif coords is not None or family is not None:
+                    yield None, (coords, z, family, family, family, rowid)
+
+
+@contextmanager
+def ingest_database(path):
+    with publish_path(path) as partial:
+        for suffix in ("-wal", "-shm"):
+            Path(f"{partial}{suffix}").unlink(missing_ok=True)
+        with closing(sqlite3.connect(partial)) as db:
+            # Staging owns the unpublished database. Exclusive mode keeps WAL
+            # bookkeeping local while the file itself lives on shared storage.
+            db.execute("PRAGMA locking_mode=EXCLUSIVE")
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+            yield db
+            if db.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+                raise RuntimeError("Could not finalize the staged SQLite database")
+
+
+def ingest(config, path, *, curated):
+    if path.exists():
+        return
+    inputs = [Path(p) for p in config["inputs"]]
+    if not inputs:
+        raise ValueError("Provide clean UniRef90 chunks or accession-bearing .npz archives")
+    limit = config.get("max_sequences")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("max_sequences must be a positive integer")
+    families = load_layer1(Path(config["layer1"]), curated) if curated and config.get("layer1") else {}
+    forbidden_accs = set()
+    if forbidden := config.get("forbidden_accs"):
+        with open_text(Path(forbidden)) as stream:
+            forbidden_accs.update(line.strip() for line in stream)
+    with ingest_database(path) as db:
+        # The row ID is SQLite's native key and is filled in sequential order.
+        db.execute("CREATE TABLE pool(id INTEGER PRIMARY KEY, tokens BLOB, ca BLOB, z BLOB, family TEXT)")
+        inserts, updates = [], []
+
+        def flush():
+            db.executemany("INSERT INTO pool VALUES(?,?,?,?,?)", inserts)
+            db.executemany(
+                """UPDATE pool SET ca=COALESCE(ca,?), z=COALESCE(z,?), family=CASE
+                       WHEN family IS NULL THEN ?
+                       WHEN ? IS NULL OR family=? THEN family
+                       ELSE '' END WHERE id=?""",
+                updates,
             )
-            accepted += 1
-        if not accepted:
-            raise ValueError(f"No eligible sequences in {Path(path).name}")
-        counts[Path(path).name] = accepted
-        db.commit()
-    size = db.execute("SELECT count(*) FROM pool").fetchone()[0]
-    lengths = np.zeros(size + 1, np.int32)
-    structured = np.zeros(size + 1, bool)
+            db.commit()
+            inserts.clear()
+            updates.clear()
+
+        for insert, update in pool_rows(inputs, families, curated=curated, limit=limit, forbidden_accs=forbidden_accs):
+            if insert is not None:
+                inserts.append(insert)
+            else:
+                updates.append(update)
+            if len(inserts) + len(updates) == 50_000:
+                flush()
+        flush()
+        if curated:
+            db.execute("DELETE FROM pool WHERE family IS NULL OR family=''")
+            db.commit()
+        if db.execute("SELECT 1 FROM pool LIMIT 1").fetchone() is None:
+            raise ValueError("No eligible sequences after the clean accession join")
+
+
+def pool_metadata(db):
+    size = db.execute("SELECT max(id) FROM pool").fetchone()[0] + 1
+    lengths, structured = np.zeros(size, np.int32), np.zeros(size, bool)
     for i, n, present in db.execute("SELECT id,length(tokens),ca IS NOT NULL FROM pool"):
         lengths[i], structured[i] = n, present
-    return lengths, structured, dict(inputs=counts, exact_unique=size, structured=int(structured.sum()))
+    return lengths, structured
 
 
 def records(db, ids, fields="tokens"):
@@ -116,13 +370,12 @@ def records(db, ids, fields="tokens"):
 
 def fasta(db, path, ids):
     with path.open("wb") as stream:
-        for i, (seq,) in zip(ids, records(db, ids)):
+        for i, (seq,) in zip(ids, records(db, ids), strict=True):
             stream.write(b">s%d\n%s\n" % (i, seq.translate(DECODE)))
     return path
 
 
 def identifier(value):
-    # Foldseek may append the PDB chain name.
     return int(value.split("_")[0].removesuffix(".pdb").removeprefix("s"))
 
 
@@ -130,445 +383,436 @@ def run(config, tool, *args):
     subprocess.run([config[tool], *map(str, args), "--threads", str(config["threads"])], check=True)
 
 
-def cluster(config, db, work, ids, identity, size):
-    """Return an exhaustive member-to-representative mapping indexed by pool ID."""
-    with TemporaryDirectory(dir=work) as directory:
-        root = Path(directory)
-        source = fasta(db, root / "pool.fa", ids)
-        run(
-            config,
-            "mmseqs",
-            "easy-linclust",
-            source,
-            root / "groups",
-            root / "tmp",
-            "--min-seq-id",
-            identity,
-            "-c",
-            0.8,
-            "--cov-mode",
-            0,
-        )
-        labels = np.zeros(size, np.int64)
-        labels[ids] = -1
-        with (root / "groups_cluster.tsv").open() as stream:
-            for line in stream:
-                rep, member = map(identifier, line.split())
-                if member <= 0 or rep <= 0 or labels[member] != -1:
-                    raise ValueError("Invalid or duplicate cluster member")
-                labels[member] = rep
-        if np.any(labels[ids] <= 0) or not np.array_equal(labels[labels[ids]], labels[ids]):
-            raise ValueError("Incomplete clustering")
-        return labels
+def work_area(path):
+    """Only a tool's unpublished work is disposable on shared storage."""
+    workspace = path.with_name(f".{path.stem}_work")
+    if workspace.exists():
+        shutil.rmtree(workspace)
+    workspace.mkdir(parents=True)
+    return workspace
+
+
+def cluster(config, db, path, ids, identity, size):
+    if not len(ids):
+        raise ValueError(f"No sequences available for clustering at {identity}")
+    if not path.exists():
+        work = work_area(path)
+        sensitivity = config.get("cluster_sensitivity", 5.7) if identity == 0.3 else 7.5
+        run(config, "mmseqs", "easy-cluster", fasta(db, work / "pool.fa", ids), work / "groups",
+            work / "scratch", "--min-seq-id", identity, "-c", 0.8, "--cov-mode", 0,
+            "-s", sensitivity, "--cluster-mode", 0)
+        with publish_path(path) as partial:
+            (work / "groups_cluster.tsv").replace(partial)
+        shutil.rmtree(work)
+    labels = np.zeros(size, np.int64)
+    labels[ids] = -1
+    with path.open() as stream:
+        for line in stream:
+            rep, member = map(identifier, line.split())
+            if not 0 < member < size or not 0 < rep < size or labels[member] != -1:
+                raise ValueError("Invalid or duplicate cluster member")
+            labels[member] = rep
+    if np.any(labels[ids] <= 0) or not np.array_equal(labels[labels[ids]], labels[ids]):
+        raise ValueError("Incomplete clustering")
+    return labels
 
 
 def structures(db, root, ids):
-    for i, (seq, ca) in zip(ids, records(db, ids, "tokens,ca")):
+    root.mkdir()
+    for i, (seq, ca) in zip(ids, records(db, ids, "tokens,ca"), strict=True):
         coords = np.frombuffer(ca, np.float16).reshape(-1, 3)
         if not write_ncaco_pdb_for_foldseek(root / f"s{i}.pdb", seq.translate(DECODE).decode(), coords):
             raise ValueError("Unusable structural sequence")
     return root
 
 
+def external_targets(config, work, shield):
+    if shield.suffix != ".dmnd" or config["benchmark"] == "cath_pfam_benchmark":
+        return shield
+    path = work / f"{shield.stem}.fasta"
+    if not path.exists():
+        with publish_path(path) as partial:
+            subprocess.run([config["diamond"], "getseq", "-d", str(shield), "--out", str(partial)], check=True)
+    return path
+
+
 def search(config, db, work, query, target, *, structural=False):
-    """Stream hits. Keep the number of simultaneously staged PDBs bounded."""
-    tool = "foldseek" if structural else "mmseqs"
-    if not len(query) or not len(target):
+    """Yield per-batch results. Every completed external-tool batch survives preemption."""
+    external = isinstance(target, Path)
+    if not len(query) or (not external and not len(target)):
         return
-    lower, upper, ceiling = (-0.05, 1.25, 1.0) if structural else (-0.1, 100.1, 100.0)
-    with TemporaryDirectory(dir=work) as directory:
-        root = Path(directory)
-        if structural:
-            reference = structures(db, root / "target", target)
-            options = ["--alignment-type", 1, "--format-output", "query,target,alntmscore,alnlen,evalue"]
-        else:
-            reference = fasta(db, root / "target.fa", target)
-            options = [
-                "-s",
-                7.5,
-                "--max-seqs",
-                1000,
-                "--alignment-mode",
-                3,
-                "--format-output",
-                "query,target,pident,alnlen,evalue",
-            ]
-        targets = set(target)
-        batch = 10000 if structural else 1000000
-        for start in range(0, len(query), batch):
-            part = query[start : start + batch]
-            with TemporaryDirectory(dir=root) as shard:
-                sub = Path(shard)
-                source = (
-                    structures(db, sub / "query", part) if structural else fasta(db, sub / "query.fa", part)
-                )
-                hits = sub / "hits.tsv"
-                run(config, tool, "easy-search", source, reference, hits, sub / "tmp", *options)
-                members = set(part)
-                with hits.open() as stream:
-                    for line in stream:
-                        q, t, value, length, e = line.split()
-                        q, t, score, length, e = (
-                            identifier(q),
-                            identifier(t),
-                            float(value),
-                            int(length),
-                            float(e),
-                        )
-                        if (
-                            q not in members
-                            or t not in targets
-                            or not math.isfinite(score)
-                            or not lower <= score <= upper
-                            or length <= 0
-                            or not e >= 0
-                        ):
-                            raise ValueError("Invalid search result")
-                        score = min(ceiling, max(0.0, score))
-                        yield q, score, length, e
+    diamond = external and not structural and target.suffix == ".dmnd" and config["benchmark"] == "cath_pfam_benchmark"
+    batch_size = 10_000 if structural else 1_000_000
+    batch_size = config.get("structure_batch_size" if structural else "sequence_batch_size", batch_size)
+    if batch_size < 1:
+        raise ValueError("Expected a positive search batch size")
+    work.mkdir(parents=True, exist_ok=True)
+    for start in range(0, len(query), batch_size):
+        path = work / f"batch_{start // batch_size:04d}.tsv"
+        part = query[start:start + batch_size]
+        if not path.exists():
+            sub = work_area(path)
+            if structural:
+                source = structures(db, sub / "query", part)
+                reference = target if external else structures(db, sub / "reference", target)
+            else:
+                source = fasta(db, sub / "query.fa", part)
+                reference = external_targets(config, work, target) if external else fasta(db, sub / "ref.fa", target)
+            with publish_path(path) as partial:
+                if structural:
+                    run(config, "foldseek", "easy-search", source, reference, partial, sub / "scratch",
+                        "-e", 10, "--alignment-type", 1, "--format-output", "query,target,alntmscore,alnlen,evalue")
+                elif diamond:
+                    run(config, "diamond", "blastp", "--query", source, "--db", reference, "--out", partial,
+                        "--very-sensitive", "--evalue", 1e-3, "--max-target-seqs", 1000,
+                        "--outfmt", 6, "qseqid", "sseqid", "pident", "length", "evalue")
+                else:
+                    run(config, "mmseqs", "easy-search", source, reference, partial, sub / "scratch",
+                        "-s", 7.5, "-e", 1e-3, "--max-seqs", 1000, "--alignment-mode", 3,
+                        "--format-output", "query,target,pident,alnlen,evalue")
+            shutil.rmtree(sub)
+        with path.open() as stream:
+            for line in stream:
+                raw_q, raw_t, value, length, e = line.split()
+                q, score, length, e = identifier(raw_q), float(value), int(length), float(e)
+                i = part.searchsorted(q)
+                if (i == len(part) or part[i] != q or not math.isfinite(score)
+                        or not -0.05 <= score <= (1.25 if structural else 100)
+                        or length <= 0 or not math.isfinite(e) or e < 0):
+                    raise ValueError(f"Invalid search result in {path.name}")
+                if not external:
+                    t = identifier(raw_t)
+                    j = target.searchsorted(t)
+                    if j == len(target) or target[j] != t:
+                        raise ValueError(f"Unexpected search target in {path.name}")
+                yield q, min(1.0 if structural else 100.0, max(0.0, score)), e
 
 
-def screen(hits, *, tier, labels, structural=False):
-    """Mark entire F-hit clusters, or individual H-hit training rows."""
-    rejected, maxima = set(), {}
-    count = violations = 0
-    for q, score, length, evalue in hits:
-        count += 1
-        key = int(labels[q]) if tier == "F" else q
-        if structural and (length < 60 or evalue > 1e-3):
-            continue
-        threshold = 0.5 if structural else 30 if tier == "F" else 50
-        if score >= threshold or (not structural and tier == "F" and evalue <= 1e-3):
-            rejected.add(key)
-            violations += 1
-        else:
-            maxima[key] = max(score, maxima.get(key, 0))
-    maximum = max((v for k, v in maxima.items() if k not in rejected), default=None)
-    return rejected, dict(hits=count, violating_hits=violations, purged=len(rejected), max_retained=maximum)
+def screen(hits, labels=None, *, mode):
+    threshold = {"structure": 0.5, "strict": 30, "homolog": 50}[mode]
+    return {
+        q if labels is None else int(labels[q])
+        for q, score, e in hits
+        if score >= threshold or (mode == "strict" and e <= 1e-3)
+    }
 
 
-def groups(ids, labels):
-    ordered = ids[np.argsort(labels[ids], kind="stable")]
-    start = 0
-    for stop in np.r_[np.flatnonzero(np.diff(labels[ordered])) + 1, len(ordered)]:
-        if stop > start:
-            yield int(labels[ordered[start]]), ordered[start:stop]
-        start = stop
+def stratified_folds(ids, labels, structured, fold_size, rng, *, require_structure=True):
+    groups = dict(group_rows(ids, labels))
+    candidates = {}
+    for k, members in groups.items():
+        annotated = members[structured[members]]
+        if len(annotated):
+            candidates[k] = rng.choice(annotated)
+        elif not require_structure:
+            candidates[k] = rng.choice(members)
+    if len(candidates) < 3 * fold_size:
+        raise ValueError("Insufficient structured parents for all three F folds")
+    keys = rng.permutation(list(candidates))
+    keys = sorted(keys, key=lambda k: len(groups[k]))
+    strata = [list(rng.permutation(part)) for part in np.array_split(keys, 4)]
+    # Round-robin over size quantiles, with every test fold represented in each quantile.
+    order = []
+    while len(order) < 3 * fold_size:
+        for stratum in strata:
+            if stratum and len(order) < 3 * fold_size:
+                order.append(stratum.pop())
+    folds = [np.sort([candidates[k] for k in order[i * fold_size:(i + 1) * fold_size]]) for i in range(3)]
+    return folds, np.asarray(order)
 
 
-def split_homologs(ids, labels, subclusters):
-    """Reserve whole small subclusters while preserving training members."""
-    held = [defaultdict(list) for _ in range(3)]
-    for parent, members in groups(ids, labels):
-        parts = sorted((part for _, part in groups(members, subclusters)), key=len)
+def f_screen(config, db, root, ids, labels, structured, *, curated):
+    path = root / "04_f_screen.npz"
+    if not path.exists():
+        rng = np.random.default_rng([config["seed"], 73])
+        folds, reserved = stratified_folds(ids, labels, structured, config["fold_size"], rng,
+                                           require_structure=not curated)
+        train = ids[~np.isin(labels[ids], reserved)]
+        fold_ids = np.sort(np.concatenate(folds))
+        bad = screen(search(config, db, root / "fold_sequence", train, fold_ids), labels, mode="strict")
+        bad |= screen(search(config, db, root / "fold_structure", train[structured[train]],
+                             fold_ids[structured[fold_ids]], structural=True), labels, mode="structure")
+        for key, query, mode in (
+            ("strict_30", train, "strict"),
+            ("foldseek_shield", train[structured[train]], "structure"),
+        ):
+            if target := config.get(key):
+                hits = search(config, db, root / key, query, Path(target), structural=mode == "structure")
+                bad |= screen(hits, labels, mode=mode)
+        train = train[~np.isin(labels[train], list(bad))]
+        write_npz(path, train=train, folds=np.stack(folds), reserved=reserved, purged=len(bad))
+    with np.load(path) as data:
+        return data["train"], data["folds"]
+
+
+def split_homologs(train, labels, sub, rng):
+    """Reserve three or four representatives and exclude their entire subclusters from T."""
+    excluded, held = set(), [[], [], []]
+    owners = np.zeros_like(labels)
+    owners[sub[train]] = labels[train]
+    crossed = set(sub[train][owners[sub[train]] != labels[train]])
+    for _, members in group_rows(train, labels):
+        parts = [(key, part) for key, part in group_rows(members, sub) if key not in crossed]
         if len(parts) < 4:
             continue
-        for part in parts[:-1]:
-            dest = min(held, key=lambda h: len(h[parent]))
-            if len(dest[parent]) >= 2:
-                break
-            dest[parent].extend(part.tolist())
-    return held
+        rng.shuffle(parts)
+        # Preserve deep training pools while randomly breaking ties between families of equal size.
+        parts.sort(key=lambda pair: len(pair[1]))
+        count = 4 if len(parts) > 4 else 3
+        for dest, (key, part) in zip(rng.permutation(3).tolist() + [int(rng.integers(3))], parts[:count]):
+            excluded.add(key)
+            held[dest].append(rng.choice(part))
+    keep = train[~np.isin(sub[train], list(excluded))]
+    if any(not rows for rows in held):
+        raise ValueError("Insufficient distinct 50% subclusters for H")
+    return keep, [np.sort(rows) for rows in held]
 
 
-def progress(step):
-    print(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} Finished {step}", flush=True)
+def curated_labels(db, size):
+    names = [name for (name,) in db.execute("SELECT DISTINCT family FROM pool WHERE family IS NOT NULL ORDER BY family")]
+    lookup = {name: i + 1 for i, name in enumerate(names)}
+    labels = np.zeros(size, np.int64)
+    for i, name in db.execute("SELECT id,family FROM pool"):
+        labels[i] = lookup[name]
+    return labels, np.asarray(["", *names])
 
 
-def partition(config, db, work, lengths, structured, audit, rng):
+def partition(config, db, root, lengths, structured, *, curated):
+    ids = np.flatnonzero(lengths)
     size = len(lengths)
-    ids = np.arange(1, size)
-    nonredundant = cluster(config, db, work, ids, 0.9, size)
-    progress("cluster 0.9")
-    ids = ids[nonredundant[ids] == ids]
-    del nonredundant
-    labels = cluster(config, db, work, ids, 0.3, size)
-    progress("cluster 0.3")
-    counts = np.bincount(labels[ids], minlength=size)
-    audit.update(nonredundant=len(ids), clusters=int(np.count_nonzero(counts)))
-    # Prefer annotated chains from small clusters. Reserve each parent only once.
-    candidates = rng.permutation(ids)
-    priority = counts[labels[candidates]] + (~structured[candidates]) * size
-    candidates = candidates[np.argsort(priority, kind="stable")]
-    reserved = {}
-    for i in candidates:
-        reserved.setdefault(labels[i], i)
-        if len(reserved) == 3 * config["fold_size"]:
-            break
-    if len(reserved) != 3 * config["fold_size"]:
-        raise ValueError("Insufficient unseen clusters")
-    fold_ids = rng.permutation(list(reserved.values()))
-    folds = np.split(fold_ids, 3)
-    train = ids[~np.isin(labels[ids], list(reserved))]
-    del candidates, priority
-    audit["F_structures"] = int(structured[fold_ids].sum())
-    audit["candidate_structures"] = int(structured[train].sum())
-    bad, audit["F_sequence"] = screen(search(config, db, work, train, fold_ids), tier="F", labels=labels)
-    progress("F sequence search")
-    structural, audit["F_structure"] = screen(
-        search(config, db, work, train[structured[train]], fold_ids[structured[fold_ids]], structural=True),
-        tier="F",
-        labels=labels,
-        structural=True,
-    )
-    progress("F structural search")
-    bad.update(structural)
-    audit["purged_clusters"] = len(bad)
-    audit["F_purged_sequences"] = int(counts[list(bad)].sum())
-    train = train[~np.isin(labels[train], list(bad))]
-    eligible = train[counts[labels[train]] >= 4]
-    if not len(eligible):
-        raise ValueError("No eligible training clusters")
-    sub = cluster(config, db, work, eligible, 0.5, size)
-    parents = labels[eligible]
-    crossed = set(parents[labels[sub[eligible]] != parents])
-    audit["crossed_parents"] = len(crossed)
-    if crossed:
-        representatives = {}
-        for i, parent_id in zip(eligible, parents, strict=True):
-            key = int(parent_id), int(sub[i])
-            sub[i] = representatives.setdefault(key, int(i))
-        del representatives
-    del parents
-    progress("cluster 0.5")
-    held = split_homologs(eligible, labels, sub)
-    del sub
-    homologs = [np.array([i for rows in h.values() for i in rows], dtype=np.int64) for h in held]
-    if not all(map(len, homologs)):
-        raise ValueError("Insufficient independent homologs")
-    h_ids = np.concatenate(homologs)
-    train = train[~np.isin(train, h_ids)]
-    audit["H_candidate_sequences"] = len(train)
-    # Screen across all parents as well as within each parent.
-    rejected, audit["H_sequence"] = screen(search(config, db, work, train, h_ids), tier="H", labels=labels)
-    progress("H sequence search")
-    train = train[~np.isin(train, list(rejected))]
-    retained = set(np.unique(labels[train]))
-    for h in held:
-        for key in h.keys() - retained:
-            del h[key]
-    combined = np.concatenate([train, h_ids, fold_ids])
-    if len(np.unique(combined)) != len(combined) or retained.intersection(reserved):
-        raise ValueError("Training or holdout overlap")
-    audit.update(
-        train=len(train),
-        exact_overlap=0,
-        F_clusters=len(reserved),
-        max_pident_T_vs_F=audit["F_sequence"]["max_retained"],
-        max_pident_T_vs_H=audit["H_sequence"]["max_retained"],
-        H_sizes=[sum(map(len, h.values())) for h in held],
-        F_sizes=list(map(len, folds)),
-        train_clusters=len(retained),
-    )
-    return rng.permutation(train), labels, folds, held
+    if curated:
+        labels, names = curated_labels(db, size)
+    else:
+        c90 = cluster(config, db, root / "02_cluster90.tsv", ids, 0.9, size)
+        # Preserve a structured representative whenever a redundancy group has one.
+        preferred = np.zeros_like(c90)
+        annotated = ids[structured[ids]]
+        np.maximum.at(preferred, c90[annotated], annotated)
+        assignments = c90[ids]
+        ids = np.unique(np.where(preferred[assignments] > 0, preferred[assignments], assignments))
+        labels = cluster(config, db, root / "03_cluster30.tsv", ids, 0.3, size)
+        names = None
+    train, folds = f_screen(config, db, root, ids, labels, structured, curated=curated)
+    sub = cluster(config, db, root / "05_subcluster50.tsv", train, 0.5, size)
+    return train, labels, names, folds, sub
 
 
-def exact_draw(ids, lengths, budget):
-    """Take a prefix and choose a tail with the closest attainable residue count."""
-    prefix = np.cumsum(lengths[ids], dtype=np.int64)
-    stop = int(prefix.searchsorted(budget))
-    if stop == len(ids):
-        raise ValueError(f"Insufficient residues for {budget}")
-    if prefix[stop] == budget:
-        return ids[: stop + 1]
-    start = max(0, stop - 20)
-    remaining = budget - (int(prefix[start - 1]) if start else 0)
-    tolerance = max(384, int(0.001 * budget))
-    # The prefix through stop already reaches the budget and bounds any useful overshoot.
-    limit = remaining + min(tolerance, int(prefix[stop]) - budget)
-    parent = {0: None}
-    for i in ids[start:]:
-        n = int(lengths[i])
-        for value in list(parent):
-            if value + n <= limit:
-                parent.setdefault(value + n, (value, i))
-        if remaining in parent:
-            break
-    best = min(parent, key=lambda value: (abs(value - remaining), value))
-    if abs(best - remaining) > tolerance:
-        raise ValueError(f"No residue match within {tolerance} for {budget}")
-    tail = []
-    while best:
-        best, chosen = parent[best]
-        tail.append(chosen)
-    return np.concatenate([ids[:start], np.asarray(tail, dtype=ids.dtype)])
+def sequence_splits(config, db, root, pool, seed_idx):
+    train, labels, _, folds, sub = pool
+    output = root / f"seed_{seed_idx}"
+    path = output / "homolog_split.npz"
+    if not path.exists():
+        rng = np.random.default_rng([config["seed"], seed_idx, 31])
+        train, held = split_homologs(train, labels, sub, rng)
+        h_ids = np.sort(np.concatenate(held))
+        bad = screen(search(config, db, output / "homolog_sequence", train, h_ids), mode="homolog")
+        if shield := config.get("homolog_50"):
+            bad |= screen(search(config, db, output / "homolog_50", train, Path(shield)), mode="homolog")
+        train = train[~np.isin(train, list(bad))]
+        if not len(train):
+            raise ValueError("No training sequences after homolog search")
+        write_npz(path, train=train, **{f"H{i}": rows for i, rows in enumerate(held)})
+    with np.load(path) as data:
+        return data["train"], [data[f"H{i}"] for i in range(3)], folds
 
 
-def calibration_slices(natural, families, audit):
-    """Use the same depth-ranked families and prefixes for both calibration axes."""
-    requested = {}
-    audit["depth_available"] = {}
-    for m_str, depths in natural["depth"].items():
-        m_req = int(m_str)
-        available = {n: sum(len(rows) >= n for rows in families.values()) for n in depths}
-        audit["depth_available"][m_str] = {str(n): count for n, count in available.items()}
-        reachable = [n for n in available if available[n] >= m_req]
-        if len(reachable) < 5 or max(reachable) < 64:
-            raise ValueError(f"Insufficient reachable depths for M={m_req}")
-        cohort = max(reachable)
-        for n in reachable:
-            requested[m_req, n] = cohort
-        deepest = max(available)
-        if 16 <= available[deepest] < m_req:
-            requested[available[deepest], deepest] = deepest
-    audit["breadth_available"] = {}
-    for depth, widths in natural["breadth"].items():
-        n = int(depth)
-        available = sum(len(rows) >= n for rows in families.values())
-        audit["breadth_available"][depth] = available
-        if available < 32:
-            raise ValueError(f"Insufficient paired families for breadth at n={n}")
-        for m in widths:
-            requested[min(m, available), n] = n
-    for (m, n), cohort in requested.items():
-        selected = list(islice(families.values(), m))
-        if m == 0 or len(selected) < m or len(selected[-1]) < n:
-            raise ValueError(f"Insufficient paired families at M={m}, n={n}")
-        yield (
-            f"mmseqs_n{n}_M{m}",
-            np.concatenate([rows[:n] for rows in selected]),
-            dict(M=m, n=n, cohort=cohort),
-        )
+def closing_subset(keys, weights, budget):
+    """Find an exact subset of whole clusters using a bounded residue bitset."""
+    reachable = 1
+    mask = (1 << (budget + 1)) - 1
+    history = []
+    for key, weight in zip(keys, weights, strict=True):
+        if weight > budget:
+            continue
+        new = reachable | ((reachable << weight) & mask)
+        if new == reachable:
+            continue
+        history.append((key, weight, reachable))
+        reachable = new
+        if (reachable >> budget) & 1:
+            selected = []
+            for key, weight, old in reversed(history):
+                if not (old >> budget) & 1:
+                    selected.append(key)
+                    budget -= weight
+            return selected
+    raise ValueError("No exact whole-cluster residue total exists in the blind draw tail")
 
 
-def blind_slices(
-    train, labels, lengths, families, *, full=(16000000, 48000000), contrast=12000000, deep=128, shallow=2048
-):
-    if len(families) < 256:
-        raise ValueError("Insufficient paired clusters for the shallow contrast")
-    eff_shallow = min(shallow, len(families))
-    for budget in full:
-        draw = exact_draw(train, lengths, budget)
-        yield f"mmseqs_full_{budget // 1000000}m", draw
-    for name, count in (("deep_few", deep), ("shallow_many", eff_shallow)):
-        selected = list(islice(families.values(), count))
-        # Interleave prefixes so the shallow draw cannot be dominated by the head.
-        ordered = np.concatenate(selected)
-        depths = np.concatenate([np.arange(len(row)) for row in selected])
-        ids = ordered[np.argsort(depths, kind="stable")]
-        yield f"mmseqs_{name}_{contrast // 1000000}m", exact_draw(ids, lengths, contrast)
-    for cap in (32, 64):
-        counts = defaultdict(int)
-        keep = []
-        for i in draw:
-            key = labels[i]
-            if counts[key] < cap:
-                keep.append(i)
-                counts[key] += 1
-        pruned = np.asarray(keep)
-        yield f"mmseqs_pruned_ncap{cap}", pruned
-        yield f"mmseqs_unpruned_matched_ncap{cap}", exact_draw(draw, lengths, int(lengths[pruned].sum()))
+def blind_draws(config, cells, families, lengths, seed_idx, *, skip=()):
+    if not cells:
+        return
+    rng = np.random.default_rng([config["seed"], seed_idx, 53])
+    order = rng.permutation(sorted(families)).tolist()
+    keys = order.copy()
+    weights = {k: int(lengths[rows].sum()) for k, rows in families.items()}
+    selected, total = [], 0
+    for cell in sorted(cells, key=lambda c: (bool(c.get("cap")), c["budget"])):
+        cap = cell.get("cap")
+        rows = families
+        if cap:
+            rows = {k: rng.choice(families[k], cap, replace=False) if len(families[k]) > cap else families[k]
+                    for k in order}
+            weights = {k: int(lengths[v].sum()) for k, v in rows.items()}
+            selected, total = [], 0
+            keys = order.copy()
+        budget = cell["budget"]
+        if total + sum(weights[k] for k in keys) < budget:
+            raise ValueError(f"Insufficient whole-cluster residues for {cell['name']}")
+        remaining = []
+        for key in keys:
+            if total + weights[key] <= budget - min(32_768, budget):
+                selected.append(key)
+                total += weights[key]
+            else:
+                remaining.append(key)
+        tail = closing_subset(remaining, [weights[k] for k in remaining], budget - total)
+        selected.extend(tail)
+        used = set(tail)
+        keys = [k for k in remaining if k not in used]
+        total = budget
+        if cell["name"] not in skip:
+            yield cell, np.concatenate([rows[k] for k in selected])
 
 
-def archive(root, name, db, ids, labels, lengths, structured):
+def archive(path, db, ids, labels, lengths, names=None):
+    if valid_receipt(path):
+        return
     tokens = np.frombuffer(b"".join(row[0] for row in records(db, ids)), np.uint8)
-    extra = dict(seq_ids=ids)
-    if structured[ids].any():
-        coords = np.full((len(tokens), 3), np.nan, np.float16)
-        z = np.full(len(tokens), 20, np.uint8)
-        offsets = np.r_[0, lengths[ids].cumsum()]
-        for row in np.flatnonzero(structured[ids]):
-            ca, states = db.execute("SELECT ca,z FROM pool WHERE id=?", (int(ids[row]),)).fetchone()
-            slots = slice(offsets[row], offsets[row + 1])
-            coords[slots] = np.frombuffer(ca, np.float16).reshape(-1, 3)
-            z[slots] = np.frombuffer(states, np.uint8)
-        extra.update(ca_coords_flat=coords, coord_mask_flat=np.isfinite(coords).all(1), struct_3di_flat=z)
-    _write_archive(root / f"{name}.npz", tokens, lengths[ids], labels[ids], **extra)
+    cluster = labels[ids] if names is None else names[labels[ids]]
+    write_archive(path, tokens, lengths[ids], cluster, seq_ids=ids)
 
 
-def materialize(config, db, root, train, labels, lengths, structured, folds, held, audit):
-    def save(name, ids):
-        archive(root, name, db, ids, labels, lengths, structured)
-
-    for j, ids in enumerate(folds):
-        save(f"holdout_F_set{j}", ids)
-    paired = set.intersection(*(set(h) for h in held))
-    available = train[np.isin(labels[train], list(paired))]
-    families = dict(sorted(groups(available, labels), key=lambda pair: -len(pair[1])))
-    cells, published = [], set()
-
-    def publish(name, ids, coords):
-        keys, counts = np.unique(labels[ids], return_counts=True)
-        homologs = f"mmseqs_M{len(keys)}" if coords else name
-        if homologs not in published:
-            # Use the same parent order for all three splits. Only seen parents score H.
-            eligible = np.random.default_rng(config["seed"]).permutation(sorted(paired.intersection(keys)))
-            for j, h in enumerate(held):
-                rows = (i for k in eligible for i in h[k])
-                subset = np.fromiter(islice(rows, config["fold_size"]), dtype=np.int64)
-                if len(subset) < min(32, max(8, 2 * len(keys))):
-                    raise ValueError(f"Insufficient paired homologs for {name}")
-                save(f"holdout_H_{homologs}_set{j}", subset)
-            published.add(homologs)
-        save(f"train_{name}", ids)
-        cells.append(
-            dict(
-                name=name,
-                role="calibration" if coords else "blind",
-                D=int(lengths[ids].sum()),
-                homologs=homologs,
-                train_clusters=len(keys),
-                sequences=len(ids),
-                max_depth=int(counts.max()),
-                **coords,
-            )
-        )
-
-    for name, ids, coords in calibration_slices(config["natural"], families, audit):
-        publish(name, ids, coords)
-    for name, ids in blind_slices(train, labels, lengths, families):
-        publish(name, ids, {})
-    audit["cells"] = cells
+def required_seeds(cell):
+    return seed_count(cell, cell.get("budget", 0), turning=True) if cell["role"] == "blind" else 3
 
 
-def stage(config):
+def materialize(config, db, root, lengths, pool, cells):
+    _, labels, names, _, _ = pool
+    inventory = staged_cells(config)
+    unstageable = inventory.get(UNSTAGEABLE, {})
+    for seed_idx in SEED_INDICES:
+        selected = [c for c in cells if seed_idx < required_seeds(c) and c["name"] not in unstageable]
+        if all(cell_ready(config, cell, seed_idx, inventory) for cell in selected):
+            continue
+        train, held, folds = sequence_splits(config, db, root, pool, seed_idx)
+        seed_root = root / f"seed_{seed_idx}"
+        by_fold = [dict(group_rows(rows, labels)) for rows in held]
+        paired = set.intersection(*(set(fold) for fold in by_fold))
+        families = dict(group_rows(train, labels))
+        paired_families = {k: rows for k, rows in families.items() if k in paired}
+        for i, ids in enumerate(folds):
+            archive(seed_root / f"holdout_F_set{i}.npz", db, ids, labels, lengths, names)
+        done = {c["name"] for c in selected if cell_ready(config, c, seed_idx, inventory)}
+        grid = [c for c in selected if "M" in c and c["name"] not in done]
+        blind = [c for c in selected if c["role"] == "blind"] if any(
+            c["role"] == "blind" and c["name"] not in done for c in selected
+        ) else []
+        missing = {}
+        for cell, ids in chain(sampled_grid(config, grid, paired_families, seed_idx, unstageable_cells=missing),
+                               blind_draws(config, blind, families, lengths, seed_idx, skip=done)):
+            folder = root / cell_directory(cell["name"], seed_idx)
+            keys = np.unique(labels[ids])
+            archive(folder / "train.npz", db, ids, labels, lengths, names)
+            for i, fold in enumerate(by_fold):
+                rng = np.random.default_rng([config["seed"], seed_idx, i])
+                eligible = rng.permutation([k for k in keys if k in fold])
+                subset = np.concatenate([fold[k] for k in eligible[:config["fold_size"]]]) if len(eligible) else []
+                if len(subset) < 8:
+                    raise ValueError(f"Insufficient seen-cluster homologs in {cell['name']}, fold {i}")
+                archive(folder / f"holdout_H_set{i}.npz", db, subset, labels, lengths, names)
+                linked_archive(seed_root / f"holdout_F_set{i}.npz", folder / f"holdout_F_set{i}.npz")
+            publish_cell(config, cell, seed_idx, inventory, int(lengths[ids].sum()))
+        if missing:
+            unstageable.update(missing)
+            inventory[UNSTAGEABLE] = unstageable
+            write_json(root / INDEX, inventory)
+    return inventory
+
+
+def stage(config, *, wave=None, chunk_source=None, curated=False, proxy=None):
     root = Path(config["data_root"])
-    root.parent.mkdir(parents=True, exist_ok=True)
-    if root.exists() and any(root.iterdir()):
-        raise FileExistsError("Use an empty MMseqs data root to avoid mixing partitions")
-    rng = np.random.default_rng(config["seed"])
-    staging = root.parent / f".staging_{root.name}"
-    shutil.rmtree(staging, ignore_errors=True)
-    with TemporaryDirectory(dir=config.get("work_dir")) as directory:
-        work = Path(directory)
-        with closing(sqlite3.connect(work / "pool.sqlite")) as db:
-            lengths, structured, audit = ingest(db, config["inputs"])
-            progress("ingest")
-            audit.update(
-                seed=config["seed"],
-                identity=[0.9, 0.3, 0.5],
-                coverage=0.8,
-                cov_mode=0,
-                search=dict(
-                    sensitivity=7.5,
-                    max_seqs=1000,
-                    F_pident=30,
-                    F_evalue=1e-3,
-                    H_pident=50,
-                    F_alntmscore=0.5,
-                    F_alnlen=60,
-                    alignment_type=1,
-                ),
-            )
-            splits = partition(config, db, work, lengths, structured, audit, rng)
-            train, labels, folds, held = splits
-            staging.mkdir(parents=True, exist_ok=True)
-            materialize(config, db, staging, train, labels, lengths, structured, folds, held, audit)
-            progress("materialize")
-            write_json_with_sha256(staging / MMSEQS_AUDIT, audit)
-            staging.rename(root)
-    manifest = build_manifest(config)
-    write_json_with_sha256(Path(config["output_root"]) / "manifests/mmseqs_natural_mlm.json", manifest)
-    print(f"Staged {len(audit['cells'])} datasets and {len(manifest['tasks'])} tasks")
+    chunk_source = chunk_source if chunk_source is not None else config.get("chunk_source")
+    if chunk_source is not None:
+        chunk_source = str(chunk_source)
+    with staging_lock(root, dict(config, chunk_source=chunk_source)):
+        pool_path = root / "01_ingest.sqlite"
+        if not pool_path.exists():
+            ingest(prepare_inputs(config, root, chunk_source, proxy=proxy, curated=curated), pool_path, curated=curated)
+        cells = [c for c in study_cells(config) if wave is None or wave in c["waves"]]
+        if not cells:
+            raise ValueError("No dataset cells in the selected wave")
+        inventory = staged_cells(config)
+        required = [(cell, i) for cell in cells for i in SEED_INDICES if i < required_seeds(cell)]
+        if all(cell["name"] in inventory.get(UNSTAGEABLE, {}) or cell_ready(config, cell, i, inventory)
+               for cell, i in required):
+            return inventory
+        with closing(sqlite3.connect(f"{pool_path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            lengths, structured = pool_metadata(db)
+            partition_path = root / "partition.npz"
+            if not partition_path.exists():
+                train, labels, names, folds, sub = partition(config, db, root, lengths, structured, curated=curated)
+                write_npz(partition_path, train=train, labels=labels, folds=folds, sub=sub,
+                          **({"names": names} if names is not None else {}))
+            with np.load(partition_path) as data:
+                pool = tuple(data.get(k) for k in ("train", "labels", "names", "folds", "sub"))
+            ready = root / "06_splits_ready.json"
+            if not valid_receipt(ready):
+                for seed_idx in SEED_INDICES:
+                    sequence_splits(config, db, root, pool, seed_idx)
+                write_json_with_sha256(ready, dict(seeds=list(SEED_INDICES),
+                                                   F_sizes=[len(fold) for fold in pool[3]]))
+            return materialize(config, db, root, lengths, pool, cells)
+
+
+def chunk_range(value):
+    try:
+        start, end = map(int, value.split(":"))
+        if 21 <= start <= end <= 62:
+            return list(range(start, end + 1))
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("Expected START:END with inclusive endpoints from 21 through 62")
+
+
+def add_natural_arguments(parser):
+    parser.add_argument("--chunk-source", help="Shared chunk directory or configured ZOS rclone remote")
+    parser.add_argument("--proxy", help="HTTP(S) proxy for the rclone staging subprocess")
+    parser.add_argument("--uniref90-chunks", type=chunk_range, metavar="START:END", help="Inclusive chunk range")
+    parser.add_argument("--max-sequences", type=int, help="Stop ingest after this many unique eligible sequences")
+    parser.add_argument("--cluster-sensitivity", type=float, help="MMseqs 30%% clustering sensitivity (default 5.7)")
+    parser.add_argument("--threads", type=int, default=32)
+    parser.add_argument("--input", action="append", default=[], help="Additional shared FASTA, NPZ, or structural shard")
+    parser.add_argument("--layer1", help="Shared path to layer1_clean_acc_fam.tsv.gz")
+    parser.add_argument("--forbidden-accs", help="Shared path to a list of forbidden accessions, optionally gzip-compressed")
+    for name in ("strict-30", "homolog-50", "foldseek-shield"):
+        parser.add_argument(f"--{name}", help="Optional shared shield database path")
+
+
+def natural_options(config, args):
+    config = dict(config, threads=args.threads, inputs=[*config["inputs"], *args.input])
+    for name in ("layer1", "forbidden_accs", "strict_30", "homolog_50", "foldseek_shield", "max_sequences",
+                 "cluster_sensitivity"):
+        if (value := getattr(args, name)) is not None:
+            config[name] = value
+    if args.uniref90_chunks is not None:
+        config["uniref90_chunk_indices"] = args.uniref90_chunks
+    return config
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--study", type=Path, default=MMSEQS_CONFIG)
-    parser.add_argument("--threads", type=int, default=32)
+    parser.add_argument("--data-root", type=Path)
+    parser.add_argument("--wave", choices=WAVES)
+    add_natural_arguments(parser)
     args = parser.parse_args()
     config = load_config(args.study)
-    stage(dict(config, threads=args.threads))
+    if args.data_root:
+        config["data_root"] = str(args.data_root)
+    if config["benchmark"] != "mmseqs_natural":
+        parser.error("Select the unsupervised MMseqs study")
+    stage(natural_options(config, args), wave=args.wave, chunk_source=args.chunk_source, proxy=args.proxy)
 
 
 if __name__ == "__main__":

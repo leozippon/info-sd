@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from src.infosd.synthetic_pool.hamiltonian import (
-    AA_TO_CLASS5_NP, DOMAIN_HEADERS, DOMAIN_CONTACTS,
+    AA_TO_CLASS5_NP, DOMAIN_HEADERS, DOMAIN_CONTACTS, DOMAIN_SIGNATURES,
     ExactBlockTreeSolver,
     H0_BITS,
     HamiltonianConfig,
@@ -49,13 +49,13 @@ def test_domain_recovery(alpha):
     assert min(r["global_saturation_lower_bound"] for r in rows) >= 0.95
     assert min(r["archetype_saturation_lower_bound"] for r in rows) > 0.995
     assert min(r["contact_saturation_lower_bound"] for r in rows) > 0.995
-    assert max(r["K_reuse_true_bits"] for r in rows if r["M"] <= 2048) <= 3e6
+    assert max(r["K_reuse_true_bits"] for r in rows if r["M"] <= 2048) <= 4e6
     assert np.ptp([r["K_global_true_bits"] for r in rows]) < 1e-8
     assert min(r["K_global_true_bits"] for r in rows) >= 0.95 * len(ham.domain_pairs) * math.log2(5)
-    domain_bits = 19 * 5 * math.log2(4) + math.log2(math.comb(62, 19)) + 6 * math.log2(240)
+    domain_bits = 29 * 5 * math.log2(4) + math.log2(math.comb(44, 29)) + 18 * H0_BITS + 6 * math.log2(240)
     assert all(r["K_cluster_true_bits"] >= 0.9 * domain_bits * r["distinct_motif_tables"] for r in rows)
     assert np.ptp([r["L_F_mlm15_star"] for r in rows]) < 1e-12
-    assert all(H0_BITS - r["L_H_mlm15_star"] == pytest.approx(0.83947, abs=1e-5) for r in rows)
+    assert all(H0_BITS - r["L_H_mlm15_star"] == pytest.approx(1.71774, abs=1e-5) for r in rows)
     assert all(r["K_reuse_true_bits"] == r["K_global_true_bits"] + r["K_cluster_true_bits"] for r in rows)
 
 
@@ -79,7 +79,7 @@ def test_domain_ownership_and_exact_solver():
     assert not ham.site_fields[:, DOMAIN_HEADERS].any()
     assert not np.isin(ham.contact_edges, DOMAIN_HEADERS).any()
     assert not np.isin(ham.domain_pairs, DOMAIN_HEADERS).any()
-    assert (np.any(ham.site_fields, axis=-1).sum(1) == 4 * 19).all()
+    assert (np.any(ham.site_fields, axis=-1).sum(1) == 4 * (29 + 18)).all()
     j_tables = ham.contact_couplings.reshape(-1, 20, 20)
     reps = np.unique(AA_TO_CLASS5_NP, return_index=True)[1]
     small = j_tables[:, reps[:, None], reps]
@@ -114,3 +114,36 @@ def test_domain_ownership_and_exact_solver():
     torch.testing.assert_close(p[0, a], logits.softmax(0).view(20, 20).sum(1), atol=1e-12, rtol=0)
     marg = compute_exact_block_tree_marginals(ham, m_tiers=[32])
     np.testing.assert_allclose(marg["p_edge"].sum(-1), marg["p_site"][np.arange(32)[:, None], i[:32]], atol=1e-12)
+
+def test_single_family_masked_cross_entropy_and_identity():
+    ham = build_synthetic_hamiltonian(HamiltonianConfig.coherent_domains(1), n_families=1)
+    solver = ExactBlockTreeSolver(ham)
+    truth = compute_synthetic_true_demand(ham, m_grid=[1], n_grid=[2048, 4096])
+    assert truth["grid"]["M1"]["n4096"]["K_cluster_true_bits"] == pytest.approx(
+        truth["grid"]["M1"]["n2048"]["K_cluster_true_bits"]
+    )
+    assert len(ham.domain_pairs) == 40
+    assert not np.isin(DOMAIN_SIGNATURES, np.r_[ham.domain_pairs.ravel(), ham.contact_edges.ravel()]).any()
+    assert ((ham.site_fields[0, DOMAIN_SIGNATURES] < 0).sum(-1) == 1).all()
+    seq = solver.sample_equilibrium_sequences(np.zeros(20_000, dtype=int), seed=846, batch_size=256)
+    assert 0.25 < np.mean(seq[::2] == seq[1::2]) < 0.32
+    # Score all seven disjoint masks at once. A visible partner changes the endpoint's
+    # log likelihood by its pair log ratio, since class marginals stay uniform.
+    groups = np.random.default_rng(13).permuted(np.broadcast_to(np.arange(256) % 7, seq.shape), axis=1)
+
+    def pair_gain(edges, energies):
+        i, j = edges.T
+        log_ratio = -energies - np.log(np.exp(-energies).mean(axis=(1, 2)))[:, None, None]
+        observed = log_ratio[np.arange(len(i)), seq[:, i], seq[:, j]]
+        return 2 * (observed * (groups[:, i] != groups[:, j])).sum()
+
+    fields = np.zeros((256, 20))
+    fields[DOMAIN_HEADERS, np.arange(8)] = -ham.config.beta_anchor
+    gain = pair_gain(ham.domain_pairs, ham.e_hop1_pair)
+    for tier in ("F", "H"):
+        if tier == "H":
+            fields += ham.site_fields[0]
+            gain += pair_gain(ham.contact_edges[0], ham.contact_couplings[0])
+        nll = fields[np.arange(256), seq] + np.log(np.exp(-fields).sum(-1))
+        loss = (nll.sum() - gain) / seq.size / math.log(2)
+        assert loss == pytest.approx(truth["exact_mlm15_vs_ar_bayes"][f"L_{tier}_mlm15_star"], abs=0.01)

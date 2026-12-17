@@ -30,6 +30,7 @@ from .data import (
 from .evaluator import (
     LOG_TAU_BOUNDS,
     cache_split_logits,
+    eligible_pool_steps,
     evaluate_milestone_three_tier,
     select_cross_fitted_trajectory_optimum,
 )
@@ -39,13 +40,13 @@ def compute_adaptive_schedule(
     total_train_tokens,
     *,
     min_batch_tokens=2048,
-    max_batch_tokens=65536,
-    s_min=6000,
+    max_batch_tokens=262144,
+    s_min=1600,
     min_lr_scale=0.35,
-    cooldown_frac: float = 0.2,
+    cooldown_frac: float = 0.25,
     s_max=None,
-    max_epochs=80.0,
-    n_milestones=32,
+    max_epochs=96.0,
+    n_milestones=16,
     random_objective=None,
     target_exposures=1500.0,
 ):
@@ -55,33 +56,42 @@ def compute_adaptive_schedule(
         raise ValueError("cooldown_frac must be in (0, 1]")
     d = total_train_tokens
     random_pool = random_objective is not None
-    if s_max is None:
-        s_max = 120000 if random_pool else (36000 if d >= 30_000_000 else 24000)
-    if d <= 0 or not 0 < min_batch_tokens <= max_batch_tokens or not 0 < s_min <= s_max or n_milestones < 2:
+    if d <= 0 or not 0 < min_batch_tokens <= max_batch_tokens or s_min < 1 or n_milestones < 2 or max_epochs <= 0:
         raise ValueError("Invalid schedule")
-    batch_target = max(min_batch_tokens, d / (16 if random_pool else 32))
-    batch = min(max_batch_tokens, max(min_batch_tokens, 2 ** math.floor(math.log2(batch_target))))
+    if s_max is not None and s_max < s_min:
+        raise ValueError("Invalid step bounds")
     if random_pool:
+        batch = min(max_batch_tokens, max(min_batch_tokens, 2 ** math.floor(math.log2(d / 16))))
         site_frac = 0.15 if random_objective == "mlm_15" else 1.0
-        steps = math.ceil(target_exposures * d / (batch * site_frac))
+        steps = min(s_max or 120000, max(s_min, math.ceil(target_exposures * d / (batch * site_frac))))
+        first = min(steps, max(1, _warmup_steps(steps) // 4))
+        milestones = sorted({0, steps, *np.geomspace(first, steps, n_milestones - 1).round().astype(int).tolist()})
     else:
-        steps = math.ceil(max_epochs * d / batch)
-    steps = min(s_max, max(s_min, steps))
-    first = min(steps, max(1, _warmup_steps(steps) // 4))
-    milestones = sorted({0, steps, *np.geomspace(first, steps, n_milestones - 1).round().astype(int).tolist()})
-    schedule = dict(
-        B_tok=batch, lr_scale=max(min_lr_scale, math.sqrt(batch / 65536.0)), S_total=steps, milestones=milestones
+        # Grow the batch sublinearly, then accumulate at fixed per-rank memory.
+        batch = min(max_batch_tokens, max(min_batch_tokens, round(2048 * (d / 65536) ** 0.6)))
+        # When step limits and exposure limits conflict, prioritize exposure.
+        # Explicit step caps still allow short diagnostic runs.
+        epochs = max(36.0, max_epochs * (max(d, 65536) / 65536) ** -0.11)
+        lower = math.ceil(min(36, max_epochs) * d / batch)
+        upper = max(1, math.floor(max_epochs * d / batch))
+        steps = min(upper, max(lower, s_min, min(40000, round(epochs * d / batch))))
+        if s_max is not None:
+            steps = min(s_max, max(s_min, steps))
+        early = n_milestones // 2
+        fractions = np.r_[np.geomspace(0.04, 0.40, early), np.linspace(0.45, 1, n_milestones - early)]
+        fractions[-1] = 1
+        milestones = sorted(set(np.maximum(1, np.rint(fractions * steps).astype(int)).tolist()))
+    return dict(
+        B_tok=batch, lr_scale=max(min_lr_scale, math.sqrt(batch / 65536.0)), S_total=steps,
+        milestones=milestones, cooldown_frac=cooldown_frac,
     )
-    if cooldown_frac != 0.2:
-        schedule["cooldown_frac"] = cooldown_frac
-    return schedule
 
 
 def _warmup_steps(total):
     return max(1, round(0.05 * total))
 
 
-def wsd_multiplier(step, total, *, constant_after_warmup=False, cooldown_frac: float = 0.2):
+def wsd_multiplier(step, total, *, constant_after_warmup=False, cooldown_frac: float = 0.25):
     warmup = _warmup_steps(total)
     if step <= warmup:
         return step / warmup
@@ -159,13 +169,9 @@ def load_checkpoint(path, model, optimizer, config):
     return state["progress"]
 
 
-def _micro_batch_tokens(budget: int, world: int, rung: str) -> int:
-    per_rank = max(1, budget // world)
-    if rung >= "r12":
-        return min(per_rank, 16384)
-    if rung == "r11":
-        return min(per_rank, 32768)
-    return per_rank
+def _micro_batch_tokens(budget: int, world: int, d_model: int) -> int:
+    cap = 65536 if d_model <= 512 else 32768 if d_model <= 768 else 16384
+    return min(max(1, budget // world), cap)
 
 
 def _updates(split, budget, world, seed, *, max_micro_tokens=None):
@@ -221,7 +227,8 @@ def _prepare_random_pool(bundle, task, parameters, seed):
     k_seq = max(3, int(torch.searchsorted(train.offsets, target_tokens)))
     bundle.train = train.prefix(k_seq)
     max_seqs = task.get("loader", {}).get("max_train_eval_seqs", MAX_TRAIN_EVAL_SEQS)
-    bundle.train_eval_sets = train_eval_sets(bundle.train, max_seqs, seed)
+    cap = task.get("loader", {}).get("max_eval_seqs_per_fold", MAX_TRAIN_EVAL_SEQS)
+    bundle.train_eval_sets = train_eval_sets(bundle.train, min(max_seqs, cap), seed)
     bundle.cluster_counts = np.unique(bundle.train.cluster_ids, return_counts=True)[1]
     bundle.audit["train"] = bundle.train.counts()
     return _empirical_entropy(bundle.train.tokens_flat)
@@ -237,7 +244,7 @@ def _random_point(model, bundle, batch_tokens, step, density, H_0_emp):
         losses = []
         for split in splits:
             logits, targets = cache_split_logits(model, split, model.config.objective, batch_tokens)
-            losses.append(float(torch.nn.functional.cross_entropy(logits, targets) / LN2))
+            losses.append(float(torch.nn.functional.cross_entropy(logits.float(), targets) / LN2))
         return float(np.mean(losses))
 
     loss = mean_loss(bundle.train_eval_sets)
@@ -266,6 +273,28 @@ def _plateau(trajectory, density, headroom_factor, H_0_emp, warmup, plateau_rel_
         plateau=stable,
         c_inf=value if stable and enough else None,
     )
+
+
+def _retain_candidates(model, screening, snapshots, *, final):
+    """Keep each fold's best eligible pool step, filling spare slots by mean pool loss."""
+    current = screening[-1]["step"]
+    available = [point for point in screening if point["step"] in snapshots or point["step"] == current]
+    keep = {current} if final else set()
+    for fold in range(3):
+        candidates = eligible_pool_steps(screening, fold)
+        if candidates:
+            keep.add(min(candidates, key=lambda pair: pair[1]["L_H_pool_cal"])[0])
+    for point in sorted(available, key=lambda p: sum(r["L_H_pool_cal"] for r in p["folds"])):
+        if len(keep) == 4:
+            break
+        keep.add(point["step"])
+    for step in snapshots.keys() - keep:
+        del snapshots[step]
+    if current in keep:
+        snapshots[current] = {
+            name: tensor.to(device="cpu", dtype=torch.bfloat16, copy=True)
+            for name, tensor in model.state_dict().items()
+        }
 
 
 def run_capacity_scaling(task, *, device="cpu"):
@@ -306,11 +335,13 @@ def run_capacity_scaling(task, *, device="cpu"):
             for i, split in enumerate(splits):
                 _require_3di(split, f"holdout_{tier}_set{i}")
     d = bundle.train.total_tokens
+    if task.get("D", d) != d or task.get("P_total", counts["P_total"]) != counts["P_total"]:
+        raise ValueError("Task size differs from staged data or measured parameter count")
     schedule = compute_adaptive_schedule(
         d, random_objective=task["objective"] if random_pool else None, **task.get("schedule", {})
     )
     budget, total = schedule["B_tok"], schedule["S_total"]
-    micro_budget = _micro_batch_tokens(budget, world, task["rung"])
+    micro_budget = _micro_batch_tokens(budget, world, counts["d_model"])
     density = d / counts["P_total"]
     peak, muon_peak = compute_width_scaled_lr(model.config.d_model, lr_mult=schedule["lr_scale"])
     optimizer = build_infosd_optimizer(
@@ -322,7 +353,7 @@ def run_capacity_scaling(task, *, device="cpu"):
         weight_decay=task.get("weight_decay", 0.01),
     )
     network = model
-    if task.get("compile", False) and device.type == "cuda":
+    if task.get("compile", False) and device.type == "cuda" and (counts["P_total"] >= 1_000_000 or total >= 1200):
         torch._dynamo.config.cache_size_limit = max(64, int(torch._dynamo.config.cache_size_limit))
         network = torch.compile(model, dynamic=True)
     if world > 1:
@@ -330,7 +361,9 @@ def run_capacity_scaling(task, *, device="cpu"):
             network, device_ids=[device.index] if device.type == "cuda" else None, broadcast_buffers=False
         )
     torch.manual_seed(seed + rank)
-    state = dict(step=0, epoch=0, cursor=0, trajectory=[], stopped=False)
+    screen = not random_pool and task["objective"] == "mlm_15"
+    evaluation = dict(batch_tokens=micro_budget, log_tau_bounds=task.get("log_tau_bounds", LOG_TAU_BOUNDS))
+    state = dict(step=0, epoch=0, cursor=0, trajectory=[], snapshots={}, stopped=False)
     if checkpoint.exists():
         state = load_checkpoint(checkpoint, model, optimizer, task)
     trajectory = state["trajectory"]
@@ -352,13 +385,7 @@ def run_capacity_scaling(task, *, device="cpu"):
                     model, bundle, batch_tokens=micro_budget, step=step, density=density, H_0_emp=H_0_emp
                 )
             else:
-                point = evaluate_milestone_three_tier(
-                    model,
-                    bundle,
-                    step=step,
-                    batch_tokens=micro_budget,
-                    log_tau_bounds=task.get("log_tau_bounds", LOG_TAU_BOUNDS),
-                )
+                point = evaluate_milestone_three_tier(model, bundle, step=step, mask_passes=(0,), **evaluation)
             trajectory.append(point)
             if task.get("early_stop", False) and step < total:
                 if random_pool:
@@ -366,6 +393,8 @@ def run_capacity_scaling(task, *, device="cpu"):
                     state["stopped"] = step >= 0.25 * total and plateau["c_inf"] is not None
                 else:
                     state["stopped"] = _regime_stop(trajectory, total)
+            if screen:
+                _retain_candidates(model, trajectory, state["snapshots"], final=step == total or state["stopped"])
         done = step == total or state["stopped"]
         if done or (step and interval and step % interval == 0):
             save_checkpoint(checkpoint, model, optimizer, task, **state)
@@ -377,7 +406,7 @@ def run_capacity_scaling(task, *, device="cpu"):
         local = group[rank::world]
         denominator = sum(plan.training_sites(task["objective"]) for plan in group)
         multiplier = wsd_multiplier(
-            step + 1, total, constant_after_warmup=random_pool, cooldown_frac=schedule.get("cooldown_frac", 0.2)
+            step + 1, total, constant_after_warmup=random_pool, cooldown_frac=schedule["cooldown_frac"]
         )
         set_optimizer_lr(optimizer, peak * multiplier, peak_lr=peak)
         optimizer.zero_grad(set_to_none=True)
@@ -396,11 +425,22 @@ def run_capacity_scaling(task, *, device="cpu"):
             state["epoch"] += 1
             state["cursor"] = 0
             groups = None
+    screening_trajectory = []
+    if screen:
+        screening_trajectory, trajectory = trajectory, []
+        for step, snapshot in sorted(state["snapshots"].items()):
+            model.load_state_dict(snapshot)
+            trajectory.append(evaluate_milestone_three_tier(model, bundle, step=step, **evaluation))
     metrics = (
         _plateau(trajectory, **plateau_args)
         if random_pool
         else select_cross_fitted_trajectory_optimum(trajectory)
     )
+    if "benchmark" in task:
+        depth, frequency = np.unique(bundle.cluster_counts, return_counts=True)
+        cluster_counts = dict(zip(map(str, depth), map(int, frequency), strict=True))
+    else:
+        cluster_counts = bundle.cluster_counts.tolist()
     receipt = dict(
         config=task,
         dataset=task["dataset"],
@@ -408,12 +448,15 @@ def run_capacity_scaling(task, *, device="cpu"):
         rung=task["rung"],
         objective=task["objective"],
         D=d,
-        cluster_counts=bundle.cluster_counts.tolist(),
+        seed=seed,
+        seed_idx=task.get("seed_idx", 0),
+        cluster_counts=cluster_counts,
         audit=bundle.audit,
         schedule=schedule,
         adamw_peak_lr=peak,
         muon_peak_lr=muon_peak,
         trajectory=trajectory,
+        screening_trajectory=screening_trajectory,
         steps_completed=state["step"],
         early_stopped=state["stopped"],
         **counts,
@@ -421,6 +464,7 @@ def run_capacity_scaling(task, *, device="cpu"):
     )
     if rank == 0:
         write_json_with_sha256(output, receipt)
+        checkpoint.unlink(missing_ok=True)
     if world > 1:
         dist.barrier()
     return receipt

@@ -135,14 +135,15 @@ class HamiltonianConfig:
     motif_sharing_alpha: float = 1.0
     mode: str = "motif_sharing"
     beta_anchor: float = 0.0
+    beta_cons: float = 0.0
 
     @classmethod
     def coherent_domains(cls, alpha: float, *, master_seed: int = 20261217):
         return cls(
             master_seed=master_seed, motif_sharing_alpha=alpha, mode="coherent_domains",
             beta_3mer=0, beta_4mer=0, beta_5mer=0, beta_hop3_target=0,
-            beta_hop1_pair=1.6, beta_site_sparse=2.8, site_sparse_prob=0.30,
-            beta_anchor=6.5, beta_contact=2.4, beta_burial=0, beta_secondary=0,
+            beta_hop1_pair=1.6, beta_site_sparse=3.2, site_sparse_prob=0.65,
+            beta_anchor=6.5, beta_cons=4.0, beta_contact=2.8, beta_burial=0, beta_secondary=0,
         )
 
     def __post_init__(self) -> None:
@@ -233,6 +234,7 @@ class SyntheticHamiltonian:
                     self.config.beta_contact,
                     self.config.motif_sharing_alpha,
                     self.config.beta_anchor,
+                    self.config.beta_cons,
                 ],
                 dtype=np.float64,
             ),
@@ -274,8 +276,8 @@ class SyntheticHamiltonian:
         arr = data["config_Seed_and_betas"]
         alpha = float(arr[11]) if len(arr) >= 12 else 1.0
         domain = "domain_pairs" in data
-        if domain and len(arr) < 13:
-            raise ValueError("Unanchored domain Hamiltonian. Regenerate the synthetic pool.")
+        if domain and len(arr) < 14:
+            raise ValueError("Domain Hamiltonian lacks conservation channels. Regenerate the synthetic pool.")
         energy_dtype = np.float64 if domain else np.float32
         cfg = HamiltonianConfig(
             mode="coherent_domains" if domain else "motif_sharing",
@@ -292,6 +294,7 @@ class SyntheticHamiltonian:
             beta_contact=float(arr[10]),
             motif_sharing_alpha=alpha,
             beta_anchor=float(arr[12]) if len(arr) > 12 else 0.0,
+            beta_cons=float(arr[13]) if domain else 0.0,
         )
         motif_ids = (
             np.array(data["motif_table_ids"], dtype=np.int32)
@@ -822,11 +825,16 @@ def _build_family_hamiltonians(
 DOMAIN_LENGTH = 64
 N_DOMAINS = SEQ_LEN // DOMAIN_LENGTH
 DOMAIN_CONTACTS = 6
+DOMAIN_SPARSE_SITES = 44
+DOMAIN_SIGNATURE_SITES = DOMAIN_LENGTH - 2 - DOMAIN_SPARSE_SITES
+DOMAIN_SIGNATURES = (
+    np.arange(N_DOMAINS)[:, None] * DOMAIN_LENGTH + np.arange(2 + DOMAIN_SPARSE_SITES, DOMAIN_LENGTH)
+).ravel()
 DOMAIN_HEADERS = (np.arange(N_DOMAINS)[:, None] * DOMAIN_LENGTH + np.arange(2)).ravel()
 
 
 def domain_active_sites(cfg):
-    return round((DOMAIN_LENGTH - 2) * cfg.site_sparse_prob)
+    return round(DOMAIN_SPARSE_SITES * cfg.site_sparse_prob)
 
 
 def domain_assignments(m_train: int, alpha: float, seed: int) -> tuple[np.ndarray, np.ndarray]:
@@ -836,8 +844,8 @@ def domain_assignments(m_train: int, alpha: float, seed: int) -> tuple[np.ndarra
     zero, so fixing a two-family prefix would force a permanent duplicate.
     Draw constrained rows first, resampling a shell if its ranks force a collision.
     """
-    if not 0.5 <= alpha <= 1 or m_train < 4:
-        raise ValueError("Coherent domains require alpha in [0.5, 1] and at least four families")
+    if not 0.5 <= alpha <= 1 or m_train < (1 if alpha == 1 else 4):
+        raise ValueError("Coherent domains require alpha in [0.5, 1] and at least four families for shared tables")
     rng = np.random.default_rng(seed)
     ranks = np.empty((m_train, N_DOMAINS), dtype=np.int32)
     ids = np.empty_like(ranks)
@@ -913,7 +921,7 @@ def _build_domains(cfg, n_families, n_seen):
     c5 = AA_TO_CLASS5_NP
     diff = (c5[None, :] - c5[:, None]) % 5
     # Reserve two headers and six disjoint choices of two cross-sheet edges.
-    local = np.r_[14:34, 46:64].reshape(-1, 2)
+    local = np.arange(14, 34).reshape(-1, 2)
     pairs = (local[None] + DOMAIN_LENGTH * np.arange(N_DOMAINS)[:, None, None]).reshape(-1, 2)
     grammar = -cfg.beta_hop1_pair * (diff == rng.integers(5, size=(len(pairs), 1, 1)))
     members = np.stack([np.flatnonzero(c5 == k) for k in range(5)])
@@ -926,8 +934,8 @@ def _build_domains(cfg, n_families, n_seen):
     packed = np.zeros((n_families, SEQ_LEN, SEQ_LEN // 8), dtype=np.uint8)
     for d, index in enumerate(all_ids.T):
         # Independent streams preserve table prefixes when the pool is extended.
-        structure, site, topology, contact, support = (
-            np.random.default_rng(child) for child in np.random.SeedSequence([cfg.master_seed, d, 101]).spawn(5)
+        structure, site, topology, contact, support, signature = (
+            np.random.default_rng(child) for child in np.random.SeedSequence([cfg.master_seed, d, 101]).spawn(6)
         )
         start = d * DOMAIN_LENGTH
         sites = slice(start, start + DOMAIN_LENGTH)
@@ -938,13 +946,17 @@ def _build_domains(cfg, n_families, n_seen):
         geom[:, sites] = angles[index]
         # One preferred residue per class. Equal class partition functions
         # keep the grammar exactly identifiable even in a single family.
-        favorite = site.integers(4, size=(size, DOMAIN_LENGTH, 5))
+        favorite = site.integers(4, size=(size, DOMAIN_SPARSE_SITES, 5))
         aa = members[np.arange(5), favorite]
-        np.put_along_axis(fields[:, sites], aa[index], -cfg.beta_site_sparse, axis=2)
-        # A fixed count keeps the partition function and Bayes loss identical.
-        order = support.random((size, DOMAIN_LENGTH - 2)).argsort(axis=1)
+        block = fields[:, sites]
+        sparse = block[:, 2 : 2 + DOMAIN_SPARSE_SITES]
+        np.put_along_axis(sparse, aa[index], -cfg.beta_site_sparse, axis=2)
+        # Fixed support size preserves the same partition function in every family.
+        order = support.random((size, DOMAIN_SPARSE_SITES)).argsort(axis=1)
         active = order.argsort(axis=1) < domain_active_sites(cfg)
-        fields[:, sites] *= np.pad(active, ((0, 0), (2, 0)))[index, :, None]
+        sparse *= active[index, :, None]
+        favored = signature.integers(VOCAB_AA, size=(size, DOMAIN_SIGNATURE_SITES, 1))
+        np.put_along_axis(block[:, -DOMAIN_SIGNATURE_SITES:], favored[index], -cfg.beta_cons, axis=2)
         left = 2 + 2 * np.arange(DOMAIN_CONTACTS) + topology.integers(2, size=(size, DOMAIN_CONTACTS))
         right = left + 32
         edges[:, slots] = start + np.stack((left, right), axis=-1)[index]
@@ -989,6 +1001,7 @@ class ExactBlockTreeSolver:
         self.c5_members = torch.tensor(c5_members, dtype=torch.long, device=self.device)
 
         if ham.domain_pairs is not None:
+            self.signatures = torch.as_tensor(DOMAIN_SIGNATURES, device=self.device)
             self.headers = torch.as_tensor(DOMAIN_HEADERS, device=self.device)
             self.header_fields = torch.zeros((len(self.headers), VOCAB_AA), dtype=torch.float64, device=self.device)
             self.header_fields.diagonal().fill_(-ham.config.beta_anchor)
@@ -1046,7 +1059,7 @@ class ExactBlockTreeSolver:
         return p, log_z
 
     def _sample_domains(self, fids, h, gen):
-        # Each site has the same partition function in every class, so draw
+        # Each paired site has the same partition function in every class, so draw
         # independent anchor classes, then the partner class and residue.
         batch = torch.arange(len(h), device=self.device)[:, None]
         classes = torch.randint(5, h.shape[:2], generator=gen, device=self.device)
@@ -1061,6 +1074,7 @@ class ExactBlockTreeSolver:
         choices = self.c5_members[classes]
         pick = self._sample_categorical_2d(-h.gather(-1, choices), gen)
         seq = choices.gather(-1, pick[..., None]).squeeze(-1)
+        seq[:, self.signatures] = self._sample_categorical_2d(-h[:, self.signatures], gen)
         seq[:, self.headers] = self._sample_categorical_2d(-self.header_fields.expand(len(h), -1, -1), gen)
         return seq.byte().cpu().numpy()
 

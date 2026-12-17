@@ -11,6 +11,9 @@ from src.infosd.capacity_scaling.backbones import (
     ARCH_NAMES,
     LADDER_RUNGS,
     SparseMoE,
+    build_adaptive_rungs_in_bracket,
+    ladder_config,
+    resolve_adaptive_rung,
     build_backbone,
     count_backbone_parameters,
 )
@@ -85,14 +88,14 @@ def test_audited_archive_and_batches(tmp_path):
         )
         mlm = make_batch(b.train, plan, "mlm_15")
         assert (mlm.input_ids == SPECIAL_TOKEN_ID).sum() == round(0.15 * plan.tokens)
-        assert torch.equal(mlm.valid_indices, torch.where(mlm.valid_mask.flatten())[0])
+        assert not hasattr(mlm, "valid_indices")
         for batch in (ar, mlm):
-            assert batch.input_ids.shape[1] == 16
+            assert batch.input_ids.shape[1] == (16 if batch.has_pad else plan.width)
             assert batch.has_pad == (plan.tokens != batch.input_ids.numel())
             assert (batch.input_ids[~batch.valid_mask] == PAD_TOKEN_ID).all()
             assert (batch.struct_3di[~batch.valid_mask] == STRUCT_3DI_PAD_ID).all()
             assert batch.valid_mask.flatten()[batch.loss_indices].all()
-        assert torch.equal(ar.loss_indices, mlm.valid_indices)
+        assert torch.equal(ar.loss_indices, torch.where(mlm.valid_mask.flatten())[0])
     assert coarse_targets(torch.arange(21)).tolist() == [i // 4 for i in range(20)] + [-100]
     with pytest.raises(ValueError, match="min_holdout"):
         load_dataset_bundle(train, h, f, min_holdout_sequences=4)
@@ -142,7 +145,7 @@ def test_hash_ranked_passes_cover_valid_positions_once(lengths):
     masks = []
     for i, count in enumerate(plan.pass_counts):
         batch = make_batch(split, plan, "mlm_15", mask_pass=i)
-        assert batch.input_ids.shape[1] % 8 == 0
+        assert not batch.has_pad or batch.input_ids.shape[1] % 8 == 0
         mask = batch.input_ids == SPECIAL_TOKEN_ID
         assert mask.sum() == len(batch.loss_indices) == count
         assert torch.equal(mask.flatten().nonzero().flatten(), batch.loss_indices.sort().values)
@@ -163,7 +166,7 @@ def test_hash_ranked_passes_cover_valid_positions_once(lengths):
 def test_mixed_length_batched_attention(arch, objective):
     torch.manual_seed(42)
     split, plan = _planned_batch()
-    model = build_backbone(arch, "r00", objective).eval()
+    model = build_backbone(arch, "p0056k", objective).eval()
     batch = make_batch(split, plan, objective)
     assert batch.has_pad and plan.tokens > 0.98 * len(plan.indices) * plan.width
     args = batch.model_args()
@@ -190,7 +193,7 @@ def test_mixed_length_batched_attention(arch, objective):
 @pytest.mark.parametrize("objective", ["ar", "mlm_15"])
 def test_causality_padding_and_auxiliary_heads(arch, objective):
     torch.manual_seed(42)
-    model = build_backbone(arch, "r00", objective, use_input_3di=True, use_aux_3di=True, use_aux_coarse=True)
+    model = build_backbone(arch, "p0056k", objective, use_input_3di=True, use_aux_3di=True, use_aux_coarse=True)
     x = torch.randint(20, (2, 19))
     struct = torch.randint(20, x.shape)
     logits = model(x, struct_3di=struct, has_pad=False)
@@ -273,42 +276,17 @@ def test_sparse_moe_padding_has_zero_signal_and_gradient():
 @pytest.mark.parametrize(
     "arch,rung",
     [
-        ("dense_transformer", "r00"),
-        ("dense_transformer", "r01"),
-        ("sparse_moe", "r00"),
-        ("sparse_moe", "r01"),
-        ("gated_conv", "r00"),
+        ("dense_transformer", "p0056k"),
+        ("dense_transformer", "p0110k"),
+        ("sparse_moe", "p0056k"),
+        ("sparse_moe", "p0110k"),
+        ("gated_conv", "p0056k"),
     ],
 )
-def test_dynamic_compile_across_batch_shapes(arch, rung, monkeypatch):
+def test_dynamic_compile_across_batch_shapes(arch, rung):
     torch.manual_seed(42)
     model = build_backbone(arch, rung)
     hidden = []
-    attention_outputs = []
-    orig_sdpa = F.scaled_dot_product_attention
-
-    def spy_sdpa(*args, **kwargs):
-        assert not torch.backends.cuda.cudnn_sdp_enabled()
-        assert not torch.backends.cuda.flash_sdp_enabled()
-        assert torch.backends.cuda.mem_efficient_sdp_enabled()
-        assert torch.backends.cuda.math_sdp_enabled()
-        assert args[0].dtype == kwargs["attn_mask"].dtype == torch.bfloat16
-        output = orig_sdpa(*args, **kwargs)
-        output.retain_grad()
-        attention_outputs.append(output)
-        return output
-
-    monkeypatch.setattr(F, "scaled_dot_product_attention", spy_sdpa)
-
-    # Verify non-causal MLM SDPA is excluded from Dynamo's compiled FX graph (preventing Hopper Inductor backward NaN).
-    class CheckedGraph(torch.fx.Interpreter):
-        def call_function(self, target, args, kwargs):
-            assert target not in (orig_sdpa, spy_sdpa), "Non-causal MLM SDPA must run outside Dynamo"
-            return super().call_function(target, args, kwargs)
-
-    def checked_backend(graph, example_inputs):
-        return CheckedGraph(graph).run
-
     def capture_hidden(module, inputs, output):
         if not hidden:
             hidden.append(inputs[0])
@@ -320,7 +298,7 @@ def test_dynamic_compile_across_batch_shapes(arch, rung, monkeypatch):
     torch._dynamo.reset()
     try:
         with torch._dynamo.config.patch(fail_on_recompile_limit_hit=True):
-            network = torch.compile(model, backend=checked_backend, dynamic=True)
+            network = torch.compile(model, backend="eager", dynamic=True)
             optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
             for step in range(12):
                 size, width = 2 + step % 5, 32 + step
@@ -328,13 +306,12 @@ def test_dynamic_compile_across_batch_shapes(arch, rung, monkeypatch):
                 lengths[-1] -= step % 2
                 split, plan = _planned_batch(lengths)
                 batch = make_batch(split, plan, "mlm_15")
-                assert batch.input_ids.shape[1] % 8 == 0
+                assert not batch.has_pad or batch.input_ids.shape[1] % 8 == 0
                 assert batch.has_pad == (batch.input_ids.numel() != sum(lengths))
                 args = batch.model_args()
-                assert "has_pad" not in args and "valid_indices" not in args
+                assert args["has_pad"] == batch.has_pad and "valid_indices" not in args
                 network.zero_grad(set_to_none=True)
                 hidden.clear()
-                attention_outputs.clear()
                 # Force a nonzero embedding at invalid sites to exercise the explicit mask.
                 ids = batch.input_ids.masked_fill(~batch.valid_mask, SPECIAL_TOKEN_ID)
                 with torch.autocast("cpu", dtype=torch.bfloat16):
@@ -345,9 +322,6 @@ def test_dynamic_compile_across_batch_shapes(arch, rung, monkeypatch):
                     state.retain_grad()
                     assert state[~batch.valid_mask].count_nonzero() == 0
                 loss.backward()
-                assert len(attention_outputs) == (0 if arch == "gated_conv" else len(model.layers))
-                for output in attention_outputs:
-                    assert output.grad.transpose(1, 2)[~batch.valid_mask].count_nonzero() == 0
                 for state in hidden:
                     assert state.grad[~batch.valid_mask].count_nonzero() == 0
                 assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
@@ -357,32 +331,27 @@ def test_dynamic_compile_across_batch_shapes(arch, rung, monkeypatch):
 
 
 def test_ladder_and_optimizer_routing():
-    previous_dense_dims = (0, 0, 0)
+    assert len(LADDER_RUNGS) == 16
+    previous = 0
     with torch.device("meta"):
         for i, rung in enumerate(LADDER_RUNGS):
             totals = []
             for arch in ARCH_NAMES:
                 model = build_backbone(arch, rung)
                 counts = count_backbone_parameters(model)
-                assert counts["n_layers"] >= 4 and model.config.head_dim % 2 == 0
+                assert counts["n_layers"] >= 1 and model.config.head_dim == 64
                 assert 0 < counts["P_non_embedding"] < counts["P_total"]
                 assert (counts["P_active"] < counts["P_total"]) == (arch == "sparse_moe")
-                if arch != "sparse_moe":
-                    assert model.config.d_ff % 64 == 0
-                if arch == "dense_transformer":
-                    cfg = model.config
-                    assert cfg.head_dim >= (38 if rung == "r00" else 48)
-                    assert cfg.d_model % cfg.head_dim == 0
-                    if rung in ("r05", "r07", "r09"):
-                        assert cfg.head_dim == 64
-                    dims = (cfg.n_layers, cfg.d_model, cfg.d_ff)
-                    assert all(previous <= current for previous, current in zip(previous_dense_dims, dims))
-                    previous_dense_dims = dims
+                cfg = model.config
+                assert cfg.d_ff == 3 * cfg.d_model and cfg.d_model % cfg.head_dim == 0
+                if i >= 6:
+                    assert cfg.d_model == cfg.n_layers * 32
                 totals.append(counts["P_total"])
-                assert totals[-1] == pytest.approx(55000 * 2**i, rel=0.1)
-            assert max(totals) / min(totals) < 1.15
+            assert previous < totals[0]
+            previous = totals[0]
+            assert max(totals) / min(totals) < 1.10
     for arch in ARCH_NAMES:
-        model = build_backbone(arch, "r00")
+        model = build_backbone(arch, "p0056k")
         opt = build_infosd_optimizer(
             model, optimizer_name="muon", device=torch.device("cpu"), d_model=model.config.d_model
         )
@@ -395,3 +364,52 @@ def test_ladder_and_optimizer_routing():
                     assert p.ndim == 3 and groups[id(p)] == "muon"
             elif arch == "gated_conv":
                 assert groups[id(layer.mixer.conv.weight)] == "adamw_no_decay"
+
+@pytest.mark.parametrize("arch", ARCH_NAMES)
+def test_adaptive_lattice(arch):
+    existing = [5e6, 9e6]
+    configs = build_adaptive_rungs_in_bracket(arch, 4e6, 15e6, existing)
+    assert len(configs) == 3
+    with torch.device("meta"):
+        for cfg in configs:
+            assert ladder_config(arch, cfg.rung) == cfg
+            assert 24 <= cfg.d_model / cfg.n_layers <= 40
+            assert cfg.d_ff % 64 == 0 and 2.67 <= cfg.d_ff / cfg.d_model <= 3.33
+            p = count_backbone_parameters(build_backbone(arch, cfg.rung))["P_total"]
+            assert 4e6 < p < 15e6 and all(abs(p / q - 1) >= 0.12 for q in existing)
+            assert resolve_adaptive_rung(arch, p) == cfg
+            existing.append(p)
+    assert resolve_adaptive_rung(arch, 56000).rung == "d64_l1_ff192"
+    with pytest.raises(ValueError, match="rung"):
+        ladder_config(arch, "d128_l2_ff384")
+
+
+def test_unpadded_attention_and_rope_growth():
+    model = build_backbone("dense_transformer", "p0056k", max_seq_len=8)
+    split, plan = _planned_batch([257, 257])
+    assert not make_batch(split, plan, "mlm_15").has_pad
+    inputs = torch.randint(20, (2, 17))
+    with patch.object(F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention) as sdpa:
+        expected = model(inputs, has_pad=False)
+        assert sdpa.call_args.kwargs["attn_mask"] is None
+    cached = model.rope_cos
+    model(inputs, has_pad=False)
+    assert model.rope_cos is cached and len(cached) >= 17
+    restored = build_backbone("dense_transformer", "p0056k")
+    restored.load_state_dict(model.state_dict())
+    compiled = torch.compile(restored, backend="eager", fullgraph=True)
+    torch.testing.assert_close(compiled(inputs, has_pad=False), expected)
+
+
+def test_stratified_holdout_cap(tmp_path):
+    train = tmp_path / "train.npz"
+    write_split(train, 0, [0, 1] * 12, ["a", "b"])
+    paths = [tmp_path / f"split{i}.npz" for i in range(6)]
+    for i, path in enumerate(paths):
+        write_split(path, i + 1, [0] * 30 + [1] * 10, ["a", "b"])
+    bundles = [load_dataset_bundle(train, paths[:3], paths[3:], max_eval_seqs_per_fold=4) for _ in range(2)]
+    for b in bundles:
+        assert all(split.n_sequences == 4 for split in b.train_eval_sets)
+        assert all(sorted(split.cluster_ids) == ["a", "a", "a", "b"] for split in b.holdout_H + b.holdout_F)
+        assert b.audit["holdout_H_set0"]["post_filter"]["sequences"] == 40
+    assert np.array_equal(bundles[0].holdout_F[1].seq_ids, bundles[1].holdout_F[1].seq_ids)

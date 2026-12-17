@@ -83,7 +83,7 @@ def test_a_sealed_milestone_without_a_request_is_visible_as_unevaluated() -> Non
 
 def test_a_gap_is_reported_only_once_it_outlives_the_measured_upload_latency() -> None:
     """A checkpoint always reaches storage before its request, so a fresh gap is the ordering, not a fault."""
-    name, other = "track_a_zero_leakage_ckpt_tok_025051042", "track_a_zero_leakage_ckpt_tok_050000000"
+    name = "track_a_zero_leakage_ckpt_tok_025051042"
     grace = watcher.UNEVALUATED_MILESTONE_GRACE_SEC
 
     overdue, seen = watcher.overdue_gaps({name}, {}, 1000.0)

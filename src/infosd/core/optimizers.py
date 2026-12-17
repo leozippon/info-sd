@@ -19,10 +19,8 @@ def compute_width_scaled_lr(d_model: int, *, lr_mult: float = 1.0) -> tuple[floa
         raise ValueError(f"d_model must be >= 1, got {d_model}")
     if lr_mult <= 0.0 or not math.isfinite(lr_mult):
         raise ValueError(f"lr_mult must be finite and positive, got {lr_mult}")
-    width_ratio = 128.0 / d_model
-    adamw_lr = min(3.0e-3, max(4.0e-4, 1.5e-3 * math.sqrt(width_ratio)))
-    muon_lr = min(0.03, max(0.008, DEFAULT_MUON_LR * width_ratio ** 0.25))
-    return lr_mult * adamw_lr, lr_mult * muon_lr
+    scale = lr_mult * min(2.0, max(4e-4 / 1.5e-3, math.sqrt(128.0 / d_model)))
+    return 1.5e-3 * scale, DEFAULT_MUON_LR * scale
 
 
 def zeropower_via_newtonschulz5(

@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 from .data import DISJOINT_PASSES, H_0, LN2, VOCAB_SIZE, make_batch, plan_batches
 
+ALL_PASSES = tuple(range(DISJOINT_PASSES))
 LOG_TAU_BOUNDS = (-5.0, 5.0)
 
 
@@ -25,16 +26,22 @@ def _gather(rows, sizes):
 
 
 @torch.no_grad()
-def cache_split_logits(model, split, objective, batch_tokens=65536):
+def cache_split_logits(model, split, objective, batch_tokens=65536, *, mask_passes=ALL_PASSES):
+    passes = tuple(mask_passes) if objective == "mlm_15" else (None,)
+    if objective == "mlm_15" and (
+        not passes or len(set(passes)) != len(passes) or not set(passes) <= set(ALL_PASSES)
+    ):
+        raise ValueError("Expected distinct mask passes in 0..6")
     world = dist.get_world_size() if dist.is_initialized() else 1
     rank = dist.get_rank() if dist.is_initialized() else 0
     plans = plan_batches(split, batch_tokens, rank=rank, world_size=world)
-    n = sum(p.tokens for p in plans)
+    full = objective == "ar" or len(passes) == DISJOINT_PASSES
+    n = sum(p.tokens if full else sum(p.pass_counts[i] for i in passes) for p in plans)
     logits = torch.empty(n, VOCAB_SIZE, device=split.device)
     targets = torch.empty(n, device=split.device, dtype=torch.long)
     offset = 0
     for plan in plans:
-        for mask_pass in range(DISJOINT_PASSES) if objective == "mlm_15" else (None,):
+        for mask_pass in passes:
             batch = make_batch(split, plan, objective, mask_pass=mask_pass)
             end = offset + len(batch.loss_indices)
             if end == offset:
@@ -48,7 +55,7 @@ def cache_split_logits(model, split, objective, batch_tokens=65536):
         counts = torch.empty(world, dtype=torch.long, device=split.device)
         dist.all_gather_into_tensor(counts, torch.tensor([n], device=split.device))
         sizes = counts.tolist()
-    if offset != n or sum(sizes) != split.total_tokens:
+    if offset != n or (full and sum(sizes) != split.total_tokens):
         raise RuntimeError("Incomplete residue coverage")
     return _gather(logits, sizes), _gather(targets, sizes)
 
@@ -126,12 +133,15 @@ def cross_fit_logits(train, homolog, fold, *, step, log_tau_bounds=LOG_TAU_BOUND
 
 
 @torch.no_grad()
-def evaluate_milestone_three_tier(model, bundle, *, step, batch_tokens=65536, log_tau_bounds=LOG_TAU_BOUNDS):
+def evaluate_milestone_three_tier(
+    model, bundle, *, step, batch_tokens=65536, log_tau_bounds=LOG_TAU_BOUNDS, mask_passes=ALL_PASSES
+):
     was_training = model.training
     model.eval()
     try:
         caches = [
-            [cache_split_logits(model, split, model.config.objective, batch_tokens) for split in tier]
+            [cache_split_logits(model, split, model.config.objective, batch_tokens, mask_passes=mask_passes)
+             for split in tier]
             for tier in (bundle.train_eval_sets, bundle.holdout_H, bundle.holdout_F)
         ]
         return cross_fit_logits(*caches, step=step, log_tau_bounds=log_tau_bounds)
@@ -139,22 +149,30 @@ def evaluate_milestone_three_tier(model, bundle, *, step, batch_tokens=65536, lo
         model.train(was_training)
 
 
-def select_cross_fitted_trajectory_optimum(trajectory, *, f_collapse_margin=0.12, max_loss_margin=0.05):
-    """Select on calibrated pool losses, then report the blind test folds."""
+def eligible_pool_steps(trajectory, s, *, f_collapse_margin=0.12, max_loss_margin=0.05):
+    """Return admissible steps using only the two complementary pools."""
     ordered = sorted(trajectory, key=lambda point: point["step"])
     max_loss = H_0 + max_loss_margin
+    candidates = []
+    min_f_pool_cal = float("inf")
+    for point in ordered:
+        row = point["folds"][s]
+        h, f = row["L_H_pool_cal"], row["L_F_pool_cal"]
+        if row["tau_H_at_bound"] or row["tau_F_at_bound"] or not (math.isfinite(h) and math.isfinite(f)):
+            continue
+        min_f_pool_cal = min(min_f_pool_cal, f)
+        if h <= max_loss and f <= max_loss and f <= min_f_pool_cal + f_collapse_margin:
+            candidates.append((point["step"], row))
+    return candidates
+
+
+def select_cross_fitted_trajectory_optimum(trajectory, *, f_collapse_margin=0.12, max_loss_margin=0.05):
+    """Select on calibrated pool losses, then report the blind test folds."""
     selected = []
     for s in range(3):
-        candidates = []
-        min_f_pool_cal = float("inf")
-        for point in ordered:
-            row = point["folds"][s]
-            h, f = row["L_H_pool_cal"], row["L_F_pool_cal"]
-            if row["tau_H_at_bound"] or row["tau_F_at_bound"] or not (math.isfinite(h) and math.isfinite(f)):
-                continue
-            min_f_pool_cal = min(min_f_pool_cal, f)
-            if h <= max_loss and f <= max_loss and f <= min_f_pool_cal + f_collapse_margin:
-                candidates.append((point["step"], row))
+        candidates = eligible_pool_steps(
+            trajectory, s, f_collapse_margin=f_collapse_margin, max_loss_margin=max_loss_margin
+        )
         if not candidates:
             return dict(
                 calibration_status="refused_miscalibrated",

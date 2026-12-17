@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import re
 
 import torch
 from torch import nn
@@ -20,56 +21,26 @@ from .data import (
 )
 
 ARCH_NAMES = ("dense_transformer", "sparse_moe", "gated_conv")
-LADDER_RUNGS = tuple(f"r{i:02d}" for i in range(13))
-
-# (layers, width, head dimension, feedforward width). Expert width equals model width.
-_LADDER = {
-    "dense_transformer": [
-        (4, 38, 38, 64),
-        (4, 48, 48, 128),
-        (4, 64, 64, 192),
-        (4, 96, 48, 256),
-        (4, 144, 48, 320),
-        (5, 192, 64, 384),
-        (6, 224, 56, 576),
-        (8, 256, 64, 768),
-        (11, 320, 64, 896),
-        (13, 448, 64, 1024),
-        (17, 512, 64, 1408),
-        (21, 640, 64, 1856),
-        (26, 832, 64, 2240),
-    ],
-    "sparse_moe": [
-        (4, 22, 22, 22),
-        (4, 32, 32, 32),
-        (5, 40, 40, 40),
-        (5, 56, 56, 56),
-        (5, 80, 40, 80),
-        (5, 112, 56, 112),
-        (6, 144, 48, 144),
-        (8, 176, 44, 176),
-        (10, 224, 56, 224),
-        (12, 288, 48, 288),
-        (16, 352, 32, 352),
-        (21, 432, 48, 432),
-        (25, 560, 56, 560),
-    ],
-    "gated_conv": [
-        (4, 40, 40, 64),
-        (4, 48, 48, 128),
-        (4, 56, 56, 256),
-        (4, 88, 22, 320),
-        (5, 128, 64, 320),
-        (6, 160, 40, 448),
-        (7, 224, 56, 512),
-        (8, 288, 48, 704),
-        (10, 352, 32, 960),
-        (13, 448, 64, 1152),
-        (16, 576, 64, 1408),
-        (21, 672, 56, 1920),
-        (26, 864, 48, 2368),
-    ],
+# Labels round the dense Transformer count. Fits use measured counts.
+_SPINE = {
+    "p0056k": (1, 64),
+    "p0110k": (2, 64),
+    "p0217k": (4, 64),
+    "p0432k": (2, 128),
+    "p0859k": (4, 128),
+    "p01p45m": (3, 192),
+    "p02p89m": (6, 192),
+    "p06p83m": (8, 256),
+    "p13p3m": (10, 320),
+    "p23p0m": (12, 384),
+    "p36p6m": (14, 448),
+    "p54p6m": (16, 512),
+    "p107m": (20, 640),
+    "p184m": (24, 768),
+    "p292m": (28, 896),
+    "p436m": (32, 1024),
 }
+LADDER_RUNGS = tuple(_SPINE)
 
 
 @dataclass(frozen=True)
@@ -87,16 +58,96 @@ class BackboneConfig:
     aux_3di_weight: float = 1.0
     aux_coarse_weight: float = 1.0
     dropout: float = 0.0
+    max_seq_len: int = 512
 
     def __post_init__(self):
+        if self.arch not in ARCH_NAMES or self.objective not in ("ar", "mlm_15"):
+            raise ValueError("Unsupported architecture or objective")
+        if self.head_dim != 64 or self.d_model % 64 or self.max_seq_len < 1:
+            raise ValueError("Expected 64-dimensional heads and positive sequence length")
         if not 0 <= self.dropout < 1 or (self.dropout and self.arch != "dense_transformer"):
             raise ValueError("Residual dropout requires a dense transformer and 0 <= dropout < 1")
 
 
+def _lattice_shape(d, layers, ff):
+    low, high = (16, 64) if d == 64 else (24, 40)
+    return (d >= 64 and d % 64 == ff % 64 == 0 and low * layers <= d <= high * layers
+            and 267 * d <= 100 * ff <= 333 * d)
+
+
 def ladder_config(arch, rung, objective="mlm_15", **options):
-    if arch not in ARCH_NAMES or objective not in ("ar", "mlm_15"):
-        raise ValueError("Unsupported architecture or objective")
-    return BackboneConfig(arch, rung, objective, *_LADDER[arch][LADDER_RUNGS.index(rung)], **options)
+    if rung in _SPINE:
+        layers, d = _SPINE[rung]
+        ff = 3 * d
+    else:
+        match = re.fullmatch(r"d([1-9][0-9]*)_l([1-9][0-9]*)_ff([1-9][0-9]*)", rung)
+        if not match or not _lattice_shape(*map(int, match.groups())):
+            raise ValueError(f"Invalid adaptive rung {rung}")
+        d, layers, ff = map(int, match.groups())
+    return BackboneConfig(arch, rung, objective, layers, d, 64, ff, **options)
+
+
+def backbone_parameter_count(cfg):
+    """Count lattice candidates without allocating any model tensors."""
+    d = cfg.d_model
+    heads = INPUT_VOCAB_SIZE + VOCAB_SIZE + 1
+    heads += STRUCT_3DI_VOCAB * cfg.use_input_3di + 5 * cfg.use_aux_coarse + 20 * cfg.use_aux_3di
+    mixer = 3 * d * d + 8 * d if cfg.arch == "gated_conv" else 4 * d * d + 2 * cfg.head_dim
+    router = SparseMoE.n_experts if cfg.arch == "sparse_moe" else 0
+    return heads * d + cfg.n_layers * (mixer + d * (2 + 3 * cfg.d_ff + router))
+
+
+def _lattice(arch, upper, objective, options):
+    # Every mixer and FF together cost at least 11 d² per layer.
+    d = 64
+    while d == 64 or 11 * d**3 / 40 <= upper:
+        low, high = (16, 64) if d == 64 else (24, 40)
+        for layers in range(math.ceil(d / high), d // low + 1):
+            for ff in range(2 * d, 4 * d, 64):
+                if _lattice_shape(d, layers, ff):
+                    cfg = ladder_config(arch, f"d{d}_l{layers}_ff{ff}", objective, **options)
+                    yield backbone_parameter_count(cfg), cfg
+        d += 64
+
+
+def resolve_adaptive_rung(arch, target_p, objective="mlm_15", **options) -> BackboneConfig:
+    if not 0 < target_p < math.inf:
+        raise ValueError("Expected a finite positive parameter target")
+    candidates = _lattice(arch, 4 * target_p, objective, options)
+    return min(candidates, key=lambda item: abs(math.log(item[0] / target_p)))[1]
+
+
+def build_adaptive_rungs_in_bracket(arch, p_lo, p_hi, existing_ps, max_new=3):
+    if not 0 < p_lo < p_hi < math.inf or max_new < 0:
+        raise ValueError("Invalid turning bracket")
+    # Split the largest remaining log gap first. Include new points in the exclusion zone.
+    points = list(existing_ps)
+    candidates = [(p, cfg) for p, cfg in _lattice(arch, p_hi, "mlm_15", {}) if p_lo < p < p_hi]
+    chosen = []
+    for _ in range(max_new):
+        candidates = [(p, cfg) for p, cfg in candidates if all(abs(p - q) >= 0.12 * q for q in points)]
+        if not candidates:
+            break
+        edges = sorted([p_lo, p_hi, *(q for q in points if p_lo < q < p_hi)])
+        gaps = sorted(zip(edges, edges[1:]), key=lambda gap: gap[1] / gap[0], reverse=True)
+        for left, right in gaps:
+            inside = [item for item in candidates if left < item[0] < right]
+            if inside:
+                p, cfg = min(inside, key=lambda item: abs(math.log(item[0] / math.sqrt(left * right))))
+                points.append(p)
+                chosen.append(cfg)
+                break
+    return sorted(chosen, key=backbone_parameter_count)
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, width):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(width))
+
+    def forward(self, x):
+        scale = torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-5)
+        return x * scale.to(x.dtype) * self.weight.to(x.dtype)
 
 
 class SwiGLU(nn.Module):
@@ -143,13 +194,16 @@ class SparseMoE(nn.Module):
     n_experts = 8
     top_k = 2
 
-    def __init__(self, d):
+    def __init__(self, d, width=None):
         super().__init__()
+        # Match total FF parameters across architectures by partitioning the hidden units.
+        width = d if width is None else width // self.n_experts
         self.router = nn.Linear(d, self.n_experts, bias=False)
-        self.w_gate_up = nn.Parameter(torch.empty(self.n_experts, 2 * d, d))
-        self.w_down = nn.Parameter(torch.empty(self.n_experts, d, d))
+        self.w_gate_up = nn.Parameter(torch.empty(self.n_experts, 2 * width, d))
+        self.w_down = nn.Parameter(torch.empty(self.n_experts, d, width))
         for w in (self.w_gate_up, self.w_down):
-            nn.init.uniform_(w, -1 / math.sqrt(d), 1 / math.sqrt(d))
+            bound = 1 / math.sqrt(w.size(-1))
+            nn.init.uniform_(w, -bound, bound)
 
     def forward(self, x, valid_mask):
         mask_3d = valid_mask.unsqueeze(-1)
@@ -173,19 +227,25 @@ class SparseMoE(nn.Module):
         return result, penalty
 
 
+@torch._dynamo.disable
+def _padded_cuda_sdpa(q, k, v, bias):
+    with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=bias, is_causal=False)
+
+
 class Attention(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         d, h = cfg.d_model, cfg.head_dim
         self.h = h
         self.qkv = nn.Linear(d, 3 * d, bias=False)
-        self.q_norm = nn.RMSNorm(h, eps=1e-5)
-        self.k_norm = nn.RMSNorm(h, eps=1e-5)
+        self.q_norm = RMSNorm(h)
+        self.k_norm = RMSNorm(h)
         self.out_proj = nn.Linear(d, d, bias=False)
         self.dropout = cfg.dropout
         self.causal = cfg.objective == "ar"
 
-    def forward(self, x, valid, rope):
+    def forward(self, x, valid, rope, has_pad):
         batch, length, d = x.shape
         q, k, v = self.qkv(x).view(batch, length, 3, -1, self.h).unbind(2)
         cos, sin = rope
@@ -194,19 +254,22 @@ class Attention(nn.Module):
             a, b = t.transpose(1, 2).chunk(2, -1)
             return torch.cat((a * cos - b * sin, a * sin + b * cos), -1).to(v.dtype)
 
-        q_mask = valid[:, None, :, None]
-        qr = rotate(self.q_norm(q)) * q_mask
-        kr = rotate(self.k_norm(k)) * q_mask
-        vt = v.transpose(1, 2) * q_mask
-        if self.causal:
-            y = F.scaled_dot_product_attention(qr, kr, vt, attn_mask=None, is_causal=True)
+        qr, kr, vt = rotate(self.q_norm(q)), rotate(self.k_norm(k)), v.transpose(1, 2)
+        if has_pad:
+            mask = valid[:, None, :, None]
+            qr, kr, vt = qr * mask, kr * mask, vt * mask
+        if has_pad and not self.causal:
+            bias = (~valid[:, None, None, :]).to(qr.dtype) * -1e4
+            if qr.is_cuda:
+                y = _padded_cuda_sdpa(qr, kr, vt, bias)
+            else:
+                y = F.scaled_dot_product_attention(qr, kr, vt, attn_mask=bias, is_causal=False)
         else:
-            # Avoid non-finite mask values and cuDNN's unstable bf16 backward on Hopper.
-            attn_bias = torch.zeros((batch, 1, 1, length), dtype=qr.dtype, device=qr.device)
-            attn_bias = attn_bias.masked_fill(~valid[:, None, None, :], -1e4)
-            with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
-                y = F.scaled_dot_product_attention(qr, kr, vt, attn_mask=attn_bias, is_causal=False)
-        y = y * q_mask
+            # Right padding cannot affect an earlier causal prediction.
+            with sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+                y = F.scaled_dot_product_attention(qr, kr, vt, attn_mask=None, is_causal=self.causal)
+        if has_pad:
+            y = y * mask
         out = self.out_proj(y.transpose(1, 2).reshape(batch, length, d))
         return F.dropout(out, self.dropout, self.training) if self.dropout else out
 
@@ -221,7 +284,7 @@ class GatedConv(nn.Module):
         self.conv = nn.Conv1d(d, d, 7, groups=d, dilation=dilation, bias=True)
         self.out_proj = nn.Linear(d, d, bias=False)
 
-    def forward(self, x, valid_mask, rope):
+    def forward(self, x, valid_mask, rope, has_pad):
         mask = valid_mask.unsqueeze(-1)
         u, v = self.in_proj(x * mask).chunk(2, -1)
         padded = F.pad((u * mask).transpose(1, 2), self.padding)
@@ -229,28 +292,19 @@ class GatedConv(nn.Module):
         return self.out_proj(conv_u * F.silu(v))
 
 
-@torch._dynamo.disable
-def _eager_noncausal_attention_block(mix_norm, mixer, x, valid_mask, rope, mask_3d):
-    return (x + mixer(mix_norm(x), valid_mask, rope)) * mask_3d
-
-
 class Block(nn.Module):
     def __init__(self, cfg, layer):
         super().__init__()
         d = cfg.d_model
         self.dropout = cfg.dropout
-        self.mix_norm = nn.RMSNorm(d, eps=1e-5)
-        self.ff_norm = nn.RMSNorm(d, eps=1e-5)
+        self.mix_norm = RMSNorm(d)
+        self.ff_norm = RMSNorm(d)
         self.mixer = GatedConv(cfg, layer) if cfg.arch == "gated_conv" else Attention(cfg)
-        self.ff = SparseMoE(d) if cfg.arch == "sparse_moe" else SwiGLU(d, cfg.d_ff)
+        self.ff = SparseMoE(d, cfg.d_ff) if cfg.arch == "sparse_moe" else SwiGLU(d, cfg.d_ff)
 
-    def forward(self, x, valid_mask, rope):
+    def forward(self, x, valid_mask, rope, has_pad):
         mask_3d = valid_mask.unsqueeze(-1)
-        x = x * mask_3d
-        if isinstance(self.mixer, Attention) and not self.mixer.causal:
-            x = _eager_noncausal_attention_block(self.mix_norm, self.mixer, x, valid_mask, rope, mask_3d)
-        else:
-            x = (x + self.mixer(self.mix_norm(x), valid_mask, rope)) * mask_3d
+        x = (x + self.mixer(self.mix_norm(x), valid_mask, rope, has_pad)) * mask_3d
         if isinstance(self.ff, SparseMoE):
             y, penalty = self.ff(self.ff_norm(x), valid_mask)
         else:
@@ -265,24 +319,39 @@ class Backbone(nn.Module):
         super().__init__()
         self.config = cfg
         d = cfg.d_model
+        if cfg.arch != "gated_conv":
+            self._set_rope(cfg.max_seq_len)
         self.tok_emb = nn.Embedding(INPUT_VOCAB_SIZE, d, padding_idx=PAD_TOKEN_ID)
         if cfg.use_input_3di:
             self.struct_3di = nn.Embedding(STRUCT_3DI_VOCAB, d, padding_idx=STRUCT_3DI_PAD_ID)
         self.layers = nn.ModuleList(Block(cfg, i) for i in range(cfg.n_layers))
-        self.norm = nn.RMSNorm(d, eps=1e-5)
+        self.norm = RMSNorm(d)
         self.lm_head = nn.Linear(d, VOCAB_SIZE, bias=False)
         if cfg.use_aux_coarse:
             self.coarse_head = nn.Linear(d, 5, bias=False)
         if cfg.use_aux_3di:
             self.struct_head = nn.Linear(d, 20, bias=False)
 
+    def _set_rope(self, length, device=None):
+        h = self.config.head_dim
+        freq = 10000.0 ** (-torch.arange(0, h, 2, device=device).float() / h)
+        angle = torch.arange(length, device=device)[:, None] * freq
+        self.register_buffer("rope_cos", angle.cos())
+        self.register_buffer("rope_sin", angle.sin())
+
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        # Checkpoints and screened snapshots may have grown to different lengths.
+        cached = state_dict.get(prefix + "rope_cos")
+        if cached is not None and cached.size(0) != self.rope_cos.size(0):
+            self._set_rope(cached.size(0), self.rope_cos.device)
+        super()._load_from_state_dict(state_dict, prefix, *args)
+
     def forward(
         self,
         input_ids,
         valid_mask=None,
         *,
-        valid_indices=None,
-        has_pad=None,
+        has_pad: bool = True,
         loss_indices=None,
         loss_mask=None,
         struct_3di=None,
@@ -301,12 +370,13 @@ class Backbone(nn.Module):
         x = x * mask_3d
         rope = None
         if cfg.arch != "gated_conv":
-            freq = 10000.0 ** (-torch.arange(0, cfg.head_dim, 2, device=x.device).float() / cfg.head_dim)
-            angle = torch.arange(x.size(1), device=x.device)[:, None] * freq
-            rope = angle.cos(), angle.sin()
+            length = x.size(1)
+            if length > self.rope_cos.size(0):
+                self._set_rope(length, x.device)
+            rope = self.rope_cos[:length], self.rope_sin[:length]
         penalty = 0.0
         for layer in self.layers:
-            x, aux = layer(x, valid_mask, rope)
+            x, aux = layer(x, valid_mask, rope, has_pad)
             penalty = penalty + aux
         if loss_mask is not None:
             loss_indices = torch.arange(input_ids.numel(), device=x.device)[loss_mask.flatten()]
@@ -319,14 +389,14 @@ class Backbone(nn.Module):
         if loss_indices is None:
             raise ValueError("Training requires selected loss positions")
         labels = targets.flatten()[loss_indices]
-        loss = F.cross_entropy(logits, labels) + penalty
+        loss = F.cross_entropy(logits.float(), labels) + penalty
         if cfg.use_aux_coarse:
-            loss = loss + cfg.aux_coarse_weight * F.cross_entropy(self.coarse_head(h), coarse_targets(labels))
+            loss = loss + cfg.aux_coarse_weight * F.cross_entropy(self.coarse_head(h).float(), coarse_targets(labels))
         if cfg.use_aux_3di:
             if struct_3di is None:
                 raise ValueError("Missing 3Di targets")
             codes = struct_3di.flatten()[loss_indices]
-            aux = F.cross_entropy(self.struct_head(h), codes, ignore_index=STRUCT_3DI_PAD_ID, reduction="sum")
+            aux = F.cross_entropy(self.struct_head(h).float(), codes, ignore_index=STRUCT_3DI_PAD_ID, reduction="sum")
             loss = loss + cfg.aux_3di_weight * aux / (codes != STRUCT_3DI_PAD_ID).sum().clamp_min(1)
         return loss
 

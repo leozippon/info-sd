@@ -1,0 +1,70 @@
+{
+  "benchmark": "synthetic_benchmark",
+  "arch": "dense_transformer",
+  "objective": "mlm_15",
+  "data_root": "/mnt/c20250608/liuzipeng/infosd_datasets/synthetic_benchmark",
+  "output_root": "results/capacity_scaling/synthetic_benchmark",
+  "checkpoint_root": "checkpoints/capacity_scaling/synthetic_benchmark",
+  "seed": 20261217,
+  "fold_size": 1024,
+  "grid": {
+    "breadth_depths": [
+      32,
+      128,
+      512
+    ],
+    "breadth": {
+      "coarse_anchor": [
+        8,
+        32,
+        128,
+        512,
+        2048
+      ],
+      "fine_fill": [
+        16,
+        64,
+        256,
+        1024
+      ]
+    },
+    "depth_widths": [
+      16,
+      64,
+      256
+    ],
+    "depth": {
+      "coarse_anchor": [
+        1,
+        8,
+        32,
+        128,
+        512,
+        2048
+      ],
+      "fine_fill": [
+        4,
+        16,
+        64,
+        256,
+        1024
+      ]
+    }
+  },
+  "alphas": [
+    0.5,
+    0.7,
+    1.0
+  ],
+  "ignition_gate": {
+    "M": [
+      16,
+      256
+    ],
+    "n": [
+      64,
+      128
+    ],
+    "max_rung": "p23p0m"
+  }
+}
