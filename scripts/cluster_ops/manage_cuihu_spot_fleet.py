@@ -188,9 +188,10 @@ def scale_plan(tasks, active, blocked, slots_per_gpu):
 
 
 def worker_command(repo, python, manifest, count, slots_per_gpu):
+    log_dir = "/mnt/c20250608/liuzipeng/infosd_results/capacity_scaling/logs/workers"
     args = [str(python), "scripts/capacity_scaling/run_spot_queue.py", "--manifest", str(manifest),
-            "--slots-per-gpu", str(slots_per_gpu), "--gpus", *map(str, range(count))]
-    return f"cd {shlex.quote(str(repo))} && exec {shlex.join(args)}"
+            "--slots-per-gpu", str(slots_per_gpu), "--wait-for-peers", "--gpus", *map(str, range(count))]
+    return f"mkdir -p {log_dir} && cd {shlex.quote(str(repo))} && exec {shlex.join(args)} > {log_dir}/worker_$$.log 2>&1"
 
 
 def reconcile(client, tasks, prefix, args, stopped, blocked_until=None):
