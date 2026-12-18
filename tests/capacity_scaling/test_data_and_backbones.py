@@ -185,10 +185,33 @@ def test_mixed_length_batched_attention(arch, objective):
         else:
             expected = (~batch.valid_mask[:, None, None, :]).to(call.args[0].dtype) * -1e4
             torch.testing.assert_close(call.kwargs["attn_mask"], expected)
+            assert call.kwargs["attn_mask"] is sdpa.call_args_list[0].kwargs["attn_mask"]
     assert logits[~batch.valid_mask].count_nonzero() == 0
     for row, length in enumerate(split.lengths[plan.indices].tolist()):
         expected = model(batch.input_ids[row : row + 1, :length], has_pad=False)
         torch.testing.assert_close(logits[row, :length], expected[0], atol=2e-6, rtol=1e-5)
+
+
+@torch.no_grad()
+def test_shared_attention_bias_matches_layerwise_bias_under_autocast():
+    model = build_backbone("dense_transformer", "p0646k").eval()
+    inputs = torch.tensor([[1, 2, 3], [4, PAD_TOKEN_ID, PAD_TOKEN_ID]])
+    valid = inputs != PAD_TOKEN_ID
+    sdpa = F.scaled_dot_product_attention
+    biases = []
+
+    def reference(q, k, v, *, attn_mask, is_causal):
+        biases.append(attn_mask)
+        bias = (~valid[:, None, None, :]).to(q.dtype) * -1e4
+        torch.testing.assert_close(attn_mask, bias, rtol=0, atol=0)
+        return sdpa(q, k, v, attn_mask=bias, is_causal=is_causal)
+
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        logits = model(inputs)
+        with patch.object(F, "scaled_dot_product_attention", side_effect=reference):
+            expected = model(inputs)
+    assert len(biases) == len(model.layers) > 1 and all(b is biases[0] for b in biases)
+    torch.testing.assert_close(logits, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("arch", ARCH_NAMES)

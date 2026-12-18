@@ -280,7 +280,7 @@ class Attention(nn.Module):
         self.dropout = cfg.dropout
         self.causal = cfg.objective == "ar"
 
-    def forward(self, x, valid, rope, has_pad):
+    def forward(self, x, valid, rope, has_pad, attention_bias):
         batch, length, d = x.shape
         q, k, v = self.qkv(x).view(batch, length, 3, -1, self.h).unbind(2)
         cos, sin = rope
@@ -293,12 +293,11 @@ class Attention(nn.Module):
         if has_pad:
             mask = valid[:, None, :, None]
             qr, kr, vt = qr * mask, kr * mask, vt * mask
-        if has_pad and not self.causal:
-            bias = (~valid[:, None, None, :]).to(qr.dtype) * -1e4
+        if attention_bias is not None:
             if qr.is_cuda:
-                y = _padded_cuda_sdpa(qr, kr, vt, bias)
+                y = _padded_cuda_sdpa(qr, kr, vt, attention_bias)
             else:
-                y = F.scaled_dot_product_attention(qr, kr, vt, attn_mask=bias, is_causal=False)
+                y = F.scaled_dot_product_attention(qr, kr, vt, attn_mask=attention_bias, is_causal=False)
         else:
             # Right padding cannot affect an earlier causal prediction.
             with sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
@@ -319,7 +318,7 @@ class GatedConv(nn.Module):
         self.conv = nn.Conv1d(d, d, 7, groups=d, dilation=dilation, bias=True)
         self.out_proj = nn.Linear(d, d, bias=False)
 
-    def forward(self, x, valid_mask, rope, has_pad):
+    def forward(self, x, valid_mask, rope, has_pad, attention_bias):
         mask = valid_mask.unsqueeze(-1)
         u, v = self.in_proj(x * mask).chunk(2, -1)
         padded = F.pad((u * mask).transpose(1, 2), self.padding)
@@ -337,9 +336,9 @@ class Block(nn.Module):
         self.mixer = GatedConv(cfg, layer) if cfg.arch == "gated_conv" else Attention(cfg)
         self.ff = SparseMoE(d, cfg.d_ff) if cfg.arch == "sparse_moe" else SwiGLU(d, cfg.d_ff)
 
-    def forward(self, x, valid_mask, rope, has_pad):
+    def forward(self, x, valid_mask, rope, has_pad, attention_bias):
         mask_3d = valid_mask.unsqueeze(-1)
-        x = (x + self.mixer(self.mix_norm(x), valid_mask, rope, has_pad)) * mask_3d
+        x = (x + self.mixer(self.mix_norm(x), valid_mask, rope, has_pad, attention_bias)) * mask_3d
         if isinstance(self.ff, SparseMoE):
             y, penalty = self.ff(self.ff_norm(x), valid_mask)
         else:
@@ -403,15 +402,21 @@ class Backbone(nn.Module):
             x = x + self.struct_3di(struct_3di)
         mask_3d = valid_mask.unsqueeze(-1)
         x = x * mask_3d
-        rope = None
+        rope = attention_bias = None
         if cfg.arch != "gated_conv":
             length = x.size(1)
             if length > self.rope_cos.size(0):
                 self._set_rope(length, x.device)
             rope = self.rope_cos[:length], self.rope_sin[:length]
+            if has_pad and cfg.objective != "ar":
+                # Match the QKV linear projection under autocast, including BF16 rounding of the bias.
+                dtype = x.dtype
+                if dtype != torch.float64 and torch.is_autocast_enabled(x.device.type):
+                    dtype = torch.get_autocast_dtype(x.device.type)
+                attention_bias = (~valid_mask[:, None, None, :]).to(dtype) * -1e4
         penalty = 0.0
         for layer in self.layers:
-            x, aux = layer(x, valid_mask, rope, has_pad)
+            x, aux = layer(x, valid_mask, rope, has_pad, attention_bias)
             penalty = penalty + aux
         if loss_mask is not None:
             loss_indices = torch.arange(input_ids.numel(), device=x.device)[loss_mask.flatten()]

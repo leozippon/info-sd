@@ -17,7 +17,6 @@ DURATION = 43200
 PREFIX = "liuzipeng/s3_5_panmodal_megacorpus/"
 FOLDSEEK = PREFIX + "shield/foldseek_target_db/"
 DESTINATION = "/mnt/c20250608/liuzipeng/data/zos_staging"
-PROXY = "http://10.8.36.50:3143"
 
 # The program travels in argv. Its request data travels separately on stdin.
 DOWNLOADER = r"""
@@ -39,7 +38,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def opener(proxy):
     return urllib.request.build_opener(
-        urllib.request.ProxyHandler({"https": proxy}), NoRedirect()
+        urllib.request.ProxyHandler({"https": proxy} if proxy else {}), NoRedirect()
     )
 
 
@@ -164,11 +163,11 @@ def mint_sts(compute):
     return sts
 
 
-def cuihu_request(compute, payload):
+def cuihu_request(compute, payload, *, proxy=None):
     try:
         result = subprocess.run(
             [str(compute), "cuihu", "ssh", "python3", "-c", DOWNLOADER],
-            input=json.dumps(dict(payload, proxy=PROXY)), text=True, capture_output=True, timeout=DURATION,
+            input=json.dumps(dict(payload, proxy=proxy)), text=True, capture_output=True, timeout=DURATION,
         )
         if result.returncode == 0:
             response = json.loads(result.stdout)
@@ -179,10 +178,10 @@ def cuihu_request(compute, payload):
     raise RuntimeError("Cuihu downloader did not return a valid response") from None
 
 
-def foldseek_objects(compute, sts):
+def foldseek_objects(compute, sts, *, proxy=None):
     parameters = {"list-type": "2", "prefix": FOLDSEEK}
     while True:
-        page = cuihu_request(compute, {"list": presign_get(sts, parameters=parameters)})
+        page = cuihu_request(compute, {"list": presign_get(sts, parameters=parameters)}, proxy=proxy)
         for key in page["keys"]:
             if not key.startswith(FOLDSEEK):
                 raise RuntimeError("ZOS listing returned an unexpected object")
@@ -195,9 +194,9 @@ def foldseek_objects(compute, sts):
         parameters["continuation-token"] = page["next"]
 
 
-def fetch(compute, chunks, workers):
+def fetch(compute, chunks, workers, *, proxy=None):
     sts = mint_sts(compute)
-    foldseek = list(foldseek_objects(compute, sts))
+    foldseek = list(foldseek_objects(compute, sts, proxy=proxy))
     if FOLDSEEK + "shield_db" not in foldseek:
         raise RuntimeError("Foldseek shield database is missing from ZOS")
     objects = {name: PREFIX + "shield/" + name for name in
@@ -210,7 +209,7 @@ def fetch(compute, chunks, workers):
     response = cuihu_request(compute, {
         "objects": {name: presign_get(sts, key) for name, key in objects.items()},
         "destination": DESTINATION, "workers": workers,
-    })
+    }, proxy=proxy)
     failed, downloaded = response.get("failed"), response.get("downloaded")
     if not isinstance(failed, list) or type(downloaded) is not int or not 0 <= downloaded <= len(objects):
         raise RuntimeError("Cuihu downloader returned invalid transfer counts")
@@ -232,11 +231,12 @@ def main():
     parser.add_argument("--compute", type=Path, default=Path.home() / "compute/bin/compute")
     parser.add_argument("--chunks", nargs="+", type=int, choices=range(21, 63), default=configured_chunks())
     parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--proxy", default=os.environ.get("INFOSD_ZOS_PROXY"))
     args = parser.parse_args()
     if args.workers < 1 or len(set(args.chunks)) != len(args.chunks):
         parser.error("Use a positive worker count and distinct chunk indices")
     try:
-        downloaded, total = fetch(args.compute, args.chunks, args.workers)
+        downloaded, total = fetch(args.compute, args.chunks, args.workers, proxy=args.proxy)
     except RuntimeError as exc:
         parser.exit(1, f"{exc}\n")
     except Exception:

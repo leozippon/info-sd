@@ -11,7 +11,6 @@ from .backbone import (
 )
 from .evaluation import (
     SyntheticPoolSlice,
-    build_mini_synthetic_fixture,
     compute_temperature_calibrated_bits,
     evaluate_natural_layerwise_probes,
     evaluate_natural_pool,
@@ -130,7 +129,6 @@ __all__ = [
     "attnres_key_rmsnorm",
     "build_architecture_optimizer",
     "build_architecture_spec",
-    "build_mini_synthetic_fixture",
     "canonicalize_objective",
     "choose_milestone_epochs",
     "compute_temperature_calibrated_bits",

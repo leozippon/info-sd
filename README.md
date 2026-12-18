@@ -23,26 +23,34 @@ The three-tier likelihood benchmark measures training loss $L_T$, calibrated see
 ## Repository Structure
 
 ```text
-├── configs/scaling_controls/          # Same-corpus empirical scaling-law control specifications
-├── docs/                              # Theory specification, epistasis design, summary, logbook, and registry
-├── src/infosd/                        # Core InfoSD Python package
-│   ├── core/                          # Canonical notation mapper, atomic I/O, DDP gather, provenance, geometry
-│   ├── synthetic_pool/                # Pure-random, analytical Hamiltonian, and heterogeneous synthetic pools
-│   ├── memory_capacity/               # Pure-random c(t), c_infty, and E_mem / W calibration
-│   ├── architectures/                 # Looped, Block/Full AttnRes, mHC, MoE, and Engram mechanisms
-│   ├── supply_demand/                 # Three-tier holdout decomposition, T* calibration, sizing, AF3 audits, watchdog
-│   ├── multimodal/                    # Continuous SE(3) reading, structure dropout, geometry heads, track bits
-│   ├── multimodal_design/             # Multimodal conditioning and inverse-folding design utilities
-│   ├── probing/                       # Layerwise linear probes (stability, burial, long-range contacts)
-│   ├── evolutionary_benchmark/        # Zero-leakage Profile, Potts, and GEMME baselines
-│   ├── open_model_audit/              # Open-PLM UniRef50 bit-absorption audit and open-SOTA 3-track adapters
-│   ├── pure_sequence_flagship/        # 2.93B InfoSD-guided flagship sizing, pretraining, and scaling-law controls
-│   ├── panmodal_arena/                # Pan-modal MoE+AttnRes+SE(3) arena, megacorpus streamer, dual-track flagship
-│   ├── prospective_validation/        # Blind M x P demand-supply matrices, 3D interventions, and adjacent controls
-│   └── epistasis_specialization/      # Low-mask (0, 15%] epistasis mid-training and wet-lab enzyme optimization
-├── scripts/                           # Domain-organized training, evaluation, streaming, and summary CLIs
-├── tests/                             # CPU unit and integration test suites
-└── results/                           # Compact experimental JSON/CSV receipts organized by scientific study
+├── configs/
+│   ├── capacity_scaling/              # Clustered benchmark study specifications
+│   └── closed_loop/                   # Supply calibration and alignment specifications
+├── docs/                              # Theory, downstream design, and architectural overview
+├── src/infosd/
+│   ├── architectures/                 # Looped, residual-routing, and sparse models
+│   ├── capacity_scaling/              # Clustered benchmark training and scaling fits
+│   ├── closed_loop/                   # Demand estimation, supply calibration, and alignment
+│   ├── core/                          # Receipt I/O, notation, optimizers, and geometry
+│   ├── epistasis_specialization/      # Downstream epistasis mid-training and readouts
+│   ├── evolutionary_benchmark/        # Profile, Potts, and GEMME baselines
+│   ├── open_model_audit/              # Open-model evaluators and checkpoint adapters
+│   ├── panmodal_arena/                # Pan-modal pretraining and megacorpus streaming
+│   ├── probing/                       # Layerwise stability and geometry probes
+│   ├── supply_demand/                 # Three-tier holdouts and downstream evaluators
+│   └── synthetic_pool/                # Random pools and analytical Hamiltonians
+├── scripts/                           # Domain CLIs and cluster operations
+├── tests/                             # CPU unit and integration tests
+└── results/                           # Compact experimental receipts
+    ├── alignment_dynamics/
+    ├── capacity_scaling/
+    │   ├── cath_pfam_benchmark/       # Seeded receipts and per-study manifests
+    │   ├── mmseqs_natural/
+    │   ├── synthetic_benchmark/
+    │   └── manifests/                 # Cross-study fleet manifests
+    ├── cpreq_invariance/
+    ├── demand_measurement/
+    └── supply_measurement/
 ```
 
 ## Documentation
@@ -53,7 +61,7 @@ The three-tier likelihood benchmark measures training loss $L_T$, calibrated see
 
 ## Clustered capacity benchmarks
 
-The [synthetic](configs/capacity_scaling/synthetic_benchmark_study.json), [curated CATH/Pfam](configs/capacity_scaling/cath_pfam_benchmark_study.json), and [MMseqs natural](configs/capacity_scaling/mmseqs_natural_study.json) studies share the same breadth and depth anchors. They use paired data and training seeds, coarse-to-fine manifests, and adaptive rungs near the measured saturation scale. The MMseqs study adds whole-cluster blind draws from 32 million through 512 million residues and a matched 64-million-residue capped contrast. See the [staging, execution and analysis workflow](docs/summary.md#clustered-capacity-scaling).
+The synthetic, curated CATH/Pfam, and MMseqs natural studies share breadth and depth anchors. They use paired data and training seeds, coarse-to-fine manifests, and adaptive rungs near the measured saturation scale. The joint fleet prioritizes MMseqs and synthetic ladders and their refinements, then runs CATH/Pfam. The MMseqs study includes eight blind sets with whole-cluster draws and capped controls. [Staging, execution and analysis workflow](docs/summary.md#clustered-capacity-scaling)
 
 ## Verification
 

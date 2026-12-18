@@ -50,9 +50,7 @@ from .multimodal_tracks import (
 C_GRID_PRIOR_BITS_PER_PARAM: float = 3.5
 DEFAULT_DATA_CHUNK_SIZE: int = 65_536
 
-CANONICAL_LOCAL_FROZEN_ROOT = Path(
-    "/Data/lzp/plm-capability-boundaries/output/canonical/frozen_pools"
-)
+CANONICAL_LOCAL_FROZEN_ROOT = Path(__file__).resolve().parents[3] / "output/canonical/frozen_pools"
 CANONICAL_CUIHU_FROZEN_ROOT = Path(
     "/mnt/c20250608/liuzipeng/plm-capability-boundaries/data/frozen_pools"
 )
@@ -338,7 +336,7 @@ PURE_RANDOM_MODES: tuple[str, ...] = (
 
 
 def resolve_frozen_pools_root(root: Path | str | None = None) -> Path:
-    """Resolve the frozen pools root across local ``/Data``, env override, or Cuihu mount."""
+    """Resolve the frozen pools root from an override, the checkout, or shared storage."""
     if root is not None:
         return Path(root)
     env_override = os.environ.get("PLM_FROZEN_POOLS_ROOT")

@@ -741,9 +741,6 @@ def resolve_synthetic_pool_dir(pool_dir: Path | str | None = None) -> Path:
 
     sp_root = resolve_frozen_pools_root()
     candidates.append(sp_root / "synthetic_gt_100m" if (sp_root / "synthetic_gt_100m").exists() else sp_root)
-    candidates.append(
-        Path("/Data/lzp/plm-capability-boundaries/output/canonical/s1_0_frozen_pools/synthetic_gt_100m")
-    )
     for cand in candidates:
         if cand.exists():
             return cand
@@ -1008,132 +1005,6 @@ def load_synthetic_pool_slice(
         eval_bundle=arrays,
         manifest=manifest,
     )
-
-
-def build_mini_synthetic_fixture(
-    out_dir: Path | str,
-    *,
-    n_families: int = 64,
-    seqs_per_family: int = 8,
-    seq_len: int = 64,
-    seed: int = 20261129,
-) -> Path:
-    """Create a compact deterministic synthetic ground-truth fixture on disk for fast unit tests."""
-    root = Path(out_dir)
-    root.mkdir(parents=True, exist_ok=True)
-    rng = np.random.Generator(np.random.PCG64(int(seed)))
-
-    n_train = int(n_families) * int(seqs_per_family)
-    train_s = rng.integers(0, VOCAB_AA, size=(n_train, seq_len), dtype=np.uint8)
-    train_fid = np.repeat(np.arange(n_families, dtype=np.int32), seqs_per_family)
-
-    # Inject deterministic local 3-mer rule + 3-hop chord rule (i0=4 -> i1=30 -> i2=56 -> i3=60)
-    # so unit tests verify multi-hop, burial, contacts, and ddG probes end-to-end!
-    def _apply_rules(seqs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        s = seqs.copy()
-        n = s.shape[0]
-        mh = np.zeros((n, seq_len, 3), dtype=np.int64)
-        if seq_len >= 32:
-            i0, i1, i2, i3 = 2, min(seq_len - 3, 28), min(seq_len - 2, 54), seq_len - 1
-            u1 = (s[:, i0].astype(np.int64) + s[:, i1].astype(np.int64)) % 2
-            u2 = (u1 + (s[:, i2].astype(np.int64) % 2)) % 2
-            u3 = (u2 + (s[:, 0].astype(np.int64) % 2)) % 2
-            s[:, i3] = np.where(u3 == 1, s[:, i3] % 10, 10 + (s[:, i3] % 10)).astype(np.uint8)
-            mh[:, :, 0] = u1[:, None]
-            mh[:, :, 1] = u2[:, None]
-            mh[:, :, 2] = u3[:, None]
-        return s, mh
-
-    train_s, _ = _apply_rules(train_s)
-    uh_s, _ = _apply_rules(rng.integers(0, VOCAB_AA, size=(n_families, seq_len), dtype=np.uint8))
-    uh_fid = np.arange(n_families, dtype=np.int32)
-
-    n_uf = 32
-    uf_s, uf_mh = _apply_rules(rng.integers(0, VOCAB_AA, size=(n_uf, seq_len), dtype=np.uint8))
-    uf_fid = np.arange(n_families, n_families + n_uf, dtype=np.int32)
-
-    # Burial in [0, 1] correlated with hydrophobic token parity + smooth profile
-    pos_grid = np.linspace(0.0, math.pi, seq_len, dtype=np.float32)[None, :]
-    burial_uf = (
-        0.5 * np.sin(pos_grid) + 0.5 * ((uf_s < 10).astype(np.float32))
-    ).clip(0.0, 1.0)
-
-    # Long-range contact map (N_uf, L, L) uint8 with |i-j| >= 24
-    contacts_uf = np.zeros((n_uf, seq_len, seq_len), dtype=np.uint8)
-    for i in range(0, max(0, seq_len - 26), 4):
-        j = i + 25
-        contacts_uf[:, i, j] = ((uf_s[:, i] + uf_s[:, j]) % 3 == 0).astype(np.uint8)
-        contacts_uf[:, j, i] = contacts_uf[:, i, j]
-
-    # Single-mutant ddG tables (seen & unseen): 8 WTs x 16 mutations
-    def _make_ddg(wt_pool: np.ndarray) -> dict[str, np.ndarray]:
-        n_wt = min(8, len(wt_pool))
-        wts = wt_pool[:n_wt].copy()
-        n_mut = 16
-        wt_idx = np.repeat(np.arange(n_wt, dtype=np.int32), n_mut)
-        mut_pos = rng.integers(0, seq_len, size=n_wt * n_mut, dtype=np.int32)
-        wt_aa = wts[wt_idx, mut_pos].astype(np.uint8)
-        mut_aa = ((wt_aa.astype(np.int32) + rng.integers(1, VOCAB_AA, size=n_wt * n_mut)) % VOCAB_AA).astype(
-            np.uint8
-        )
-        ddg_val = ((mut_aa.astype(np.float32) - wt_aa.astype(np.float32)) * 0.15).astype(np.float32)
-        return {
-            "wt_sequences": wts,
-            "wt_idx": wt_idx,
-            "mut_pos": mut_pos,
-            "wt_aa": wt_aa,
-            "mut_aa": mut_aa,
-            "ddg": ddg_val,
-        }
-
-    ddg_seen = _make_ddg(uh_s)
-    ddg_unseen = _make_ddg(uf_s)
-
-    np.save(root / "train_sequences.npy", train_s)
-    np.save(root / "train_family_id.npy", train_fid)
-    extra_mh_npz: dict[str, np.ndarray] = {}
-    if seq_len >= 32:
-        i0_c, i1_c, i2_c, i3_c = 2, min(seq_len - 3, 28), min(seq_len - 2, 54), seq_len - 1
-        extra_mh_npz["multihop_chords"] = np.array([[i0_c, i1_c, i2_c, i3_c]], dtype=np.int32)
-        extra_mh_npz["hop3_chord_unseen_family"] = uf_mh[:, i3_c : i3_c + 1, 2].astype(np.uint8)
-    np.savez_compressed(
-        root / "eval_bundle.npz",
-        train_eval_sequences=train_s[: min(32, len(train_s))],
-        train_eval_family_id=train_fid[: min(32, len(train_s))],
-        unseen_seq_seen_family=uh_s,
-        unseen_seq_seen_family_family_id=uh_fid,
-        unseen_family=uf_s,
-        unseen_family_ids=uf_fid,
-        burial_targets=burial_uf,
-        long_range_contacts=contacts_uf,
-        multihop_targets=uf_mh,
-        ddg_seen_wt_sequences=ddg_seen["wt_sequences"],
-        ddg_seen_wt_idx=ddg_seen["wt_idx"],
-        ddg_seen_mut_pos=ddg_seen["mut_pos"],
-        ddg_seen_wt_aa=ddg_seen["wt_aa"],
-        ddg_seen_mut_aa=ddg_seen["mut_aa"],
-        ddg_seen_values=ddg_seen["ddg"],
-        ddg_unseen_wt_sequences=ddg_unseen["wt_sequences"],
-        ddg_unseen_wt_idx=ddg_unseen["wt_idx"],
-        ddg_unseen_mut_pos=ddg_unseen["mut_pos"],
-        ddg_unseen_wt_aa=ddg_unseen["wt_aa"],
-        ddg_unseen_mut_aa=ddg_unseen["mut_aa"],
-        ddg_unseen_values=ddg_unseen["ddg"],
-        **extra_mh_npz,
-    )
-    (root / "manifest.json").write_text(
-        json.dumps(
-            {
-                "schema": "synthetic_gt_mini_fixture",
-                "seq_len": seq_len,
-                "n_families": n_families,
-                "n_train_sequences": n_train,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    return root
 
 
 def _parse_synthetic_ddg_split(
@@ -2848,7 +2719,6 @@ def evaluate_natural_pool(
 
 __all__ = [
     "SyntheticPoolSlice",
-    "build_mini_synthetic_fixture",
     "compute_temperature_calibrated_bits",
     "evaluate_natural_layerwise_probes",
     "evaluate_natural_pool",

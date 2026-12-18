@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,14 +13,19 @@ import torch
 import torch.distributed as dist
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from src.infosd.capacity_scaling.trainer import run_capacity_scaling, valid_receipt
+from src.infosd.capacity_scaling.trainer import run_capacity_scaling
 
 
 def read_manifest(path):
     path = Path(path)
-    if not valid_receipt(path):
+    try:
+        digest, name = path.with_suffix(path.suffix + ".sha256").read_text().strip().split(maxsplit=1)
+        payload = path.read_bytes()
+    except (FileNotFoundError, ValueError):
+        raise ValueError("Manifest checksum mismatch or missing sidecar") from None
+    if name != path.name or hashlib.sha256(payload).hexdigest() != digest:
         raise ValueError("Manifest checksum mismatch or missing sidecar")
-    return json.loads(path.read_text())["tasks"]
+    return json.loads(payload)["tasks"]
 
 
 def run_task(task, device="cuda"):

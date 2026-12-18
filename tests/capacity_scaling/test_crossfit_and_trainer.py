@@ -220,10 +220,24 @@ def test_adaptive_schedule_and_resume(tmp_path, monkeypatch, synthetic):
 
     def interrupt(*args, **state):
         save(*args, **state)
-        if state["step"] == 5:
+        if state["step"] == 6:
             assert len(state["snapshots"]) == 4
             assert all(v.dtype == torch.bfloat16 and v.device.type == "cpu"
                        for snapshot in state["snapshots"].values() for v in snapshot.values())
+            path = tmp_path / "tiny.pt"
+            saved = torch.load(path, weights_only=False)
+            progress = saved["progress"]
+            assert "snapshots" not in progress and set(progress["snapshot_steps"]) == state["snapshots"].keys()
+            snapshots = path.with_suffix(".snapshots")
+            assert {p.stem for p in snapshots.glob("*.pt")} == set(map(str, progress["snapshot_steps"]))
+            if synthetic:
+                progress.pop("snapshot_steps")
+                progress.pop("batch_world")
+                progress["snapshots"] = state["snapshots"]
+                torch.save(saved, path)
+                for p in snapshots.iterdir():
+                    p.unlink()
+                snapshots.rmdir()
             raise InterruptedError
 
     with monkeypatch.context() as context:
@@ -237,12 +251,36 @@ def test_adaptive_schedule_and_resume(tmp_path, monkeypatch, synthetic):
     assert result["trajectory"] == baseline["trajectory"]
     assert result["steps_completed"] == 12 and trainer.valid_receipt(task["output_path"])
     assert not (tmp_path / "tiny.pt").exists()
+    assert not (tmp_path / "tiny.snapshots").exists()
     assert result["screening_trajectory"] == baseline["screening_trajectory"]
     assert len(result["trajectory"]) == 4 < len(result["screening_trajectory"])
     assert result["trajectory"][-1]["step"] == 12
     assert select_cross_fitted_trajectory_optimum(result["trajectory"])["L_H_cal"] == result["L_H_cal"]
     (tmp_path / "train.npz").unlink()
     assert trainer.run_capacity_scaling(task) == result
+
+
+def test_checkpoint_reuses_snapshot_files_and_preserves_legacy_batch_groups(tmp_path):
+    task = dict(arch="dense_transformer", objective="mlm_15", gpus_per_task=2)
+    model = build_backbone(task["arch"], "p0056k", task["objective"])
+    optimizer = torch.optim.AdamW(model.parameters())
+    path = tmp_path / "run.pt"
+    snapshots = {1: {k: v.bfloat16() for k, v in model.state_dict().items()}}
+    trainer.save_checkpoint(path, model, optimizer, task, step=1, snapshots=snapshots)
+    candidate = path.with_suffix(".snapshots") / "1.pt"
+    inode = candidate.stat().st_ino
+    trainer.save_checkpoint(path, model, optimizer, task, step=2001, snapshots=snapshots)
+    assert candidate.stat().st_ino == inode
+
+    saved = torch.load(path, weights_only=False)
+    saved["rng"] *= 2
+    saved["progress"] = dict(step=2001, cursor=7, snapshots=snapshots)
+    torch.save(saved, path)
+    restored = trainer.load_checkpoint(path, model, optimizer, dict(task, gpus_per_task=1))
+    assert restored["batch_world"] == 2
+    assert restored["cursor"] == 7 and restored["snapshots"].keys() == snapshots.keys()
+    for key, tensor in snapshots[1].items():
+        torch.testing.assert_close(restored["snapshots"][1][key], tensor, rtol=0, atol=0)
 
 
 def test_microbatch_caps_preserve_global_update_budget():
@@ -324,7 +362,7 @@ def test_failed_receipt_preserves_candidates(tmp_path, monkeypatch):
             trainer.run_capacity_scaling(task)
     path = tmp_path / "tiny.pt"
     state = torch.load(path, weights_only=False)["progress"]
-    assert state["step"] in state["snapshots"]
+    assert state["step"] in state["snapshot_steps"]
     result = trainer.run_capacity_scaling(task)
     assert result["screening_trajectory"] == state["trajectory"]
     assert not path.exists()

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import random
 import tempfile
+import time
 
 import numpy as np
 import torch
@@ -129,29 +130,12 @@ def _rng_state(device):
     )
 
 
-def save_checkpoint(path, model, optimizer, config, **progress):
-    rng = _rng_state(next(model.parameters()).device)
-    states = [rng]
-    if dist.is_initialized():
-        states = [None] * dist.get_world_size()
-        dist.all_gather_object(states, rng)
-        if dist.get_rank():
-            return
-    path = Path(path)
+def _atomic_torch_save(path, state):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "wb") as f:
-            torch.save(
-                dict(
-                    model=model.state_dict(),
-                    optimizer=optimizer.state_dict(),
-                    config=config,
-                    rng=states,
-                    progress=progress,
-                ),
-                f,
-            )
+            torch.save(state, f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(name, path)
@@ -164,11 +148,62 @@ def save_checkpoint(path, model, optimizer, config, **progress):
         Path(name).unlink(missing_ok=True)
 
 
+def _prune_snapshots(directory, keep):
+    if directory.is_dir():
+        for path in (*directory.glob("*.pt"), *directory.glob(".*.pt.*")):
+            if path not in keep:
+                path.unlink(missing_ok=True)
+        if not keep:
+            directory.rmdir()
+
+
+def _training_config(config):
+    return {key: value for key, value in config.items() if key not in {"gpus_per_task", "gpu_slots"}}
+
+
+def save_checkpoint(path, model, optimizer, config, **progress):
+    rng = _rng_state(next(model.parameters()).device)
+    states = [rng]
+    if dist.is_initialized():
+        states = [None] * dist.get_world_size()
+        dist.all_gather_object(states, rng)
+        if dist.get_rank():
+            return
+    path = Path(path)
+    directory = path.with_suffix(".snapshots")
+    snapshots = progress.pop("snapshots", {})
+    files = {step: directory / f"{step}.pt" for step in sorted(snapshots)}
+    for step, file in files.items():
+        # A retry may have left a snapshot at the current step before committing its checkpoint.
+        if step == progress["step"] or not file.exists():
+            _atomic_torch_save(file, snapshots[step])
+    progress["snapshot_steps"] = list(files)
+    _atomic_torch_save(path, dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
+                                  config=config, rng=states, progress=progress))
+    _prune_snapshots(directory, set(files.values()))
+
+
 def load_checkpoint(path, model, optimizer, config):
+    path = Path(path)
     state = torch.load(path, map_location="cpu", weights_only=False)
     world = dist.get_world_size() if dist.is_initialized() else 1
-    if config != state["config"] or len(state["rng"]) != world:
+    old_world = len(state["rng"])
+    # The single rank can replay the saved global microbatch groups in order.
+    # Rank-local dropout streams require the original process group.
+    can_consolidate = (
+        old_world > 1 and world == 1 and config.get("arch") == "dense_transformer"
+        and config.get("objective") == "mlm_15" and model.config.dropout == 0
+    )
+    if _training_config(config) != _training_config(state["config"]) or not (old_world == world or can_consolidate):
         raise ValueError("Checkpoint config or world size mismatch")
+    progress = state["progress"]
+    progress.setdefault("batch_world", old_world)
+    if "snapshot_steps" in progress:
+        directory = path.with_suffix(".snapshots")
+        progress["snapshots"] = {
+            step: torch.load(directory / f"{step}.pt", map_location="cpu", weights_only=True)
+            for step in progress.pop("snapshot_steps")
+        }
     model.load_state_dict(state["model"])
     optimizer.load_state_dict(state["optimizer"])
     py, numpy, cpu, cuda = state["rng"][dist.get_rank() if dist.is_initialized() else 0]
@@ -177,7 +212,7 @@ def load_checkpoint(path, model, optimizer, config):
     torch.set_rng_state(cpu)
     if cuda is not None:
         torch.cuda.set_rng_state(cuda, next(model.parameters()).device)
-    return state["progress"]
+    return progress
 
 
 def _micro_batch_tokens(budget: int, world: int, d_model: int) -> int:
@@ -319,7 +354,7 @@ def run_capacity_scaling(task, *, device="cpu"):
     rank, world = (dist.get_rank(), dist.get_world_size()) if dist.is_initialized() else (0, 1)
     if valid_receipt(output):
         receipt = json.loads(output.read_text())
-        if receipt["config"] != task:
+        if _training_config(receipt["config"]) != _training_config(task):
             raise ValueError("Completed receipt config mismatch")
         return receipt
     checkpoint = Path(task.get("checkpoint_path", output.with_suffix(".pt")))
@@ -355,7 +390,6 @@ def run_capacity_scaling(task, *, device="cpu"):
         d, random_objective=task["objective"] if random_pool else None, **task.get("schedule", {})
     )
     budget, total = schedule["B_tok"], schedule["S_total"]
-    micro_budget = _micro_batch_tokens(budget, world, counts["d_model"])
     density = d / counts["P_total"]
     peak, muon_peak = compute_width_scaled_lr(model.config.d_model, lr_mult=schedule["lr_scale"])
     optimizer = build_infosd_optimizer(
@@ -376,10 +410,12 @@ def run_capacity_scaling(task, *, device="cpu"):
         )
     torch.manual_seed(seed + rank)
     screen = not random_pool and task["objective"] == "mlm_15"
-    evaluation = dict(batch_tokens=micro_budget, log_tau_bounds=task.get("log_tau_bounds", LOG_TAU_BOUNDS))
-    state = dict(step=0, epoch=0, cursor=0, trajectory=[], snapshots={}, stopped=False)
+    state = dict(step=0, epoch=0, cursor=0, trajectory=[], snapshots={}, stopped=False, batch_world=world)
     if checkpoint.exists():
         state = load_checkpoint(checkpoint, model, optimizer, task)
+    batch_world = state["batch_world"]
+    micro_budget = _micro_batch_tokens(budget, batch_world, counts["d_model"])
+    evaluation = dict(batch_tokens=micro_budget, log_tau_bounds=task.get("log_tau_bounds", LOG_TAU_BOUNDS))
     trajectory = state["trajectory"]
     if random_pool:
         plateau_args = dict(
@@ -389,11 +425,13 @@ def run_capacity_scaling(task, *, device="cpu"):
             warmup=_warmup_steps(total),
             plateau_rel_tol=task.get("plateau_rel_tol", 0.015),
         )
-    interval = task.get("checkpoint_interval", 500)
+    interval = task.get("checkpoint_interval", 2000)
+    last_saved_step, last_saved_at = state["step"], time.monotonic()
     groups = None
     while True:
         step = state["step"]
-        if step in schedule["milestones"] and (not trajectory or trajectory[-1]["step"] != step):
+        milestone = step in schedule["milestones"] and (not trajectory or trajectory[-1]["step"] != step)
+        if milestone:
             if random_pool:
                 point = _random_point(
                     model, bundle, batch_tokens=micro_budget, step=step, density=density, H_0_emp=H_0_emp
@@ -410,12 +448,22 @@ def run_capacity_scaling(task, *, device="cpu"):
             if screen:
                 _retain_candidates(model, trajectory, state["snapshots"], final=step == total or state["stopped"])
         done = step == total or state["stopped"]
-        if done or (step and interval and step % interval == 0):
+        timed = False
+        due = interval and step - last_saved_step >= max(2000, interval)
+        if interval and not (milestone or done or due) and step > last_saved_step and step % 100 == 0:
+            timed = time.monotonic() - last_saved_at >= 300
+            if world > 1:
+                decision = torch.tensor(timed, device=device)
+                dist.broadcast(decision, src=0)
+                timed = decision.item()
+        if milestone or due or timed or (done and step > last_saved_step):
             save_checkpoint(checkpoint, model, optimizer, task, **state)
+            last_saved_step, last_saved_at = step, time.monotonic()
         if done:
             break
         if groups is None:
-            groups = _updates(bundle.train, budget, world, seed + state["epoch"], max_micro_tokens=micro_budget)
+            groups = _updates(bundle.train, budget, batch_world, seed + state["epoch"],
+                              max_micro_tokens=micro_budget)
         group = groups[state["cursor"]]
         local = group[rank::world]
         denominator = sum(plan.training_sites(task["objective"]) for plan in group)
@@ -482,6 +530,7 @@ def run_capacity_scaling(task, *, device="cpu"):
     if rank == 0:
         write_json_with_sha256(output, receipt)
         checkpoint.unlink(missing_ok=True)
+        _prune_snapshots(checkpoint.with_suffix(".snapshots"), set())
     if world > 1:
         dist.barrier()
     return receipt

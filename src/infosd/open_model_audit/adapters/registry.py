@@ -18,14 +18,10 @@ from pathlib import Path
 from typing import Iterable
 
 
-#: Ordered fallback search roots when no explicit ``--model-root`` overrides.
-#: Covers both local Compute staging (``/home/lzp/models/general_plm_20261120``,
-#: ``/Data/lzp/models/general_plm_20261120``, ``/Data/public/models_R2``,
-#: ``/Data/public``) and H200 GPFS (``$MODEL_ROOT`` = ``/gpfs/.../models``).
+#: Local fallback search roots. Shared locations can be set with ``MODEL_ROOT``.
 DEFAULT_SEARCH_ROOTS: tuple[Path, ...] = (
     Path("/home/lzp/models/general_plm_20261120"),
     Path("/Data/lzp/models/general_plm_20261120"),
-    Path("/Data/public/models_R2"),
     Path("/Data/public"),
 )
 
@@ -357,7 +353,7 @@ GENERAL_PLM_REGISTRY: dict[str, GeneralPLMSpec] = dict(
             max_residues=1024,
             supports_r5_infill=True,
             trust_remote_code=True,
-            notes="Already staged on GPFS at /gpfs/jiaotongdamoxing/zhk_zip/models/Prime_690M.",
+            notes="Use the shared checkpoint location configured by MODEL_ROOT.",
         ),
         # -------------------------------------------------- Multi-Seq R4 PLMs
         _spec(

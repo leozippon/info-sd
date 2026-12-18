@@ -92,7 +92,6 @@ AUDIT_REPORT_SCHEMA = "open_model_audit_report_v1"
 
 DEFAULT_CAUSAL_MODEL_ROOTS: tuple[Path, ...] = (
     *(Path(p) for p in os.environ.get("PLM_MODEL_ROOTS", "").split(":") if p.strip()),
-    Path("/Data/public/models_R2"),
     Path("/home/lzp/models/general_plm_20261120"),
     Path("/Data/lzp/models/general_plm_20261120"),
     Path("/Data/public"),
