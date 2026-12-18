@@ -494,7 +494,8 @@ def search(config, db, work, query, target, *, structural=False):
             with publish_path(path) as partial:
                 if structural:
                     run(config, "foldseek", "easy-search", source, reference, partial, sub / "scratch",
-                        "-e", 10, "--alignment-type", 1, "--format-output", "query,target,alntmscore,alnlen,evalue")
+                        "-e", 10, "--tmscore-threshold", 0.5, "--alignment-type", 1,
+                        "--format-output", "query,target,alntmscore,alnlen,evalue")
                 elif diamond:
                     run(config, "diamond", "blastp", "--query", source, "--db", reference, "--out", partial,
                         "--very-sensitive", "--evalue", 1e-3, "--max-target-seqs", 1000,
