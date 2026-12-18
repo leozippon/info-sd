@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from itertools import chain
+import json
 import math
 from pathlib import Path
 import sys
@@ -17,7 +19,11 @@ from src.infosd.capacity_scaling.backbones import (
 from src.infosd.capacity_scaling.scaling_law import estimate_saturation_scale
 from src.infosd.capacity_scaling.study import (
     DEFAULT_CONFIG,
+    CONFIGS,
     GRID_WAVES,
+    INDEX,
+    JOINT_STUDIES,
+    P0_STUDIES,
     UNSTAGEABLE,
     WAVES,
     cell_directory,
@@ -147,12 +153,13 @@ def turning_tasks(config, cell, measured, root, spine):
                 yield rung, spine[rung], i
 
 
-def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_gpu=3):
+def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_gpu=3, inventory=None):
     if stage not in ("base", "refine") or (wave is not None and wave not in WAVES):
         raise ValueError("Unknown stage or wave")
     if slots_per_gpu < 1 or (config["arch"], config["objective"]) != ("dense_transformer", "mlm_15"):
         raise ValueError("Expected dense MLM and at least one GPU slot")
-    inventory = staged_cells(config)
+    if inventory is None:
+        inventory = staged_cells(config)
     root = Path(receipts or config["output_root"])
     cells = list(study_cells(config))
     unstageable = inventory.get(UNSTAGEABLE, {})
@@ -199,18 +206,86 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
                 tasks=tasks, saturated_depth_cells=skipped, unrefined_cells=waiting, unstageable_cells=excluded)
 
 
+def interleave(first, second):
+    """Distribute each study's tasks across the wave in proportion to its remaining ladder."""
+    ranked = [
+        ((i + 0.5) / len(tasks), task)
+        for tasks in (first, second)
+        for i, task in enumerate(tasks)
+    ]
+    return [task for _, task in sorted(ranked, key=lambda entry: entry[0])]
+
+
+def build_joint_manifest(
+    *, output_root, checkpoint_root, receipts=None, inventory_root=None, stage="refine", slots_per_gpu=3,
+):
+    if stage not in {"base", "refine"}:
+        raise ValueError("Unknown joint manifest stage")
+    output_root, checkpoint_root = Path(output_root), Path(checkpoint_root)
+    receipts = Path(receipts) if receipts is not None else output_root
+    waves = {}
+    milestones = {}
+    for benchmark in JOINT_STUDIES:
+        config = load_config(CONFIGS / f"{benchmark}_study.json")
+        config.update(output_root=str(output_root / benchmark), checkpoint_root=str(checkpoint_root / benchmark))
+        inventory = (
+            json.loads((Path(inventory_root) / benchmark / INDEX).read_text())
+            if inventory_root is not None else staged_cells(config)
+        )
+        options = dict(receipts=receipts / benchmark, slots_per_gpu=slots_per_gpu, inventory=inventory)
+        base = build_manifest(config, **options)
+        refined = build_manifest(config, stage="refine", **options) if stage == "refine" else {"tasks": []}
+        cells = {cell["name"]: cell["waves"] for cell in study_cells(config)}
+        ignition = []
+        if "ignition_gate" in config:
+            ignition = build_manifest(config, "ignition_gate", **options)["tasks"]
+        covered = {task["output_path"] for task in ignition}
+        early, late = [], []
+        for task in base["tasks"]:
+            if task["output_path"] in covered:
+                continue
+            membership = cells[task["dataset"]]
+            (early if "coarse_anchor" in membership or "blind" in membership else late).append(task)
+        early.sort(key=lambda task: task["role"] != "blind")
+        waves[benchmark] = (refined["tasks"], ignition + early, late)
+        milestones[benchmark] = {
+            "saturated_depth_cells": base["saturated_depth_cells"],
+            "unrefined_cells": refined.get("unrefined_cells", []),
+            "unstageable_cells": base["unstageable_cells"],
+        }
+    left, right = (waves[benchmark] for benchmark in P0_STUDIES)
+    tasks = list(chain.from_iterable(interleave(a, b) for a, b in zip(left, right, strict=True)))
+    tasks.extend(chain.from_iterable(waves[JOINT_STUDIES[-1]]))
+    return dict(benchmark="joint", wave="all", stage=stage, studies=milestones, tasks=tasks)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--study", "--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--joint", action="store_true", help="Build both P0 studies and the P1 study")
     parser.add_argument("--data-root", type=Path)
     parser.add_argument("--output-root", type=Path)
     parser.add_argument("--checkpoint-root", type=Path)
     parser.add_argument("--receipts", type=Path)
+    parser.add_argument("--inventory-root", type=Path, help="Root of locally mirrored staged inventories for --joint")
     parser.add_argument("--wave", choices=WAVES)
     parser.add_argument("--stage", choices=("base", "refine"), default="base")
     parser.add_argument("--slots-per-gpu", type=int, default=3)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.joint:
+        if args.wave or args.data_root:
+            parser.error("--joint uses each study's configured data root and all waves")
+        root = args.output_root or Path("results/capacity_scaling")
+        manifest = build_joint_manifest(
+            output_root=root, checkpoint_root=args.checkpoint_root or Path("checkpoints/capacity_scaling"),
+            receipts=args.receipts, inventory_root=args.inventory_root, stage=args.stage,
+            slots_per_gpu=args.slots_per_gpu,
+        )
+        write_json_with_sha256(args.output or root / "manifests" / "joint_priority.json", manifest)
+        return
+    if args.inventory_root:
+        parser.error("--inventory-root requires --joint")
     config = load_config(args.study)
     for key in ("data_root", "output_root", "checkpoint_root"):
         if path := getattr(args, key):

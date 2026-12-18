@@ -9,15 +9,18 @@ import pytest
 
 from scripts.capacity_scaling.analyze_capacity_scaling import analyze, load_receipts
 from scripts.capacity_scaling import build_scaling_manifest
-from scripts.capacity_scaling.build_scaling_manifest import build_manifest, receipt_path, rung_counts
+from scripts.capacity_scaling.build_scaling_manifest import build_joint_manifest, build_manifest, receipt_path, rung_counts
 from scripts.capacity_scaling.run_capacity_scaling import read_manifest
 from src.infosd.capacity_scaling.backbones import LADDER_RUNGS, backbone_parameter_count, ladder_config
 from src.infosd.capacity_scaling.study import (
     CONFIGS,
     INDEX,
+    JOINT_STUDIES,
     MMSEQS_CONFIG,
+    P0_STUDIES,
     gpu_allocation,
     load_config,
+    seed_count,
     study_cells,
 )
 from src.infosd.core.io import write_json_with_sha256
@@ -49,9 +52,9 @@ def test_aligned_studies_and_rounding():
     assert len(counts) == 16
 
 
-def staged_config(tmp_path, study=MMSEQS_CONFIG):
+def staged_config(tmp_path, study=MMSEQS_CONFIG, *, inventory_dir=None):
     config = load_config(study)
-    config.update(data_root=str(tmp_path / "data"), output_root=str(tmp_path / "out"),
+    config.update(data_root=str(inventory_dir or tmp_path / "data"), output_root=str(tmp_path / "out"),
                   checkpoint_root=str(tmp_path / "checkpoints"))
     cells = {c["name"]: c for c in study_cells(config)}
     inventory = {}
@@ -164,6 +167,56 @@ def test_adaptive_rungs_use_turning_seeds_even_outside_three_nearest(tmp_path, m
         assert {i for r, _, i in tasks if r == rung} == {0, 1, 2}
 
 
+def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path):
+    local, remote, checkpoints = (tmp_path / name for name in ("local", "remote", "checkpoints"))
+    studies = {}
+    for name in JOINT_STUDIES:
+        config, cells, inventory = staged_config(
+            tmp_path, CONFIGS / f"{name}_study.json", inventory_dir=local / name,
+        )
+        config["output_root"] = str(local / name)
+        studies[name] = config, cells, inventory
+    opts = dict(output_root=remote, checkpoint_root=checkpoints, inventory_root=local, receipts=local)
+    before = build_joint_manifest(**opts)
+    natural, synthetic = P0_STUDIES
+    p1 = JOINT_STUDIES[-1]
+    assert len({t["dataset"] for t in before["tasks"] if t["benchmark"] == synthetic}) == 153
+    assert len({t["dataset"] for t in before["tasks"] if t["role"] == "blind"}) == 8
+
+    for benchmark, name in ((natural, f"{natural}_M8_n32"), (synthetic, f"{synthetic}_alpha_0p5_M16_n8")):
+        config, cells, inventory = studies[benchmark]
+        cell, measured = cells[name], inventory[name]
+        publish_ladder(config, cell, measured, range(seed_count(cell, max(measured.values()))))
+    config, cells, inventory = studies[synthetic]
+    name = f"{synthetic}_alpha_0p5_M16_n32"
+    publish_ladder(config, cells[name], inventory[name], range(3))
+    after = build_joint_manifest(**opts)
+    tasks = after["tasks"]
+    refinement = [i for i, t in enumerate(tasks) if t["benchmark"] in P0_STUDIES and t["rung"] not in LADDER_RUNGS]
+    assert refinement == list(range(len(refinement)))
+    assert {tasks[i]["benchmark"] for i in refinement} == set(P0_STUDIES)
+    assert f"{synthetic}_alpha_0p5_M16_n256" in after["studies"][synthetic]["saturated_depth_cells"]
+    assert all(t["dataset"] != f"{synthetic}_alpha_0p5_M16_n256" for t in tasks)
+    waves = [[], [], []]
+    rungs = rung_counts(config)
+    ignition_limit = rungs[config["ignition_gate"]["max_rung"]]
+    for t in tasks[len(refinement):]:
+        name = t["benchmark"]
+        membership = studies[name][1][t["dataset"]]["waves"]
+        early = any(w in membership for w in ("blind", "coarse_anchor")) or (
+            "ignition_gate" in membership and t["P_total"] <= ignition_limit
+        )
+        waves[2 if name == p1 else 0 if early else 1].append(t)
+    assert tasks[len(refinement):] == sum(waves, [])
+    for wave in waves[:2]:
+        assert {t["benchmark"] for t in wave[:12]} == {t["benchmark"] for t in wave[-12:]} == set(P0_STUDIES)
+    assert len({t["output_path"] for t in tasks}) == len(tasks)
+    for t in tasks:
+        tail = Path(t["benchmark"]) / f"seed_{t['seed_idx']}" / t["dataset"] / t["arch"] / t["objective"]
+        assert Path(t["output_path"]) == remote / tail / f"{t['rung']}.json"
+        assert Path(t["checkpoint_path"]) == checkpoints / tail / f"{t['rung']}.pt"
+
+
 def test_analysis_discovers_flat_and_seeded_receipts(tmp_path):
     config, cells, inventory = staged_config(tmp_path)
     seeded = "mmseqs_natural_M8_n32"
@@ -234,7 +287,10 @@ def test_unstageable_breadth_and_depth_are_reported_and_skipped(tmp_path):
 @pytest.mark.parametrize(("p", "d", "expected"), [
     (8e6, 25e6, (1, 1)), (13e6, 32e6, (1, 2)), (54e6, 32e6, (1, 3)),
     (184e6, 64e6, (1, 3)), (107e6, 128e6, (2, 3)), (436e6, 32e6, (4, 3)),
-    (107e6, 512e6, (4, 3)), (56e3, 512e6, (1, 3)),
+    (107e6, 512e6, (4, 3)), (56e3, 512e6, (1, 2)), (8_500_000, 25_000_001, (1, 2)),
+    (292e6, 16_777_216, (1, 3)), (292e6, 16_777_217, (2, 3)), (436e6, 16_777_216, (1, 3)),
 ])
 def test_slot_policy(p, d, expected):
     assert gpu_allocation(p, d, 3) == expected
+    if p <= 8_500_000:
+        assert gpu_allocation(p, d, 1) == (1, 1)

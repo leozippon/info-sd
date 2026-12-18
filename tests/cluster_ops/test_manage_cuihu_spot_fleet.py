@@ -1,6 +1,8 @@
 """Validate Spot scheduling and OpenAPI commands without submitting jobs."""
 
-from pathlib import PurePosixPath
+import json
+from pathlib import Path, PurePosixPath
+import subprocess
 from types import SimpleNamespace
 import threading
 
@@ -8,6 +10,7 @@ import pytest
 
 from scripts.cluster_ops import manage_cuihu_spot_fleet as fleet
 from src.infosd.core.io import write_json_with_sha256
+from src.infosd.synthetic_pool.hamiltonian import DOMAIN_PRIOR_BITS
 
 
 def job(gpus, status, age, *, now=2000):
@@ -95,6 +98,7 @@ def test_reconcile_replaces_preempted_worker_and_drains_after_sync(tmp_path):
                 write_json_with_sha256(local / receipt, {"complete": True})
 
         def jobs(self, prefix):
+            assert prefix == fleet.FLEET_PREFIX
             return self.active
 
         def submit(self, name, size, command):
@@ -112,14 +116,20 @@ def test_reconcile_replaces_preempted_worker_and_drains_after_sync(tmp_path):
     task = dict(output_path=f"/shared/receipts/{receipt}", P_total=7_000_000, D=4_000_000)
     tasks = list(fleet.receipt_mapping([task], args.repo, args.remote_receipts))
     stopped = threading.Event()
-    assert not fleet.reconcile(client, tasks, "test-", args, stopped)
+    prefix = "infosd-scaling-test-"
+    client.active = [dict(job(1, 10003, 10), job_name="infosd-scaling-old-")]
+    assert not fleet.reconcile(client, tasks, prefix, args, stopped)
+    assert not client.submitted
+    client.active = []
+    assert not fleet.reconcile(client, tasks, prefix, args, stopped)
     assert client.submitted[0][1] == 1
-    client.active = [job(1, 10003, 10)]
+    client.active = [dict(job(1, 10003, 10), job_name=f"{prefix}1g")]
     client.completed = True
-    assert not fleet.reconcile(client, tasks, "test-", args, stopped)
+    client.sync_receipts(args.remote_receipts, args.local_receipts)
+    assert not fleet.reconcile(client, tasks, prefix, args, stopped)
     assert client.stopped == client.active
     client.active = []
-    assert fleet.reconcile(client, tasks, "test-", args, stopped)
+    assert fleet.reconcile(client, tasks, prefix, args, stopped)
 
 
 def test_first_receipt_sync_creates_remote_directory(tmp_path, monkeypatch):
@@ -132,4 +142,135 @@ def test_first_receipt_sync_creates_remote_directory(tmp_path, monkeypatch):
     assert local.is_dir()
     assert calls[0] == ("ssh", "mkdir", "-p", "--", str(remote))
     assert calls[1][0] == "rsync"
+    assert "--exclude=/*" in calls[1]
+    assert all(f"--include=/{bm}/" in calls[1] for bm in fleet.JOINT_STUDIES)
     assert calls[1][-2:] == (f"cuihu-aicoder:{remote}/", f"{local}/")
+
+
+def test_upload_manifest_uses_compute_ssh_exec_argv(tmp_path, monkeypatch):
+    client = fleet.Cuihu("compute")
+    calls = []
+    monkeypatch.setattr(client, "invoke", lambda *args: calls.append(args))
+    local = tmp_path / "joint.json"
+    local.write_text("{}")
+    remote = PurePosixPath("/shared/manifests/joint.json")
+    client.upload_manifest(local, remote, "a" * 64)
+    assert calls[0] == ("ssh", "mkdir", "-p", "--", "/shared/manifests")
+    assert calls[1][0] == "rsync"
+    assert calls[2][:3] == ("ssh", "sh", "-c")
+
+
+@pytest.mark.parametrize("error", [
+    subprocess.TimeoutExpired("compute", 1), OSError("network"), json.JSONDecodeError("bad", "", 0),
+    ValueError("response"), KeyError("data"),
+])
+def test_fleet_recovers_and_republishes_after_new_receipt(tmp_path, monkeypatch, caplog, error):
+    args = SimpleNamespace(
+        manifest=tmp_path / "joint.json", remote_manifest=PurePosixPath("/shared/manifest.json"),
+        remote_receipts=PurePosixPath("/shared/receipts"), local_receipts=tmp_path / "receipts",
+        repo=PurePosixPath("/shared/repo"), checkpoint_root=PurePosixPath("/shared/checkpoints"),
+        inventory_root=tmp_path / "receipts", slots_per_gpu=3, job_prefix="infosd-scaling-joint-", interval=1,
+    )
+    local = args.local_receipts
+    for benchmark in fleet.JOINT_STUDIES:
+        (local / benchmark).mkdir(parents=True)
+        (local / benchmark / fleet.INDEX).write_text("{}")
+    relative = Path("mmseqs_natural/seed_0/cell/dense_transformer/mlm_15/p0056k.json")
+    first = dict(output_path=str(args.remote_receipts / relative), benchmark="mmseqs_natural")
+    refined = dict(first, output_path=str(Path(first["output_path"]).with_name("p0217k.json")))
+    updates, analyses = [], []
+
+    def build(**kwargs):
+        assert kwargs["stage"] == "refine"
+        return {"tasks": [refined if (local / relative).exists() else first]}
+
+    class Client:
+        syncs = 0
+        failed = False
+
+        def sync_receipts(self, remote, local):
+            self.syncs += 1
+            if self.syncs >= 3:
+                write_json_with_sha256(local / relative, {"complete": True})
+
+        def upload_manifest(self, local, remote, digest):
+            updates.append(fleet.read_manifest(local))
+
+        def jobs(self, prefix):
+            if not self.failed:
+                self.failed = True
+                raise error
+            return [dict(job(1, 10003, 10), job_name="infosd-scaling-prior-1g")]
+
+    class Stop:
+        ticks = 0
+
+        def is_set(self):
+            return self.ticks >= 3
+
+        def wait(self, interval):
+            self.ticks += 1
+
+    monkeypatch.setattr(fleet, "build_joint_manifest", build)
+    monkeypatch.setattr(
+        fleet, "refresh_summary",
+        lambda root, benchmark, receipts, inventory: analyses.append((benchmark, inventory)),
+    )
+    fleet.run_fleet(Client(), args, Stop())
+    assert updates == [[first], [refined]] and analyses == [("mmseqs_natural", local / "mmseqs_natural")]
+    assert any(record.exc_info and record.exc_info[1] is error for record in caplog.records)
+
+
+def test_fleet_refreshes_surface_tables_when_fallback_truth_changes(tmp_path, monkeypatch):
+    monkeypatch.setattr(fleet, "ROOT", tmp_path)
+    args = SimpleNamespace(
+        manifest=tmp_path / "joint.json", remote_manifest=PurePosixPath("/shared/manifest.json"),
+        remote_receipts=PurePosixPath("/shared/receipts"), local_receipts=tmp_path / "receipts",
+        repo=PurePosixPath("/shared/repo"), checkpoint_root=PurePosixPath("/shared/checkpoints"),
+        inventory_root=tmp_path / "inventory", slots_per_gpu=3, job_prefix="infosd-scaling-joint-", interval=1,
+    )
+    for benchmark in fleet.JOINT_STUDIES:
+        inventory = args.inventory_root / benchmark
+        inventory.mkdir(parents=True)
+        (inventory / fleet.INDEX).write_text("{}")
+    benchmark = "synthetic_benchmark"
+    seed = fleet.load_config(fleet.CONFIGS / f"{benchmark}_study.json")["seed"]
+    root = args.local_receipts / benchmark
+    receipt = {"complete": True}
+    write_json_with_sha256(root / "seed_0/cell/dense_transformer/mlm_15/rung.json", receipt)
+    truth_path = tmp_path / "results/demand_measurement/synthetic_controls" / fleet.TRUTH
+    seal_path = Path(f"{truth_path}.sha256")
+    analyses, manifests = [], []
+
+    def analyze(receipts, *, config, truth):
+        assert receipts == [receipt]
+        assert config["data_root"] == str(args.inventory_root / benchmark)
+        demand = truth[(0.5, 16, 64)][0]["K_cluster"]
+        analyses.append(demand)
+        return {"surface_fits": [{"K_cluster": demand}]}
+
+    def sync(remote, local):
+        if tick < 2:
+            write_json_with_sha256(truth_path, {"master_seed": seed, "cells": [
+                dict(alpha=0.5, M=16, n=64, archetype_prior_bits=DOMAIN_PRIOR_BITS,
+                     source="synthetic_domain", K_cluster=100 + tick),
+            ]})
+        elif tick == 2:
+            seal_path.write_text(seal_path.read_text() + "\n")
+
+    def advance(interval):
+        nonlocal tick
+        tick += 1
+
+    tick = 0
+    client = SimpleNamespace(sync_receipts=sync, upload_manifest=lambda *_: manifests.append(True))
+    stopped = SimpleNamespace(is_set=lambda: tick >= 4, wait=advance)
+    monkeypatch.setattr(fleet, "build_joint_manifest", lambda **_: {"tasks": []})
+    monkeypatch.setattr(fleet, "reconcile", lambda *_: False)
+    monkeypatch.setattr(fleet.analyze_capacity_scaling, "analyze", analyze)
+    fleet.run_fleet(client, args, stopped)
+
+    assert analyses == [100, 101, 101]
+    assert manifests == [True]
+    assert json.loads((root / "surface_fits.json").read_text())["rows"] == [{"K_cluster": 101}]
+    assert (root / "surface_fits.csv").read_text().splitlines() == ["K_cluster", "101"]

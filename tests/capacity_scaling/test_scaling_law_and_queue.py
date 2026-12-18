@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -292,7 +293,8 @@ def test_lease_heartbeat_keeps_owner_past_original_expiry(tmp_path):
         lease.release()
 
 
-def test_queue_waits_for_peer_receipt(tmp_path):
+def test_queue_waits_for_peer_receipt(tmp_path, monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     path = tmp_path / "peer.json"
     tasks = [dict(output_path=str(path))]
     lease = acquire_lease(f"{path}.lease", 30)
@@ -326,7 +328,9 @@ def _queue_worker(task, devices, slot):
     write_json_with_sha256(task["output_path"], {"complete": True})
 
 
-def test_queue_backfills_before_waiting_for_gpu_pair(tmp_path, monkeypatch):
+@pytest.mark.parametrize("count", [2, 4])
+def test_queue_reserves_devices_for_higher_priority_group(tmp_path, monkeypatch, count):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(run_spot_queue, "_worker", _queue_worker)
     queued_started = mp.get_context("spawn").Event()
     tasks = [
@@ -334,15 +338,140 @@ def test_queue_backfills_before_waiting_for_gpu_pair(tmp_path, monkeypatch):
             name=name,
             output_path=str(tmp_path / f"{name}.json"),
             queued_started=queued_started,
-            gpus_per_task=count,
+            gpus_per_task=size,
         )
-        for name, count in (("sibling", 1), ("pair", 2), ("queued", 1))
+        for name, size in (("first", 1), ("group", count), ("queued", 1))
     ]
-    launched = run_queue(tasks, ["0", "1"])
-    assert [Path(path).stem for path in launched] == ["sibling", "queued", "pair"]
+    launched = run_queue(tasks, list(map(str, range(count))))
+    assert [Path(path).stem for path in launched] == ["first", "group", "queued"]
+
+
+def test_leased_group_does_not_reserve_local_devices(tmp_path, monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(run_spot_queue, "_worker", _queue_worker)
+    started = mp.get_context("spawn").Event()
+    tasks = [dict(name=name, output_path=str(tmp_path / f"{name}.json"), queued_started=started,
+                  gpus_per_task=size) for name, size in (("sibling", 1), ("group", 2), ("queued", 1))]
+    lease = acquire_lease(f"{tasks[1]['output_path']}.lease", 30)
+    try:
+        launched = run_queue(tasks, ["0", "1"], stale_lease_sec=30)
+        assert [Path(path).stem for path in launched] == ["sibling", "queued"]
+    finally:
+        lease.release()
+
+
+def test_healthy_devices_respects_visibility_order_and_uuids(monkeypatch):
+    report = "0, GPU-aaa, 80000\n2, GPU-bbb, 13000\n4, GPU-ccc, 81000\n"
+
+    def query(command, **kwargs):
+        assert "--query-gpu=index,uuid,memory.free" in command
+        return report
+
+    monkeypatch.setattr(run_spot_queue.subprocess, "check_output", query)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,GPU-ccc,0")
+    assert run_spot_queue.healthy_devices(["0", "1"]) == ["GPU-ccc"]
+    assert run_spot_queue.healthy_devices(["2", "1", "0"]) == ["0", "GPU-ccc"]
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+    assert run_spot_queue.healthy_devices(["4", "2"]) == ["4"]
+
+
+def _manifest_worker(task, devices, slot):
+    write_json_with_sha256(task["output_path"], {"complete": True})
+
+
+def test_standalone_manifest_runs_p0_then_p1(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(run_spot_queue, "_worker", _manifest_worker)
+    p0, p1 = (str(tmp_path / f"{name}.json") for name in ("anchor", "curated"))
+    manifest = tmp_path / "manifest.json"
+    write_json_with_sha256(manifest, {"tasks": [
+        dict(output_path=p1, benchmark="cath_pfam_benchmark"),
+        dict(output_path=p0, benchmark="mmseqs_natural"),
+    ]})
+    assert run_queue(None, ["0"], manifest_path=manifest) == [p0, p1]
+    assert valid_receipt(p0) and valid_receipt(p1)
+    Path(p1).unlink()
+
+    argv = ["run_spot_queue.py", "--manifest", str(manifest), "--gpus", "0", "--min-free-gpu-mib", "0"]
+    monkeypatch.setattr(run_spot_queue.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(sys, "argv", [*argv, "--dry-run", "--wait-for-peers"])
+    run_spot_queue.main()
+    assert capsys.readouterr().out.splitlines() == [p1]
+
+
+def test_undersized_queue_exits_with_p0_outstanding(tmp_path, monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    manifest = tmp_path / "manifest.json"
+    write_json_with_sha256(manifest, {"tasks": [
+        dict(output_path=str(tmp_path / "wide.json"), benchmark="mmseqs_natural", gpus_per_task=4),
+        dict(output_path=str(tmp_path / "curated.json"), benchmark="cath_pfam_benchmark", gpus_per_task=1),
+    ]})
+    stopped = SimpleNamespace(is_set=lambda: False, wait=lambda _: pytest.fail("Undersized worker waited"))
+    assert run_queue(None, ["0"], manifest_path=manifest, wait_for_peers=True, stopped=stopped) == []
+
+
+@pytest.mark.parametrize(("stale", "publish_refinement"), [(23.0, False), (900.0, True)])
+def test_queue_bounds_refinement_grace_per_manifest(tmp_path, monkeypatch, stale, publish_refinement):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(run_spot_queue, "_worker", _manifest_worker)
+    p0, p1, refined = (str(tmp_path / f"{name}.json") for name in ("anchor", "curated", "refined"))
+    manifest = tmp_path / "manifest.json"
+    tasks = [dict(output_path=p0, benchmark="mmseqs_natural"), dict(output_path=p1, benchmark="cath_pfam_benchmark")]
+    write_json_with_sha256(manifest, {"tasks": tasks})
+    write_json_with_sha256(p0, {"complete": True})
+    now = 0.0
+    grace = min(90.0, stale)
+    published_at = 0.0
+
+    def advance(seconds):
+        nonlocal now, published_at
+        assert 0 < seconds <= min(5.0, stale / 10)
+        assert not valid_receipt(p1)
+        now += seconds
+        assert now <= published_at + grace
+        if publish_refinement and not published_at:
+            published_at = now
+            write_json_with_sha256(manifest, {"tasks": [*tasks, dict(tasks[0], output_path=refined)]})
+        elif publish_refinement:
+            assert valid_receipt(refined)
+
+    monkeypatch.setattr(run_spot_queue, "time", SimpleNamespace(time=time.time, monotonic=lambda: now))
+    stopped = SimpleNamespace(is_set=lambda: False, wait=advance)
+    launched = run_queue(None, ["0"], manifest_path=manifest, wait_for_peers=True, stale_lease_sec=stale, stopped=stopped)
+    assert launched == ([refined, p1] if publish_refinement else [p1])
+    assert now == pytest.approx(published_at + grace)
+
+
+def test_queue_reloads_sealed_manifest_with_a_running_worker(tmp_path, monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    manifest = tmp_path / "manifest.json"
+    first, old, new = (dict(output_path=str(tmp_path / f"{name}.json")) for name in ("first", "old", "new"))
+    write_json_with_sha256(manifest, {"tasks": [first, old]})
+    monkeypatch.setattr(run_spot_queue, "_worker", _manifest_worker)
+    wait = run_spot_queue.wait
+    ticks = []
+
+    def publish_while_waiting(keys, timeout):
+        ticks.append(tuple(keys))
+        if len(ticks) == 1:
+            replacement = tmp_path / "replacement.json"
+            replacement.write_text(json.dumps({"tasks": [new]}))
+            replacement.replace(manifest)
+            return []
+        if len(ticks) == 2:
+            assert ticks[0] == ticks[1]
+            write_json_with_sha256(manifest, {"tasks": [new]})
+            return []
+        return wait(keys, timeout=timeout)
+
+    monkeypatch.setattr(run_spot_queue, "wait", publish_while_waiting)
+    assert run_queue(None, ["0"], manifest_path=manifest) == [first["output_path"], new["output_path"]]
+    assert valid_receipt(first["output_path"]) and valid_receipt(new["output_path"])
+    assert not Path(old["output_path"]).exists() and not list(tmp_path.glob("*.lease"))
 
 
 def test_queue_drains_siblings_and_remaining_tasks(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(run_spot_queue, "_worker", _queue_worker)
     queued_started = mp.get_context("spawn").Event()
     tasks = [
@@ -372,6 +501,7 @@ def _packed_worker(task, devices, slot):
 
 
 def test_three_slots_share_one_gpu(tmp_path, monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(run_spot_queue, "_worker", _packed_worker)
     ctx = mp.get_context("spawn")
     ready, checked = [ctx.Event() for _ in range(4)], [ctx.Event() for _ in range(3)]
