@@ -217,6 +217,25 @@ def test_blind_residue_draws_are_exact_nested_and_use_whole_clusters():
     with pytest.raises(ValueError, match="exact"):
         list(stage.blind_draws(dict(seed=1), [dict(cells[0], budget=7777)], families, lengths, 0))
 
+def test_pruning_preserves_parent_membership_and_resume():
+    families = {k: np.arange(k * 100, k * 100 + n) for k, n in enumerate([90, 10] * 10)}
+    lengths = np.full(2000, 64)
+    source = dict(name="source", budget=64 * 300)
+    child = dict(name="pruned", pruned_from="source", prune_cap=64)
+    cells = [child, source, dict(name="larger", budget=64 * 500)]
+
+    def draw(skip=()):
+        return {c["name"]: ids for c, ids in stage.blind_draws(dict(seed=41), cells, families, lengths, 0, skip=skip)}
+
+    full = draw()
+    pruned = full["pruned"]
+    assert set(pruned) < set(full["source"])
+    assert np.array_equal(np.bincount(pruned // 100), np.minimum(64, np.bincount(full["source"] // 100)))
+    assert np.array_equal(draw(skip={"source"})["pruned"], pruned)
+    with pytest.raises(ValueError, match="source"):
+        list(stage.blind_draws(dict(seed=41), [child], families, lengths, 0))
+
+
 def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
     from src.infosd.capacity_scaling.data import load_dataset_bundle
     from src.infosd.capacity_scaling.study import MMSEQS_CONFIG

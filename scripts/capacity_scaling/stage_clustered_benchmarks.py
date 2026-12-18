@@ -35,6 +35,7 @@ from src.infosd.capacity_scaling.study import (
 from src.infosd.capacity_scaling.trainer import valid_receipt
 from src.infosd.core.io import write_json, write_json_with_sha256
 from src.infosd.synthetic_pool.hamiltonian import (
+    DOMAIN_CONTACTS,
     ExactBlockTreeSolver,
     HamiltonianConfig,
     build_synthetic_hamiltonian,
@@ -121,7 +122,8 @@ def stage_synthetic(config, *, wave=None, device="cpu", truth=False):
     for cell in all_cells:
         by_alpha[cell["alpha"]].append(cell)
     seen = max(c["M"] for c in all_cells)
-    with staging_lock(root, config):
+    # An inventory from the old five-class pool must never satisfy this study.
+    with staging_lock(root, dict(config, amino_acid_contacts_per_domain=DOMAIN_CONTACTS)):
         inventory = staged_cells(config)
         for i in SEED_INDICES:
             for alpha, alpha_cells in by_alpha.items():

@@ -42,9 +42,11 @@ def staging_lock(root, config):
     with (root / ".staging.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fingerprint = root / "staging_inputs.json"
-        settings = {k: v for k, v in config.items() if k not in ("output_root", "checkpoint_root", "threads")}
+        excluded = ("output_root", "checkpoint_root", "threads", "blind", "grid", "ignition_gate")
+        settings = {k: v for k, v in config.items() if k not in excluded}
         if fingerprint.exists():
-            if json.loads(fingerprint.read_text()) != settings:
+            old = {k: v for k, v in json.loads(fingerprint.read_text()).items() if k not in excluded}
+            if old != settings:
                 raise ValueError("Staging inputs or settings changed. Use a fresh data root.")
         else:
             write_json(fingerprint, settings)

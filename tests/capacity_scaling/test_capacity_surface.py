@@ -56,7 +56,16 @@ def test_surface_blind_scale_and_curve():
     assert fit["metrics"]["r2"] == pytest.approx(1)
     assert fit["metrics"]["rmse"] < 1e-7 < fits["token_1d"]["metrics"]["rmse"]
     assert fit["metrics"]["mean_abs_log_error"] < 1e-6
+    assert fit["metrics"]["mae"] < 1e-7
     for t in fit["blind"]:
+        assert t["r2"] == pytest.approx(1)
+        assert t["mae"] <= t["rmse"] < 1e-7
+        assert t["P_opt_low"] < t["P_opt_high"]
+        assert t["P_star_low"] < t["P_star_high"]
+        info = next(item for item in targets if item["dataset"] == t["dataset"])
+        pred = law.predict_capacity_surface(fit, P_total=[t["P_star_low"], t["P_star_high"]],
+                                            cluster_counts=info["cluster_counts"])
+        assert np.subtract(pred["L_H_cal_hat"], t["L_inf"]) == pytest.approx([0.02, 0.005])
         assert 0 <= t["regret_bits_per_res"] < 0.3
         assert t["dataset"] not in fit["collapse"]["L_inf"]
     with pytest.raises(ValueError, match="calibration"):
@@ -114,6 +123,11 @@ def test_shallow_gain_knee():
     assert fit["P_knee"] == pytest.approx(1e6, rel=1e-4)
     assert fit["P_sat"] == fit["P_knee"]
     assert fit["se_ln_p_sat"] < 1e-4
+    assert fit["r2"] == pytest.approx(1)
+    assert fit["mae"] <= fit["rmse"] < 1e-7
+    assert fit["L_H_cal_hat"] == pytest.approx([r["L_H_cal"] for r in rows])
+    assert fit["P_star_low"] < fit["P_sat_0.01"] < fit["P_star_high"]
+    assert [fit["P_opt_low"], fit["P_opt_high"]] == fit["optimal_intervals"][0]
 
 
 def test_mixed_seed_baselines_and_fold_uncertainty():

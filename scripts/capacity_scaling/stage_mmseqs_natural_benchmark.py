@@ -680,12 +680,27 @@ def blind_draws(config, cells, families, lengths, seed_idx, *, skip=()):
     keys = order.copy()
     weights = {k: int(lengths[rows].sum()) for k, rows in families.items()}
     selected, total = [], 0
-    for cell in sorted(cells, key=lambda c: (bool(c.get("cap")), c["budget"])):
+    pruning = {}
+    draws = []
+    for cell in cells:
+        if "pruned_from" in cell:
+            pruning.setdefault(cell["pruned_from"], []).append(cell)
+        else:
+            draws.append(cell)
+    if pruning.keys() - {c["name"] for c in draws if "cap" not in c}:
+        raise ValueError("Pruning requires the uncapped source draw")
+
+    def capped_rows(keys, cap):
+        sampler = np.random.default_rng([config["seed"], seed_idx, 53, cap])
+        for key in keys:
+            members = families[key]
+            yield key, sampler.choice(members, cap, replace=False) if len(members) > cap else members
+
+    for cell in sorted(draws, key=lambda c: (bool(c.get("cap")), c["budget"])):
         cap = cell.get("cap")
         rows = families
         if cap:
-            rows = {k: rng.choice(families[k], cap, replace=False) if len(families[k]) > cap else families[k]
-                    for k in order}
+            rows = dict(capped_rows(order, cap))
             weights = {k: int(lengths[v].sum()) for k, v in rows.items()}
             selected, total = [], 0
             keys = order.copy()
@@ -706,6 +721,10 @@ def blind_draws(config, cells, families, lengths, seed_idx, *, skip=()):
         total = budget
         if cell["name"] not in skip:
             yield cell, np.concatenate([rows[k] for k in selected])
+        # Prune before extending the nested draw, even if its parent was already published.
+        for control in pruning.get(cell["name"], []):
+            if control["name"] not in skip:
+                yield control, np.concatenate([v for _, v in capped_rows(selected, control["prune_cap"])])
 
 
 def archive(path, db, ids, labels, lengths, names=None):

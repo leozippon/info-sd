@@ -53,13 +53,24 @@ def study_cells(config):
                 role="calibration", **({"alpha": alpha} if alpha is not None else {}),
             )
     if blind := config.get("blind"):
-        for multiplier in blind["multipliers"]:
-            name = f"blind_natural_{multiplier}x"
-            yield dict(name=name, role="blind", waves=["blind"], multiplier=multiplier,
-                       budget=blind["D_cal"] * multiplier)
-            if multiplier == 16:
-                yield dict(name=f"{name}_capped64", role="blind", waves=["blind"],
-                           multiplier=multiplier, budget=blind["D_cal"] * multiplier, cap=64)
+        sources = {f"blind_natural_{m}x": m for m in blind["multipliers"]}
+        common = dict(role="blind", waves=["blind"])
+        for name, multiplier in sources.items():
+            yield dict(name=name, multiplier=multiplier, budget=blind["D_cal"] * multiplier, **common)
+        for control in blind.get("controls", []):
+            if "pruned_from" in control:
+                source = control["pruned_from"]
+                cap = control["prune_cap"]
+                if source not in sources or type(cap) is not int or cap <= 0:
+                    raise ValueError("Invalid blind pruning source or cap")
+                yield dict(name=f"{source}_pruned{cap}", multiplier=sources[source],
+                           mode="pruned_clusters", **control, **common)
+            else:
+                multiplier, cap = control["multiplier"], control["cap"]
+                source = f"blind_natural_{multiplier}x"
+                if source not in sources or type(cap) is not int or cap <= 0:
+                    raise ValueError("Invalid blind multiplier or cap")
+                yield dict(name=f"{source}_capped{cap}", budget=blind["D_cal"] * multiplier, **control, **common)
 
 
 def cell_directory(name, seed_idx):

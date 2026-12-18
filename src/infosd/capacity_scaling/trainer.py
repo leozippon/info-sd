@@ -41,21 +41,25 @@ def compute_adaptive_schedule(
     *,
     min_batch_tokens=2048,
     max_batch_tokens=262144,
-    s_min=1600,
+    s_min=None,
     min_lr_scale=0.35,
-    cooldown_frac: float = 0.25,
+    cooldown_frac: float | None = None,
     s_max=None,
     max_epochs=96.0,
-    n_milestones=16,
+    n_milestones=18,
     random_objective=None,
     target_exposures=1500.0,
 ):
     if not 0 < min_lr_scale <= 1:
         raise ValueError("min_lr_scale must be in (0, 1]")
-    if not 0 < cooldown_frac <= 1:
+    if cooldown_frac is not None and not 0 < cooldown_frac <= 1:
         raise ValueError("cooldown_frac must be in (0, 1]")
     d = total_train_tokens
     random_pool = random_objective is not None
+    if s_min is None:
+        s_min = 1600 if random_pool else 20000
+        if s_max is not None:
+            s_min = min(s_min, s_max)
     if d <= 0 or not 0 < min_batch_tokens <= max_batch_tokens or s_min < 1 or n_milestones < 2 or max_epochs <= 0:
         raise ValueError("Invalid schedule")
     if s_max is not None and s_max < s_min:
@@ -67,23 +71,22 @@ def compute_adaptive_schedule(
         first = min(steps, max(1, _warmup_steps(steps) // 4))
         milestones = sorted({0, steps, *np.geomspace(first, steps, n_milestones - 1).round().astype(int).tolist()})
     else:
-        # Grow the batch sublinearly, then accumulate at fixed per-rank memory.
-        batch = min(max_batch_tokens, max(min_batch_tokens, round(2048 * (d / 65536) ** 0.6)))
-        # When step limits and exposure limits conflict, prioritize exposure.
-        # Explicit step caps still allow short diagnostic runs.
+        # The exposure target can extend the budget, never shorten convergence.
+        floor = min(512, min_batch_tokens) if d < 8192 else min_batch_tokens
+        target = round(min(d / 4, 2048 * (d / 65536) ** 0.58))
+        batch = min(max_batch_tokens, max(floor, target))
         epochs = max(36.0, max_epochs * (max(d, 65536) / 65536) ** -0.11)
-        lower = math.ceil(min(36, max_epochs) * d / batch)
-        upper = max(1, math.floor(max_epochs * d / batch))
-        steps = min(upper, max(lower, s_min, min(40000, round(epochs * d / batch))))
+        steps = max(s_min, min(40000, round(epochs * d / batch)), math.ceil(36 * d / batch))
         if s_max is not None:
-            steps = min(s_max, max(s_min, steps))
-        early = n_milestones // 2
-        fractions = np.r_[np.geomspace(0.04, 0.40, early), np.linspace(0.45, 1, n_milestones - early)]
-        fractions[-1] = 1
+            steps = min(s_max, steps)
+        fractions = np.r_[[0.03, 0.06, 0.10, 0.15, 0.22, 0.30, 0.40, 0.50], np.linspace(0.55, 1, 10)]
+        if n_milestones != len(fractions):
+            fractions = np.linspace(0.03, 1, n_milestones)
         milestones = sorted(set(np.maximum(1, np.rint(fractions * steps).astype(int)).tolist()))
     return dict(
         B_tok=batch, lr_scale=max(min_lr_scale, math.sqrt(batch / 65536.0)), S_total=steps,
         milestones=milestones, cooldown_frac=cooldown_frac,
+        lr_schedule="constant" if random_pool else "cosine" if cooldown_frac is None else "wsd",
     )
 
 
@@ -98,6 +101,14 @@ def wsd_multiplier(step, total, *, constant_after_warmup=False, cooldown_frac: f
     if constant_after_warmup:
         return 1.0
     return min(1.0, 0.1 + 0.9 * (total - step) / (cooldown_frac * total))
+
+
+def cosine_multiplier(step, total):
+    warmup = _warmup_steps(total)
+    if step <= warmup:
+        return step / warmup
+    progress = (step - warmup) / (total - warmup)
+    return 0.1 + 0.45 * (1 + math.cos(math.pi * progress))
 
 
 def valid_receipt(path):
@@ -197,17 +208,20 @@ def _updates(split, budget, world, seed, *, max_micro_tokens=None):
 
 
 def _regime_stop(trajectory, total):
-    if len(trajectory) < 4 or trajectory[-1]["step"] < 0.35 * total:
+    if len(trajectory) < 4 or trajectory[-1]["step"] < 0.20 * total:
         return False
-    best = select_cross_fitted_trajectory_optimum(trajectory[:-3])
+    best = select_cross_fitted_trajectory_optimum(trajectory[:-2])
     if best["calibration_status"] != "ok":
         return False
-    best_pool = float(np.mean([r["L_H_pool_cal"] for r in best["selected_folds"]]))
-    return all(
-        np.mean([r["L_H_pool_cal"] for r in point["folds"]]) > best_pool + 0.03
-        and np.mean([r["delta_cal_H_pool"] for r in point["folds"]]) > 0.15
-        for point in trajectory[-3:]
-    )
+    best_pool = np.mean([r["L_H_pool_cal"] for r in best["selected_folds"]])
+
+    def means(key):
+        return np.array([np.mean([r[key] for r in point["folds"]]) for point in trajectory[-3:]])
+
+    pool, train = means("L_H_pool_cal"), means("L_T_test")
+    rebound = (pool > best_pool + 0.02) & ((means("delta_cal_H_pool") > 0.08) | (pool - train > 0.25))
+    plateau = trajectory[-1]["step"] >= 0.50 * total and np.ptp(pool) < 0.003 and np.ptp(train) < 0.005
+    return bool(rebound[-2:].all() or plateau)
 
 
 def _empirical_entropy(tokens_flat):
@@ -405,9 +419,12 @@ def run_capacity_scaling(task, *, device="cpu"):
         group = groups[state["cursor"]]
         local = group[rank::world]
         denominator = sum(plan.training_sites(task["objective"]) for plan in group)
-        multiplier = wsd_multiplier(
-            step + 1, total, constant_after_warmup=random_pool, cooldown_frac=schedule["cooldown_frac"]
-        )
+        if schedule["lr_schedule"] == "cosine":
+            multiplier = cosine_multiplier(step + 1, total)
+        else:
+            multiplier = wsd_multiplier(
+                step + 1, total, constant_after_warmup=random_pool, cooldown_frac=schedule["cooldown_frac"]
+            )
         set_optimizer_lr(optimizer, peak * multiplier, peak_lr=peak)
         optimizer.zero_grad(set_to_none=True)
         for i, plan in enumerate(local):

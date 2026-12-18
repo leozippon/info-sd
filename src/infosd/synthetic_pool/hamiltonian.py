@@ -142,8 +142,8 @@ class HamiltonianConfig:
         return cls(
             master_seed=master_seed, motif_sharing_alpha=alpha, mode="coherent_domains",
             beta_3mer=0, beta_4mer=0, beta_5mer=0, beta_hop3_target=0,
-            beta_hop1_pair=1.6, beta_site_sparse=3.2, site_sparse_prob=0.65,
-            beta_anchor=6.5, beta_cons=4.0, beta_contact=2.8, beta_burial=0, beta_secondary=0,
+            beta_hop1_pair=2.0, beta_site_sparse=0, site_sparse_prob=0,
+            beta_anchor=6.5, beta_cons=4.2, beta_contact=4.0, beta_burial=0, beta_secondary=0,
         )
 
     def __post_init__(self) -> None:
@@ -276,8 +276,8 @@ class SyntheticHamiltonian:
         arr = data["config_Seed_and_betas"]
         alpha = float(arr[11]) if len(arr) >= 12 else 1.0
         domain = "domain_pairs" in data
-        if domain and len(arr) < 14:
-            raise ValueError("Domain Hamiltonian lacks conservation channels. Regenerate the synthetic pool.")
+        if domain and (len(arr) < 14 or data["contact_edges"].shape[1] != N_DOMAINS * DOMAIN_CONTACTS):
+            raise ValueError("Incompatible domain contacts. Regenerate the synthetic pool.")
         energy_dtype = np.float64 if domain else np.float32
         cfg = HamiltonianConfig(
             mode="coherent_domains" if domain else "motif_sharing",
@@ -824,17 +824,16 @@ def _build_family_hamiltonians(
 
 DOMAIN_LENGTH = 64
 N_DOMAINS = SEQ_LEN // DOMAIN_LENGTH
-DOMAIN_CONTACTS = 6
-DOMAIN_SPARSE_SITES = 44
-DOMAIN_SIGNATURE_SITES = DOMAIN_LENGTH - 2 - DOMAIN_SPARSE_SITES
+DOMAIN_CHOICE_CONTACTS = 8
+DOMAIN_FIXED_CONTACTS = 6
+DOMAIN_CONTACTS = DOMAIN_CHOICE_CONTACTS + DOMAIN_FIXED_CONTACTS
+DOMAIN_SIGNATURE_SITES = 8
+DOMAIN_CONTACT_BITS = DOMAIN_CONTACTS * math.log2(math.factorial(VOCAB_AA)) + DOMAIN_CHOICE_CONTACTS
+DOMAIN_PRIOR_BITS = DOMAIN_CONTACT_BITS + DOMAIN_SIGNATURE_SITES * H0_BITS
 DOMAIN_SIGNATURES = (
-    np.arange(N_DOMAINS)[:, None] * DOMAIN_LENGTH + np.arange(2 + DOMAIN_SPARSE_SITES, DOMAIN_LENGTH)
+    np.arange(N_DOMAINS)[:, None] * DOMAIN_LENGTH + np.arange(DOMAIN_LENGTH - DOMAIN_SIGNATURE_SITES, DOMAIN_LENGTH)
 ).ravel()
 DOMAIN_HEADERS = (np.arange(N_DOMAINS)[:, None] * DOMAIN_LENGTH + np.arange(2)).ravel()
-
-
-def domain_active_sites(cfg):
-    return round(DOMAIN_SPARSE_SITES * cfg.site_sparse_prob)
 
 
 def domain_assignments(m_train: int, alpha: float, seed: int) -> tuple[np.ndarray, np.ndarray]:
@@ -911,7 +910,7 @@ def _domain_scaffolds(rng, size):
 
 
 def _build_domains(cfg, n_families, n_seen):
-    """Independent 5-class pair grammar and sparse within-class residue fields."""
+    """Disjoint headers, five-class grammar, amino-acid bijections and signatures."""
     _, ids = domain_assignments(n_seen, cfg.motif_sharing_alpha, cfg.master_seed)
     n_tables = int(ids.max()) + 1
     unseen = np.arange(n_families - n_seen) + n_tables
@@ -920,11 +919,10 @@ def _build_domains(cfg, n_families, n_seen):
     rng = np.random.default_rng(cfg.master_seed + 1)
     c5 = AA_TO_CLASS5_NP
     diff = (c5[None, :] - c5[:, None]) % 5
-    # Reserve two headers and six disjoint choices of two cross-sheet edges.
-    local = np.arange(14, 34).reshape(-1, 2)
+    # Offsets 2..23 and 34..55 are reserved for cross-sheet contacts.
+    local = np.arange(24, 34).reshape(-1, 2)
     pairs = (local[None] + DOMAIN_LENGTH * np.arange(N_DOMAINS)[:, None, None]).reshape(-1, 2)
     grammar = -cfg.beta_hop1_pair * (diff == rng.integers(5, size=(len(pairs), 1, 1)))
-    members = np.stack([np.flatnonzero(c5 == k) for k in range(5)])
     xyz = np.empty((n_families, SEQ_LEN, 3), dtype=np.float32)
     burial = np.empty((n_families, SEQ_LEN), dtype=np.float32)
     geom = np.empty_like(xyz)
@@ -934,8 +932,8 @@ def _build_domains(cfg, n_families, n_seen):
     packed = np.zeros((n_families, SEQ_LEN, SEQ_LEN // 8), dtype=np.uint8)
     for d, index in enumerate(all_ids.T):
         # Independent streams preserve table prefixes when the pool is extended.
-        structure, site, topology, contact, support, signature = (
-            np.random.default_rng(child) for child in np.random.SeedSequence([cfg.master_seed, d, 101]).spawn(6)
+        structure, topology, contact, signature = (
+            np.random.default_rng(child) for child in np.random.SeedSequence([cfg.master_seed, d, 101]).spawn(4)
         )
         start = d * DOMAIN_LENGTH
         sites = slice(start, start + DOMAIN_LENGTH)
@@ -944,27 +942,18 @@ def _build_domains(cfg, n_families, n_seen):
         xyz[:, sites] = scaffold[index]
         burial[:, sites] = depth[index]
         geom[:, sites] = angles[index]
-        # One preferred residue per class. Equal class partition functions
-        # keep the grammar exactly identifiable even in a single family.
-        favorite = site.integers(4, size=(size, DOMAIN_SPARSE_SITES, 5))
-        aa = members[np.arange(5), favorite]
-        block = fields[:, sites]
-        sparse = block[:, 2 : 2 + DOMAIN_SPARSE_SITES]
-        np.put_along_axis(sparse, aa[index], -cfg.beta_site_sparse, axis=2)
-        # Fixed support size preserves the same partition function in every family.
-        order = support.random((size, DOMAIN_SPARSE_SITES)).argsort(axis=1)
-        active = order.argsort(axis=1) < domain_active_sites(cfg)
-        sparse *= active[index, :, None]
         favored = signature.integers(VOCAB_AA, size=(size, DOMAIN_SIGNATURE_SITES, 1))
-        np.put_along_axis(block[:, -DOMAIN_SIGNATURE_SITES:], favored[index], -cfg.beta_cons, axis=2)
-        left = 2 + 2 * np.arange(DOMAIN_CONTACTS) + topology.integers(2, size=(size, DOMAIN_CONTACTS))
+        np.put_along_axis(fields[:, sites][:, -DOMAIN_SIGNATURE_SITES:], favored[index], -cfg.beta_cons, axis=2)
+        # Choose one edge per twin slot. The unused sites stay uniform and independent.
+        left = np.empty((size, DOMAIN_CONTACTS), dtype=np.int16)
+        left[:, :DOMAIN_CHOICE_CONTACTS] = (
+            2 + 2 * np.arange(DOMAIN_CHOICE_CONTACTS) + topology.integers(2, size=(size, DOMAIN_CHOICE_CONTACTS))
+        )
+        left[:, DOMAIN_CHOICE_CONTACTS:] = 18 + np.arange(DOMAIN_FIXED_CONTACTS)
         right = left + 32
         edges[:, slots] = start + np.stack((left, right), axis=-1)[index]
-        # Centered permutation matrices span the 16-dimensional zero-sum
-        # space and preserve uniform class marginals at both endpoints.
-        permutations = contact.random((size, DOMAIN_CONTACTS, 5)).argsort(axis=-1)
-        table = -cfg.beta_contact * (np.eye(5)[permutations] - 0.2)
-        couplings[:, slots] = table[index][..., c5[:, None], c5[None, :]]
+        permutations = contact.random((size, DOMAIN_CONTACTS, VOCAB_AA)).argsort(axis=-1)
+        couplings[:, slots] = -cfg.beta_contact * (np.eye(VOCAB_AA)[permutations[index]] - 1 / VOCAB_AA)
         dist_sq = np.square(scaffold).sum(axis=-1)
         distances = dist_sq[:, :, None] + dist_sq[:, None, :] - 2 * scaffold @ scaffold.transpose(0, 2, 1)
         sep = np.arange(DOMAIN_LENGTH)
@@ -1006,6 +995,8 @@ class ExactBlockTreeSolver:
             self.header_fields = torch.zeros((len(self.headers), VOCAB_AA), dtype=torch.float64, device=self.device)
             self.header_fields.diagonal().fill_(-ham.config.beta_anchor)
             self.pairs = torch.as_tensor(ham.domain_pairs, device=self.device)
+            self.edges = torch.as_tensor(ham.contact_edges, device=self.device, dtype=torch.long)
+            self.couplings = torch.as_tensor(ham.contact_couplings, device=self.device)
             self.e_hop1_pair = torch.as_tensor(ham.e_hop1_pair, device=self.device)
             return
 
@@ -1059,21 +1050,18 @@ class ExactBlockTreeSolver:
         return p, log_z
 
     def _sample_domains(self, fids, h, gen):
-        # Each paired site has the same partition function in every class, so draw
-        # independent anchor classes, then the partner class and residue.
+        # Every pair has uniform marginals. Draw its right endpoint conditional on its left.
         batch = torch.arange(len(h), device=self.device)[:, None]
-        classes = torch.randint(5, h.shape[:2], generator=gen, device=self.device)
-        edges = torch.as_tensor(self.ham.contact_edges[fids], device=self.device).long()
-        energy = torch.as_tensor(self.ham.contact_couplings[fids], device=self.device)
-        representatives = self.c5_members[:, 0]
-        for pairs, coupling in ((self.pairs.expand(len(h), -1, -1), self.e_hop1_pair), (edges, energy)):
-            i, j = pairs.unbind(-1)
-            a = representatives[classes[batch, i]]
-            rows = coupling.expand(len(h), -1, -1, -1)[batch, torch.arange(i.size(1), device=self.device), a]
-            classes[batch, j] = self._sample_categorical_2d(-rows[:, :, representatives], gen)
-        choices = self.c5_members[classes]
-        pick = self._sample_categorical_2d(-h.gather(-1, choices), gen)
-        seq = choices.gather(-1, pick[..., None]).squeeze(-1)
+        seq = torch.randint(VOCAB_AA, h.shape[:2], generator=gen, device=self.device)
+        i, j = self.pairs.unbind(-1)
+        rows = self.e_hop1_pair[torch.arange(len(i), device=self.device), seq[:, i]]
+        seq[:, j] = self._sample_categorical_2d(-rows, gen)
+        # Gather only the chosen row per contact, even when a family occurs many times.
+        ids = torch.as_tensor(fids, device=self.device, dtype=torch.long)
+        i, j = self.edges[ids].unbind(-1)
+        slots = torch.arange(i.size(1), device=self.device)
+        rows = self.couplings[ids[:, None], slots, seq[batch, i]]
+        seq[batch, j] = self._sample_categorical_2d(-rows, gen)
         seq[:, self.signatures] = self._sample_categorical_2d(-h[:, self.signatures], gen)
         seq[:, self.headers] = self._sample_categorical_2d(-self.header_fields.expand(len(h), -1, -1), gen)
         return seq.byte().cpu().numpy()

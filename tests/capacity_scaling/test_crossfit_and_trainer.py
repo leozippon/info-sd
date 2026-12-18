@@ -104,14 +104,26 @@ def _point(step, h, f=4.0):
     return dict(step=step, folds=folds)
 
 
-def test_regime_stop_uses_only_pool_deterioration():
-    trajectory = [_point(5, 3.0), _point(15, 3.1), _point(25, 3.1), _point(35, 3.1)]
+def test_regime_stop_requires_two_rebounds_or_stable_losses():
+    trajectory = [_point(5, 3.1), _point(10, 3.0), _point(15, 3.03), _point(20, 3.03)]
     assert not trainer._regime_stop(trajectory, 101)
     assert trainer._regime_stop(trajectory, 100)
-    trajectory[1]["folds"][0]["delta_cal_H_pool"] = 0
+    for row in trajectory[-1]["folds"]:
+        row["delta_cal_H_pool"] = 0
+    assert trainer._regime_stop(trajectory, 100)
+    for row in trajectory[-1]["folds"]:
+        row["L_T_test"] = 3
     assert not trainer._regime_stop(trajectory, 100)
-    trajectory[1] = _point(15, 3.02)
+    trajectory[-1] = _point(20, 3.02)
     assert not trainer._regime_stop(trajectory, 100)
+    trajectory = [_point(10, 3.1), _point(30, 3), _point(40, 3.002), _point(50, 3.001)]
+    assert not trainer._regime_stop(trajectory, 101)
+    assert trainer._regime_stop(trajectory, 100)
+    trajectory[-2]["folds"][0]["L_T_test"] -= 0.02
+    assert not trainer._regime_stop(trajectory, 100)
+    for point in trajectory[:2]:
+        point["folds"][0]["tau_H_at_bound"] = True
+    assert not trainer._regime_stop(trajectory, 50)
 
 
 def test_rescore_receipt_trajectories(tmp_path, capsys):
@@ -288,12 +300,18 @@ def test_balanced_schedule():
         schedule = trainer.compute_adaptive_schedule(d)
         batch, steps = schedule["B_tok"], schedule["S_total"]
         assert 2048 <= batch <= 262144 and batch >= previous
-        assert 36 <= batch * steps / d <= 96
+        assert batch * steps / d >= 36 and steps >= 20000
         previous = batch
         milestones = schedule["milestones"]
-        assert len(milestones) == len(set(milestones)) == 16
-        assert [milestones[i] for i in (0, 7, 8, 15)] == [round(f * steps) for f in (0.04, 0.4, 0.45, 1)]
-        assert schedule["cooldown_frac"] == 0.25
+        assert len(milestones) == len(set(milestones)) == 18
+        assert milestones[:8] == [round(f * steps) for f in (0.03, 0.06, 0.10, 0.15, 0.22, 0.30, 0.40, 0.50)]
+        assert milestones[-1] == steps and schedule["lr_schedule"] == "cosine"
+    assert trainer.compute_adaptive_schedule(4096)["B_tok"] == 512
+    assert trainer.compute_adaptive_schedule(4096, s_max=6)["S_total"] == 6
+    for n in (1, 32, 128, 512):
+        assert trainer.compute_adaptive_schedule(64 * n * 256)["S_total"] == 20000
+    rates = [trainer.cosine_multiplier(i, 100) for i in (5, 20, 50, 80, 100)]
+    assert rates[0] == 1 and rates[-1] == 0.1 and np.all(np.diff(rates) < 0)
 
 
 def test_failed_receipt_preserves_candidates(tmp_path, monkeypatch):

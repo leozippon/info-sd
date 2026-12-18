@@ -193,10 +193,36 @@ def _fit_curve(x, y_env, sigma_env, initial=None):
     return "ok", best.x
 
 
+def _curve_metrics(actual, predicted):
+    """Score predictions against measured losses in bits per residue."""
+    if predicted is None or not len(actual):
+        return dict(r2=None, rmse=None, mae=None)
+    residual = np.subtract(actual, predicted)
+    mse = float(np.mean(residual**2))
+    return dict(r2=float(1 - mse / np.var(actual)) if np.ptp(actual) else None,
+                rmse=math.sqrt(mse), mae=float(np.mean(np.abs(residual))))
+
+
+def _observed_optimum(rows):
+    intervals = optimal_intervals(rows)
+    low = high = None
+    if intervals:
+        best = min(rows, key=lambda r: r["L_H_cal"])["P_total"]
+        # Keep disconnected near-optimal regions separate across a rebound.
+        low, high = next(interval for interval in intervals if interval[0] <= best <= interval[1])
+    return dict(optimal_intervals=intervals, P_opt_low=low, P_opt_high=high)
+
+
 def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400, seed=0):
     rows = _eligible(rung_records)
     result = dict(
         n_rungs=len(rows),
+        P_total=[r["P_total"] for r in rows],
+        L_H_cal_hat=None,
+        **_curve_metrics([], None),
+        **_observed_optimum(rows),
+        P_star_low=None,
+        P_star_high=None,
         P_knee=None,
         turning_bracket=None,
         rung_seeds=[dict(P_total=r["P_total"], n_seeds=r["n_seeds"], seeds=r["seeds"]) for r in rows],
@@ -304,7 +330,10 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         P_slope=math.exp(center + tau * math.log(b / 0.015 - 1)) if b > 0.015 else None,
         isotonic_consistent=bool(abs(_log_scale(params, 0.01) - ln_iso) <= np.diff(x).max()),
         predictions=fitted.tolist(),
-        P_total=[r["P_total"] for r in rows],
+        L_H_cal_hat=fitted.tolist(),
+        **_curve_metrics(y_raw, fitted),
+        P_star_low=result["P_sat_0.02"],
+        P_star_high=result["P_sat_0.005"],
         regret=regret.tolist(),
         rho_cluster=(regret / max(1e-4, rows[-1]["L_F_cal"] - level)).tolist()
         if rows[-1].get("L_F_cal") is not None else None,
@@ -793,7 +822,7 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
         identified = singular[-1] > singular[0] * 1e-8
         report = dict(params=params, pinned=_pinned(result, (lower, upper)),
                       status="ok" if identified else "refused_unidentified",
-                      rmse=float(np.mean((residual * sigma)**2)**0.5))
+                      **_curve_metrics(y, y + residual * sigma))
         if not joint:
             report["L_inf"] = dict(zip(names, levels.tolist()))
         return report
@@ -817,7 +846,19 @@ def predict_capacity_surface(fit, *, P_total, cluster_counts=None, cluster_count
     if np.any(~np.isfinite(p) | (p <= 0)):
         raise ValueError("Expected positive parameter counts")
     loss = levels[0] + (joint["L_0"] - levels[0]) * _phi(np.log(p), demand[0], joint["tau"])
+    # Invert the normalized softplus analytically. These are loss tolerances,
+    # independent of the half-slope knee and its sampling uncertainty.
+    center, tau = math.log(demand[0]), joint["tau"]
+    norm = np.logaddexp(0, (center - math.log(P_MIN)) / tau)
+    amplitude = joint["L_0"] - levels[0]
+
+    def crossing(eps):
+        if amplitude <= 0:
+            return None
+        return math.exp(_log_scale((levels[0], amplitude / (tau * norm), center, tau), eps))
+
     return dict(P_sat_pred=float(scale[0]), P_star=float(demand[0]), L_inf=float(levels[0]),
+                P_star_low=crossing(0.02), P_star_high=crossing(0.005),
                 L_H_cal_hat=loss.tolist(), delta_h_reuse_hat=(H_0 - loss).tolist())
 
 
@@ -864,21 +905,20 @@ def compare_capacity_surfaces(calibration, blind):
                              cluster_counts_by_seed=item.get("cluster_counts_by_seed")))
             pred = predict_capacity_surface(fit, P_total=p, **features)
             scale, observed = pred["P_sat_pred"], item.get("P_sat")
-            best = min(r["L_H_cal"] for r in rows)
-            score = evaluate_regret_bracket(rows, scale, L_inf=best)[2]
+            losses = [r["L_H_cal"] for r in rows]
+            best = min(losses)
+            bracket = evaluate_regret_bracket(rows, scale, L_inf=best)
+            score = bracket[2]
             targets.append(dict(dataset=item["dataset"], **pred, P_total=p, P_sat_obs=observed,
-                                optimal_intervals=optimal_intervals(rows),
-                                optimum_bracket=evaluate_regret_bracket(rows, scale, L_inf=best),
+                                **_observed_optimum(rows), turning_bracket=item.get("turning_bracket"),
+                                **_curve_metrics(losses, pred["L_H_cal_hat"]), optimum_bracket=bracket,
                                 regret_status="outside_grid" if score["regret"] is None else "ok",
                                 abs_log_error=abs(math.log(scale / observed)) if observed else None,
                                 regret_bits_per_res=score["regret"], L_H_obs=score["L_H_cal"],
                                 min_L_H_obs=best, delta_h_reuse_env=(H_0 - env).tolist()))
-            actual.extend(H_0 - env)
-            predicted.extend(pred["delta_h_reuse_hat"])
-        metrics = dict(blind_targets=len(targets), blind_rungs=len(actual), r2=None, rmse=None)
-        if actual:
-            mse = float(np.mean(np.square(np.subtract(actual, predicted))))
-            metrics.update(rmse=math.sqrt(mse), r2=float(1 - mse / np.var(actual)) if np.var(actual) else None)
+            actual.extend(losses)
+            predicted.extend(pred["L_H_cal_hat"])
+        metrics = dict(blind_targets=len(targets), blind_rungs=len(actual), **_curve_metrics(actual, predicted))
         for key in ("abs_log_error", "regret_bits_per_res"):
             values = [t[key] for t in targets if t[key] is not None]
             metrics["n_" + key] = len(values)

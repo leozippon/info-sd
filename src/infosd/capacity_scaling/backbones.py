@@ -28,11 +28,11 @@ ARCH_NAMES = ("dense_transformer", "sparse_moe", "gated_conv")
 _SPINE = {
     "p0056k": (1, 64, 192),
     "p0110k": (2, 64, 192),
-    "p0199k": (3, 64, 256),
-    "p0497k": (3, 128, 256),
-    "p0859k": (4, 128, 384),
-    "p01p85m": (5, 192, 384),
-    "p02p89m": (6, 192, 576),
+    "p0163k": (3, 64, 192),
+    "p0646k": (3, 128, 384),
+    "p01p07m": (5, 128, 384),
+    "p02p41m": (5, 192, 576),
+    "p03p85m": (8, 192, 576),
     "p06p83m": (8, 256, 768),
     "p13p3m": (10, 320, 960),
     "p23p0m": (12, 384, 1152),
@@ -73,6 +73,8 @@ class BackboneConfig:
     def __post_init__(self):
         if self.arch not in ARCH_NAMES or self.objective not in ("ar", "mlm_15"):
             raise ValueError("Unsupported architecture or objective")
+        if self.d_ff != 3 * self.d_model:
+            raise ValueError("Feedforward width must be three times model width")
         if self.head_dim != 64 or self.d_model % 64 or self.max_seq_len < 1:
             raise ValueError("Expected 64-dimensional heads and positive sequence length")
         if not 0 <= self.dropout < 1 or (self.dropout and self.arch != "dense_transformer"):
@@ -80,8 +82,9 @@ class BackboneConfig:
 
 
 def _lattice_shape(d, layers, ff):
-    return (d >= 64 and d % 64 == ff % 64 == 0 and 20 * layers <= d <= 44 * layers
-            and 200 * d <= 100 * ff <= 334 * d)
+    # Adjacent widths meet at a common depth, including between independently refined brackets.
+    return (d >= 64 and d % 64 == 0 and ff == 3 * d and 20 * layers <= d <= 44 * layers
+            and (d < 256 or abs(d - 32 * layers) <= 32))
 
 
 def ladder_config(arch, rung, objective="mlm_15", **options):
@@ -124,18 +127,19 @@ def _spine_counts(arch, objective, options):
 def _lattice(arch, upper, objective, options, spine):
     counts = [p for p, _ in spine]
     shapes = [_shape(cfg) for _, cfg in spine]
-    # Every mixer and FF together cost at least 9 d² per layer.
+    # The smallest mixer and FF together cost at least 12 d² per layer.
     d = 64
-    while d == 64 or 9 * d**3 / 44 <= upper:
+    while 12 * d**3 / 44 <= upper:
         for layers in range(math.ceil(d / 44), d // 20 + 1):
-            for ff in range(2 * d, 334 * d // 100 + 1, 64):
-                cfg = ladder_config(arch, f"d{d}_l{layers}_ff{ff}", objective, **options)
-                p = backbone_parameter_count(cfg)
-                i = bisect_left(counts, p)
-                shape = _shape(cfg)
-                if ((i == 0 or _follows(shapes[i - 1], shape))
-                        and (i == len(spine) or _follows(shape, shapes[i]))):
-                    yield p, cfg
+            if not _lattice_shape(d, layers, 3 * d):
+                continue
+            cfg = ladder_config(arch, f"d{d}_l{layers}_ff{3 * d}", objective, **options)
+            p = backbone_parameter_count(cfg)
+            i = bisect_left(counts, p)
+            shape = _shape(cfg)
+            if ((i == 0 or _follows(shapes[i - 1], shape))
+                    and (i == len(spine) or _follows(shape, shapes[i]))):
+                yield p, cfg
         d += 64
 
 
@@ -167,11 +171,6 @@ def build_adaptive_rungs_in_bracket(arch, p_lo, p_hi, existing_ps, max_new=3):
                 p, cfg = min(inside, key=lambda item: abs(math.log(item[0] / math.sqrt(left * right))))
                 points.append(p)
                 chosen.append((p, cfg))
-                shape = _shape(cfg)
-                candidates = [
-                    (q, other) for q, other in candidates
-                    if (_follows(_shape(other), shape) if q < p else _follows(shape, _shape(other)))
-                ]
                 break
     return [cfg for _, cfg in sorted(chosen, key=lambda item: item[0])]
 

@@ -39,9 +39,10 @@ def test_aligned_studies_and_rounding():
             ]
         assert len([c for c in cells if "ignition_gate" in c["waves"]]) == (12 if "alphas" in cfg else 0)
     counts = rung_counts(load_config())
-    assert {rung: counts[rung] for rung in ("p0199k", "p0497k", "p01p85m")} == {
-        "p0199k": 200128, "p0497k": 498176, "p01p85m": 1854016,
-    }
+    assert list(counts.values()) == [
+        56256, 109760, 163264, 645632, 1072384, 2406976, 3846208, 6831872,
+        13333440, 23030400, 36561728, 54566400, 106551680, 184098048, 292317312, 436321280,
+    ]
     for rung, p in {"p0217k": 216768, "p0432k": 432256, "p01p45m": 1447488}.items():
         assert rung not in counts
         assert backbone_parameter_count(ladder_config("dense_transformer", rung)) == p
@@ -55,7 +56,7 @@ def staged_config(tmp_path, study=MMSEQS_CONFIG):
     cells = {c["name"]: c for c in study_cells(config)}
     inventory = {}
     for name, c in cells.items():
-        d = c["budget"] if "budget" in c else c["M"] * c["n"] * 256
+        d = c["budget"] if "budget" in c else 42_000_000 if "pruned_from" in c else c["M"] * c["n"] * 256
         count = {32: 2, 64: 1, 128: 1}.get(c.get("multiplier"), 3)
         inventory[name] = {str(i): d + (i if name.startswith("mmseqs_natural") else 0) for i in range(count)}
     write_json_with_sha256(Path(config["data_root"]) / INDEX, inventory)
@@ -93,6 +94,13 @@ def test_tiered_base_and_refinement(tmp_path):
         name = f"blind_natural_{multiplier}x"
         assert len(by_name[name]) == k * len(LADDER_RUNGS)
         assert {task["D"] for task in by_name[name]} == {4_000_000 * multiplier}
+
+    for cap in (16, 64):
+        assert {t["D"] for t in by_name[f"blind_natural_16x_capped{cap}"]} == {64_000_000}
+    pruned = "blind_natural_32x_pruned64"
+    assert cells[pruned]["pruned_from"] == "blind_natural_32x"
+    assert {t["D"] for t in by_name[pruned]} == {42_000_000}
+    assert len(by_name[pruned]) == len(LADDER_RUNGS)
 
     small = "mmseqs_natural_M64_n512"
     publish_ladder(config, cells[small], inventory[small], [0])
@@ -175,6 +183,30 @@ def test_analysis_discovers_flat_and_seeded_receipts(tmp_path):
     assert observed[blind]["optimal_intervals"]
     assert observed[blind]["cluster_counts"] == {"2048": 1, "1024": 1, "64": 1, "1": 1}
     assert blind not in result["fits"]["joint"].get("datasets", [])
+
+
+def test_analysis_pairs_pruned_depth_counts_and_caps(tmp_path):
+    config, cells, inventory = staged_config(tmp_path)
+    parent = "blind_natural_32x"
+    pruned = parent + "_pruned64"
+    capped = ["blind_natural_16x_capped16", "blind_natural_16x_capped64"]
+    for name in (parent, pruned, "blind_natural_16x", *capped):
+        publish_ladder(config, cells[name], inventory[name], [0])
+    rows = load_receipts([Path(config["output_root"])])
+    for row in rows:
+        if row["dataset"] in capped:
+            row["cluster_counts"] = {"16": 100}
+        if row["dataset"] == pruned:
+            row["cluster_counts"] = {"64": 3, "1": 1}
+    result = analyze(rows, config=config, bootstrap_draws=0)
+    assert set(result["blind_contrasts"]) == {pruned, *capped}
+    assert result["blind_contrasts"][pruned]["D_control"] == 42_000_000
+    assert all(len(v["matched_rungs"]) == 16 for v in result["blind_contrasts"].values())
+    for row in rows:
+        if row["dataset"] == pruned:
+            row["cluster_counts"] = {"64": 2, "1": 1}
+    with pytest.raises(ValueError, match="pruning"):
+        analyze(rows, config=config, bootstrap_draws=0)
 
 
 def test_unstageable_breadth_and_depth_are_reported_and_skipped(tmp_path):

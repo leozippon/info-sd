@@ -11,6 +11,7 @@ from src.infosd.capacity_scaling.backbones import (
     ARCH_NAMES,
     LADDER_RUNGS,
     SparseMoE,
+    _lattice,
     backbone_parameter_count,
     build_adaptive_rungs_in_bracket,
     ladder_config,
@@ -348,15 +349,15 @@ def test_ladder_and_optimizer_routing():
                 shape = (cfg.n_layers, cfg.d_model, cfg.d_ff)
                 assert all(a <= b for a, b in zip(previous_shape, shape, strict=True))
                 assert cfg.d_model % cfg.head_dim == 0
-                if i >= 6:
+                assert cfg.d_ff == 3 * cfg.d_model
+                assert counts["P_total"] == backbone_parameter_count(cfg)
+                if i >= 7:
                     assert cfg.d_model == cfg.n_layers * 32
-                    assert cfg.d_ff == 3 * cfg.d_model
                 totals.append(counts["P_total"])
             previous_shape = shape
             assert previous < totals[0]
             previous = totals[0]
-            limit = 1.12 if rung in ("p0497k", "p01p85m") else 1.10
-            assert max(totals) / min(totals) < limit
+            assert max(totals) / min(totals) < 1.10
     for arch in ARCH_NAMES:
         model = build_backbone(arch, "p0056k")
         opt = build_infosd_optimizer(
@@ -381,7 +382,7 @@ def test_adaptive_lattice(arch):
         for cfg in configs:
             assert ladder_config(arch, cfg.rung) == cfg
             assert 20 <= cfg.d_model / cfg.n_layers <= 44
-            assert cfg.d_ff % 64 == 0 and 2.0 <= cfg.d_ff / cfg.d_model <= 3.34
+            assert cfg.head_dim == 64 and cfg.d_ff == 3 * cfg.d_model
             p = count_backbone_parameters(build_backbone(arch, cfg.rung))["P_total"]
             assert 4e6 < p < 15e6 and all(abs(p / q - 1) >= 0.12 for q in existing)
             assert resolve_adaptive_rung(arch, p) == cfg
@@ -390,8 +391,15 @@ def test_adaptive_lattice(arch):
     with pytest.raises(ValueError, match="rung"):
         ladder_config(arch, "d128_l2_ff384")
 
+    with pytest.raises(ValueError, match="rung"):
+        ladder_config(arch, "d128_l4_ff256")
+
     spine = [ladder_config(arch, rung) for rung in LADDER_RUNGS]
     counts = [backbone_parameter_count(cfg) for cfg in spine]
+    lattice = list(_lattice(arch, counts[-1], "mlm_15", {}, list(zip(counts, spine))))
+    assert all(cfg.d_ff == 3 * cfg.d_model and cfg.head_dim == 64 for _, cfg in lattice)
+    shapes = [(cfg.n_layers, cfg.d_model) for _, cfg in sorted(lattice)]
+    assert all(a <= c and b <= d for (a, b), (c, d) in zip(shapes, shapes[1:]))
     refined = build_adaptive_rungs_in_bracket(arch, counts[0], counts[8], counts, max_new=10)
     assert refined
     for attr in ("n_layers", "d_model", "d_ff"):

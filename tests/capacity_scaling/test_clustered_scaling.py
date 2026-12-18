@@ -197,3 +197,26 @@ def test_synthetic_staging_records_paired_draws_and_reuses_completed_cells(tmp_p
     count = len(used_seeds)
     assert staging.stage_synthetic(config) == inventory
     assert len(used_seeds) == count
+
+
+def test_domain_staging_rejects_obsolete_inputs_and_truth(tmp_path):
+    from scripts.capacity_scaling.analyze_capacity_scaling import load_truth
+    from scripts.capacity_scaling.stage_clustered_benchmarks import stage_synthetic
+    from src.infosd.capacity_scaling.staging import staging_lock
+    from src.infosd.core.io import write_json_with_sha256
+    from src.infosd.synthetic_pool.hamiltonian import DOMAIN_PRIOR_BITS
+
+    config = dict(load_config(), data_root=str(tmp_path))
+    with staging_lock(tmp_path, config):
+        pass
+    with pytest.raises(ValueError, match="Staging inputs"):
+        stage_synthetic(config, wave="ignition_gate")
+
+    path = tmp_path / "truth.json"
+    row = dict(alpha=1, M=16, n=64, source="synthetic_domain")
+    write_json_with_sha256(path, dict(cells=[row]))
+    with pytest.raises(ValueError, match="archetype"):
+        load_truth(path)
+    row.update(archetype_prior_bits=DOMAIN_PRIOR_BITS)
+    write_json_with_sha256(path, dict(cells=[row]))
+    assert load_truth(path)[1, 16, 64][0] == row

@@ -25,7 +25,6 @@ from src.infosd.capacity_scaling.scaling_law import (
     fit_intra_cluster_slice_hill,
     evaluate_synthetic_mdl_tracking,
     predict_blind_p_sat,
-    optimal_intervals,
 )
 from src.infosd.capacity_scaling.study import TRUTH, UNSTAGEABLE, load_config, read_sealed_json, staged_cells, study_cells
 from src.infosd.capacity_scaling.trainer import valid_receipt
@@ -73,8 +72,17 @@ def _analyze_legacy(receipts, *, bootstrap_draws, min_rungs):
         item = dict(dataset=dataset, arch=arch, objective=objective, role=role, D=row["D"], **estimate)
         scales.append(item)
         groups[arch, objective].append(dict(item, cluster_counts=row["cluster_counts"]))
-    fits, blind = [], []
+    fits, blind, continuous = [], [], []
     for (arch, objective), items in groups.items():
+        # Scale-only laws cannot predict absolute losses. Fit the same blind
+        # surfaces as the study analyzer, keeping architecture groups separate.
+        curves = [dict(r, rungs=aggregate_multiseed_rungs(ladders[r["dataset"], arch, objective]))
+                  for r in items if r["n_rungs"]]
+        surfaces = compare_capacity_surfaces(
+            [r for r in curves if r["role"] == "calibration"],
+            [r for r in curves if r["role"] in ("blind", "passive")],
+        )
+        continuous.append(dict(arch=arch, objective=objective, **surfaces))
         calibration = [r for r in items if r["role"] == "calibration" and r["se_ln_p_sat"] is not None]
         passive = [r for r in items if r["role"] == "passive" and r["se_ln_p_sat"] is not None]
         for form in ("hill", "logarithmic", "passive"):
@@ -114,14 +122,20 @@ def _analyze_legacy(receipts, *, bootstrap_draws, min_rungs):
                         status=fit["status"],
                         P_hat=p,
                         P_sat=measured,
+                        observed_ladder={k: item[k] for k in (
+                            "P_total", "L_H_cal_hat", "r2", "rmse", "mae", "turning_bracket",
+                            "P_opt_low", "P_opt_high", "P_star_low", "P_star_high",
+                        )},
                         bracket=bracket,
                         log_error=math.log(p / measured) if p and measured else None,
                     )
                 )
-    return dict(saturation=scales, fits=fits, blind=blind, random_pools=random_pools)
+    return dict(saturation=scales, fits=fits, blind=blind, continuous=continuous, random_pools=random_pools)
 
 
 def load_truth(path, *, master_seed=None):
+    from src.infosd.synthetic_pool.hamiltonian import DOMAIN_PRIOR_BITS
+
     doc = read_sealed_json(path)
     if master_seed is not None and doc["master_seed"] != master_seed:
         raise ValueError("Synthetic demand seed mismatch")
@@ -129,6 +143,8 @@ def load_truth(path, *, master_seed=None):
     for row in doc["cells"]:
         key = row["alpha"], row["M"], row["n"]
         seed = row.get("seed_idx", 0)
+        if row.get("archetype_prior_bits") != DOMAIN_PRIOR_BITS:
+            raise ValueError("Incompatible synthetic archetype. Regenerate analytical demand.")
         if seed in groups[key] or row["source"] != "synthetic_domain":
             raise ValueError("Invalid or duplicate analytical cell")
         groups[key][seed] = row
@@ -167,7 +183,8 @@ def ladder_metadata(rows, cell, base_seed):
         if "M" in cell and counts != {str(cell["n"]): cell["M"]}:
             raise ValueError(f"Unexpected grid geometry for {cell['name']}")
         budget = cell.get("budget", cell["M"] * cell["n"] * 256 if "alpha" in cell else r["D"])
-        if r["D"] != budget or ("cap" in cell and max(depth) > cell["cap"]):
+        cap = cell.get("cap", cell.get("prune_cap"))
+        if r["D"] != budget or (cap and max(depth) > cap):
             raise ValueError(f"Unexpected budget or cap for {cell['name']}")
     indices = sorted(seeds)
     return dict(D=mean(seeds[i][1] for i in indices), cluster_counts=seeds[indices[0]][2],
@@ -192,19 +209,38 @@ def study_fits(items, config):
                 continuous=compare_capacity_surfaces(calibration, blind))
 
 
-def matched_residue_contrast(items):
-    full = items.get("blind_natural_16x")
-    capped = items.get("blind_natural_16x_capped64")
-    if not full or not capped:
-        return None
-    baseline = {r["P_total"]: r for r in full["rungs"]}
-    matches = []
-    for row in capped["rungs"]:
-        other = baseline.get(row["P_total"])
-        if other and row["seeds"] == other["seeds"]:
-            matches.append(dict(P_total=row["P_total"], seeds=row["seeds"],
-                                L_H_cal_capped_minus_full=row["L_H_cal"] - other["L_H_cal"]))
-    return dict(D=full["D"], P_sat_full=full["P_sat"], P_sat_capped=capped["P_sat"], matched_rungs=matches)
+def blind_contrasts(items):
+    """Compare only matching measurements and audit pruning against the parent per seed."""
+    contrasts = {}
+    for name, control in items.items():
+        if "cap" not in control and "pruned_from" not in control:
+            continue
+        source = control.get("pruned_from", f"blind_natural_{control['multiplier']}x")
+        full = items.get(source)
+        if not full:
+            continue
+        if "pruned_from" in control:
+            parent = dict(zip(full["seed_indices"], full["cluster_counts_by_seed"], strict=True))
+            for idx, counts in zip(control["seed_indices"], control["cluster_counts_by_seed"], strict=True):
+                if idx not in parent:
+                    continue
+                expected = defaultdict(int)
+                for n, freq in parent[idx].items():
+                    expected[str(min(int(n), control["prune_cap"]))] += freq
+                removed = any(int(n) > control["prune_cap"] for n in parent[idx])
+                before, after = full["D_by_seed"][idx], control["D_by_seed"][idx]
+                if counts != expected or (after >= before if removed else after != before):
+                    raise ValueError(f"Inconsistent pruning for {name}, seed {idx}")
+        baseline = {r["P_total"]: r for r in full["rungs"]}
+        matches = []
+        for row in control["rungs"]:
+            other = baseline.get(row["P_total"])
+            if other and row["seeds"] == other["seeds"]:
+                matches.append(dict(P_total=row["P_total"], seeds=row["seeds"],
+                                    L_H_cal_capped_minus_full=row["L_H_cal"] - other["L_H_cal"]))
+        contrasts[name] = dict(source=source, D_full=full["D"], D_control=control["D"],
+                               P_sat_full=full["P_sat"], P_sat_capped=control["P_sat"], matched_rungs=matches)
+    return contrasts
 
 
 def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs=8):
@@ -226,7 +262,6 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
         rungs = aggregate_multiseed_rungs(rows)
         estimate = estimate_saturation_scale(rungs, bootstrap_draws=bootstrap_draws, min_rungs=min_rungs)
         items[name] = dict(dataset=name, arch=config["arch"], objective=config["objective"],
-                           optimal_intervals=optimal_intervals(rungs),
                            **{k: v for k, v in cell.items() if k != "name"}, **metadata, **estimate,
                            rungs=[{k: r[k] for k in ("rung", "P_total", "L_H_cal", "SE_3", "SEM", "n_seeds", "seeds")
                                    if k in r} for r in rungs])
@@ -241,7 +276,7 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
         benchmark=config["benchmark"], saturation=list(items.values()), fits=fits,
         missing_ladders=sorted(specs.keys() - ladders.keys()), n_receipts=sum(map(len, ladders.values())),
         unstageable_cells=unstageable,
-        blind_contrast=matched_residue_contrast(items),
+        blind_contrasts=blind_contrasts(items),
         mdl_tracking=evaluate_synthetic_mdl_tracking(synthetic, average_truth(truth or {}, synthetic)),
     )
 

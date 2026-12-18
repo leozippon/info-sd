@@ -89,6 +89,8 @@ def test_saturation_and_regret(tmp_path):
     summary = analyze(receipts, bootstrap_draws=25)
     scored = [r for r in summary["blind"] if r["saturation_form"] == "logarithmic"]
     assert len(scored) == 3 and all(r["P_hat"] > 0 and r["bracket"] for r in scored)
+    assert all(r["observed_ladder"]["r2"] > 0.99 for r in scored)
+    assert set(summary["continuous"][0]) >= {"clustered_hill", "token_1d"}
     write_summaries(summary, tmp_path)
     assert valid_receipt(tmp_path / "summary.json") and valid_receipt(tmp_path / "saturation.csv")
 

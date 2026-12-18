@@ -72,6 +72,11 @@
       32,
       64,
       128
+    ],
+    "controls": [
+      {"multiplier": 16, "cap": 16},
+      {"multiplier": 16, "cap": 64},
+      {"pruned_from": "blind_natural_32x", "prune_cap": 64}
     ]
   }
 }
