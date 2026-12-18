@@ -1,4 +1,4 @@
-"""Estimate dataset saturation scales and test clustered predictions on blind ladders."""
+"""Fit whole-curve capacity surfaces, score blind ladders and estimate dataset saturation scales."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from src.infosd.capacity_scaling.scaling_law import (
     aggregate_multiseed_rungs,
     compare_capacity_surfaces,
+    compare_demand_capacity_surfaces,
     cluster_histogram,
     estimate_saturation_scale,
     evaluate_regret_bracket,
@@ -26,7 +27,15 @@ from src.infosd.capacity_scaling.scaling_law import (
     evaluate_synthetic_mdl_tracking,
     predict_blind_p_sat,
 )
-from src.infosd.capacity_scaling.study import TRUTH, UNSTAGEABLE, load_config, read_sealed_json, staged_cells, study_cells
+from src.infosd.capacity_scaling.study import (
+    INDEX,
+    TRUTH,
+    UNSTAGEABLE,
+    load_config,
+    read_sealed_json,
+    staged_cells,
+    study_cells,
+)
 from src.infosd.capacity_scaling.trainer import valid_receipt
 from src.infosd.core.io import sha256_file, write_json_with_sha256
 
@@ -152,6 +161,7 @@ def load_truth(path, *, master_seed=None):
 
 
 def average_truth(groups, measurements):
+    """Average analytical demand over the seeds each measured cell used, saturated or not."""
     truth = {}
     for item in measurements:
         key = item["alpha"], item["M"], item["n"]
@@ -166,6 +176,57 @@ def average_truth(groups, measurements):
                 for field in ("K_reuse_true_bits", "K_cluster_true_bits", "delta_h_reuse_star")
             })
     return truth
+
+
+def demand_surfaces(items, truth, alphas):
+    """Fit the analytical-demand surface to every rung of every cell, then to each alpha alone."""
+    records = []
+    for item in items:
+        cell = truth.get((item["alpha"], item["M"], item["n"]))
+        if cell and item["rungs"]:
+            prior = cell["distinct_motif_tables"] * cell["archetype_prior_bits"]
+            records.append(dict(item, K_cluster_true_bits=cell["K_cluster_true_bits"],
+                                saturation_true=cell["K_cluster_true_bits"] / prior))
+    if not records:
+        return None
+    return dict(**compare_demand_capacity_surfaces(records), by_alpha={
+        str(alpha): compare_demand_capacity_surfaces([r for r in records if r["alpha"] == alpha]) for alpha in alphas
+    })
+
+
+def surface_tables(fits, demand):
+    """Flatten the primary whole-curve surface fits and blind predictions into tables."""
+    surfaces, predictions = [], []
+    scopes = {"all": fits} if "continuous" in fits else fits
+    for scope, group in scopes.items():
+        for form, fit in group["continuous"].items():
+            common = dict(scope=scope, form=form, n_datasets=len(fit.get("datasets", ())), n_rungs=fit.get("n_rungs"))
+            kinds = [kind for kind in ("collapse", "joint") if kind in fit]
+            for kind in kinds:
+                report = fit[kind]
+                row = dict(common, fit=kind, status=report["status"],
+                           **{k: report.get(k) for k in ("r2", "rmse", "mae", "pinned", "params")})
+                if kind == "joint":
+                    row.update({"blind_" + k.removeprefix("blind_"): v for k, v in fit.get("metrics", {}).items()})
+                surfaces.append(row)
+            if not kinds:
+                surfaces.append(dict(common, fit=None, status=fit["status"]))
+            predictions.extend(dict(scope=scope, form=form, **target) for target in fit.get("blind", ()))
+    demand_scopes = {"all": demand, **demand["by_alpha"]} if demand else {}
+    for scope, group in demand_scopes.items():
+        for form in ("free", "linear"):
+            fit = group[form]
+            common = dict(scope=scope, form=f"true_demand_{form}", n_datasets=len(fit["datasets"]),
+                          n_rungs=fit.get("n_rungs"))
+            kinds = [kind for kind in ("collapse", "joint") if kind in fit]
+            for kind in kinds:
+                report = fit[kind]
+                surfaces.append(dict(common, fit=kind, status=report["status"], **{
+                    k: report.get(k) for k in ("r2", "rmse", "mae", "pinned", "params", "uncertainty")
+                }, eta_test=group["eta_test"].get(kind) if form == "free" else None))
+            if not kinds:
+                surfaces.append(dict(common, fit=None, status=fit["status"]))
+    return surfaces, predictions
 
 
 def ladder_metadata(rows, cell, base_seed):
@@ -263,27 +324,39 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
         estimate = estimate_saturation_scale(rungs, bootstrap_draws=bootstrap_draws, min_rungs=min_rungs)
         items[name] = dict(dataset=name, arch=config["arch"], objective=config["objective"],
                            **{k: v for k, v in cell.items() if k != "name"}, **metadata, **estimate,
-                           rungs=[{k: r[k] for k in ("rung", "P_total", "L_H_cal", "SE_3", "SEM", "n_seeds", "seeds")
-                                   if k in r} for r in rungs])
+                           rungs=[{k: r[k] for k in ("rung", "P_total", "L_H_cal", "L_F_cal", "L_T", "SE_3", "SEM",
+                                                     "n_seeds", "seeds") if k in r} for r in rungs])
     alpha_values = config.get("alphas", [])
     if alpha_values:
         fits = {str(alpha): study_fits([r for r in items.values() if r["alpha"] == alpha], config)
                 for alpha in alpha_values}
     else:
         fits = study_fits(list(items.values()), config)
-    synthetic = [r for r in items.values() if "alpha" in r and r["status"] == "ok"]
+    # Whole-curve demand fitting needs no saturation estimate, so every cell keeps its truth.
+    synthetic = [r for r in items.values() if "alpha" in r]
+    cell_truth = average_truth(truth or {}, synthetic)
+    demand = demand_surfaces(synthetic, cell_truth, alpha_values)
+    surfaces, predictions = surface_tables(fits, demand)
     return dict(
-        benchmark=config["benchmark"], saturation=list(items.values()), fits=fits,
+        benchmark=config["benchmark"], surface_fits=surfaces, blind_predictions=predictions,
+        demand_surface=demand, saturation=list(items.values()), fits=fits,
         missing_ladders=sorted(specs.keys() - ladders.keys()), n_receipts=sum(map(len, ladders.values())),
         unstageable_cells=unstageable,
         blind_contrasts=blind_contrasts(items),
-        mdl_tracking=evaluate_synthetic_mdl_tracking(synthetic, average_truth(truth or {}, synthetic)),
+        mdl_tracking=evaluate_synthetic_mdl_tracking(synthetic, cell_truth),
     )
 
 
+PRIMARY_TABLES = ("surface_fits", "blind_predictions")
+
+
 def write_summaries(summary, output_dir):
+    """Write the full summary, a CSV per table and a sealed JSON per primary whole-curve table."""
     root = Path(output_dir)
     write_json_with_sha256(root / "summary.json", summary)
+    for name in PRIMARY_TABLES:
+        if name in summary:
+            write_json_with_sha256(root / f"{name}.json", dict(table=name, rows=summary[name]))
     for name, rows in summary.items():
         if not rows or not isinstance(rows, list) or not isinstance(rows[0], dict):
             continue
@@ -302,11 +375,11 @@ def write_summaries(summary, output_dir):
 
 
 def _is_companion(doc):
-    """Recognize task manifests and analyzer summaries stored beside run receipts."""
+    """Recognize task manifests, analyzer summaries and their tables stored beside run receipts."""
     return (
         isinstance(doc, dict)
         and "config" not in doc
-        and ({"wave", "tasks"} <= doc.keys() or {"saturation", "fits"} <= doc.keys())
+        and any(keys <= doc.keys() for keys in ({"wave", "tasks"}, {"saturation", "fits"}, {"table", "rows"}))
     )
 
 
@@ -321,6 +394,8 @@ def load_receipts(sources):
                 p
                 for p in source.rglob("*.json")
                 if not any(part.startswith(".") for part in p.relative_to(source).parts)
+                # The staged dataset inventory is synced beside receipts without a checksum.
+                and p.name != INDEX
             )
         for path in paths:
             valid = valid_receipt(path)
@@ -344,7 +419,7 @@ def main():
     parser.add_argument("--data-root", type=Path)
     parser.add_argument("--true-demand", type=Path)
     parser.add_argument("--receipts", nargs="+", type=Path)
-    parser.add_argument("--output-dir", type=Path, help="directory for summary.json and per-table CSV files")
+    parser.add_argument("--output-dir", type=Path, help="directory for summary.json and per-table CSV/JSON files")
     parser.add_argument("--output-json", "--output", dest="output_json", type=Path, help="summary JSON file")
     parser.add_argument("--bootstrap-draws", type=int, default=400)
     parser.add_argument("--min-rungs", type=int, default=8)

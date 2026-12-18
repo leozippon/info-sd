@@ -20,6 +20,7 @@ Computes exact block-tree equilibrium marginals and exact analytical entropies i
 
 from __future__ import annotations
 
+import concurrent.futures
 import functools
 import itertools
 import math
@@ -28,7 +29,7 @@ from pathlib import Path
 import hashlib
 
 import numpy as np
-from scipy.special import erf
+from scipy.special import erf, gammaln
 import torch
 
 from ..closed_loop.demand_fit import fit_inter_cluster_power_law, fit_separated_cluster_power_law
@@ -1225,10 +1226,266 @@ def domain_identification(solver, m, *, draws=16, visible=54):
     )
 
 
-def _discrete_curve(states, gain, draws):
-    """Repository discrete MI interpolation anchored at I(1) and H(prior)."""
-    rate = -math.log((2 ** (-gain) - 1 / states) / (1 - 1 / states))
-    return _discrete_bayes_mi_and_slope(draws * rate, math.log2(states))[0]
+@functools.lru_cache(maxsize=None)
+def _categorical_information_curve(states, beta):
+    """Exact ``I(a*; D_1:t)`` in bits for ``t = 0..T`` draws of a K-state favored-symbol channel.
+
+    With a uniform favorite ``a*`` the marginal likelihood is ``P_K(D_1:t) = q^t (1/K) sum_a exp(beta c_a)``,
+    so ``I(t) = log2 K - E[log2(1 + sum_{a != a*} exp(beta (c_a - c_a*)))]``. The expectation is summed
+    exactly: the ``m`` off-favorite draws are ``Binomial(t, (K-1) q)`` and fall uniformly on ``K-1``
+    symbols, so their counts form a partition of ``m`` into at most ``K-1`` parts. ``T`` is the first
+    depth whose Bhattacharyya residual bound is below ``1e-12`` bits, after which the curve is flat.
+    """
+    off = (states - 1) / (math.exp(beta) + states - 1)
+    horizon = math.ceil(math.log(1e-12 / (states - 1)) / math.log(_channel(beta, states)[1]))
+    log_factorial = gammaln(np.arange(1, max(horizon, states) + 2))
+    # Binomial log-probability of m off-favorite draws among t = m + favored. Cells below 1e-20
+    # change no curve value by more than float64 rounding and are skipped.
+    m, favored = np.indices((horizon + 1, horizon + 1))
+    t = np.minimum(m + favored, horizon)
+    log_binomial = log_factorial[t] - log_factorial[m] - log_factorial[favored]
+    log_binomial += m * math.log(off) + favored * math.log1p(-off)
+    live = (m + favored <= horizon) & (log_binomial > -46)
+    largest = np.flatnonzero(live.any(axis=1)).max()
+    # Compact integers and per-depth blocks keep every temporary small.
+    parts = np.arange(largest + 1, dtype=np.int16)[:, None]
+    for _ in range(states - 2):
+        cap = np.minimum(parts[:, -1], largest - parts.sum(axis=1))
+        following = np.arange(cap.sum() + len(cap)) - np.repeat(np.cumsum(cap + 1) - cap - 1, cap + 1)
+        parts = np.column_stack((np.repeat(parts, cap + 1, axis=0), following.astype(np.int16)))
+    m = parts.sum(axis=1)
+    order = np.argsort(m, kind="stable")
+    parts, m = parts[order], m[order]
+    # Sequences per partition given m: arrangements of the draws times assignments of parts to symbols.
+    log_ways = log_factorial[m] + log_factorial[states - 1] - m * math.log(states - 1) - log_factorial[parts[:, 0]]
+    log_rivals = beta * parts[:, 0]
+    run = np.zeros_like(m)
+    for column in range(1, states - 1):
+        run = (run + 1) * (parts[:, column] == parts[:, column - 1])
+        log_ways -= log_factorial[parts[:, column]] + np.log(run + 1)
+        log_rivals = np.logaddexp(log_rivals, beta * parts[:, column])
+    start = np.searchsorted(m, np.arange(largest + 2))
+    residual = np.zeros(horizon + 1)
+    for off_draws in range(largest + 1):
+        rows = slice(start[off_draws], start[off_draws + 1])
+        favored = np.flatnonzero(live[off_draws])
+        weight = np.exp(log_ways[rows, None] + log_binomial[off_draws, favored])
+        residual[off_draws + favored] += (weight * np.logaddexp(0, log_rivals[rows, None] - beta * favored)).sum(axis=0)
+    info = math.log2(states) - residual / LN2
+    info[0] = 0  # exact: no draws, no information
+    return info
+
+
+@functools.lru_cache(maxsize=2)
+def _gray_code_flips(bits):
+    """Column flipped at each Gray-code step and whether the flip adds it to the subset."""
+    step = np.arange(1, 1 << bits)
+    column = np.log2(step & -step).astype(np.int64)
+    return column.tolist(), ((step ^ step >> 1) >> column & 1).astype(bool).tolist()
+
+
+def ryser_permanent(matrices):
+    """Exact permanents of square matrices ``[B, n, n]`` by Ryser's formula in Gray-code order.
+
+    The Nijenhuis-Wilf form ``perm(A) = 2 (-1)^(n-1) sum_S (-1)^|S| prod_i (x_i + sum_{j in S} a_ij)``
+    with ``x_i = a_in - sum_j a_ij / 2`` visits the ``2^(n-1)`` subsets of the first ``n-1`` columns.
+    Each step changes one column, so the row sums update in ``O(n)`` per matrix.
+    """
+    columns = np.ascontiguousarray(np.asarray(matrices, dtype=np.float64).transpose(2, 1, 0))
+    n = len(columns)
+    row_sums = columns[-1] - columns.sum(axis=0) / 2
+    total = np.multiply.reduce(row_sums, axis=0)
+    term = np.empty_like(total)
+    for step, (column, added) in enumerate(zip(*_gray_code_flips(n - 1)), start=1):
+        (np.add if added else np.subtract)(row_sums, columns[column], out=row_sums)
+        np.multiply.reduce(row_sums, axis=0, out=term)
+        (np.subtract if step & 1 else np.add)(total, term, out=total)
+    return (2 if n & 1 else -2) * total
+
+
+# Draw counts at which the bijection curves are estimated: every draw while the marginal gain is
+# material, then dyadic steps up to complete saturation.
+BIJECTION_DRAW_GRID = (*range(129), *range(136, 257, 8), *range(288, 513, 32))
+BIJECTION_PRIOR_BITS = math.log2(math.factorial(VOCAB_AA))
+
+
+def _bijection_information_chunk(task):
+    """Per-trajectory posterior terms of one deterministic block of Monte Carlo trajectories.
+
+    Returns ``log2 P(pi* | D_1:t)`` of the active pair, the choice penalty ``log2(1 + rho_t)`` with
+    ``rho_t = perm(exp(beta C^(1))) / perm(exp(beta C^(0)))`` for an independent uniform inactive pair,
+    and the favored-draw count used as a control variate, each of shape ``[size, len(grid)]``.
+    """
+    beta, grid, seed, chunk, size = task
+    grid = np.asarray(grid)
+    rng = np.random.default_rng([seed, chunk])
+    p = 1 / (1 + (VOCAB_AA - 1) * math.exp(-beta))
+    shape = (size, grid[-1])
+    left = rng.integers(VOCAB_AA, size=(2, *shape))
+    # By symmetry the true bijection is the identity. The inactive pair is uniform.
+    planted = (left[0] + np.where(rng.random(shape) < p, 0, rng.integers(1, VOCAB_AA, size=shape))) % VOCAB_AA
+    cells = left * VOCAB_AA + np.stack((planted, rng.integers(VOCAB_AA, size=shape)))
+    seen = np.zeros((2, size, grid[-1] + 1, VOCAB_AA * VOCAB_AA), dtype=np.int16)
+    np.put_along_axis(seen[:, :, 1:], cells[..., None], 1, axis=-1)
+    counts = seen.cumsum(axis=2, dtype=np.int16)[:, :, grid].reshape(2, -1, VOCAB_AA, VOCAB_AA).astype(np.float64)
+    favored = np.trace(counts[0], axis1=1, axis2=2)
+    # Scale rows by their largest entry so every Ryser term stays within float64 range.
+    peak = counts.max(axis=-1, keepdims=True)
+    scaled = np.exp(beta * (counts - peak))
+    log_scale = beta * peak.sum(axis=(-1, -2))
+    # perm(A) <= prod_i sum_j a_ij and perm(exp(beta C^(0))) >= exp(beta tr C^(0)) bound rho from above.
+    # An inactive permanent whose bound is below 2^-44 changes the penalty by under 1e-13 bits.
+    bound = log_scale[1] + np.log(scaled[1].sum(axis=-1)).sum(axis=-1) - beta * favored
+    needed = bound > -44 * LN2
+    log_perm = np.log(ryser_permanent(np.concatenate((scaled[0], scaled[1][needed]))))
+    active = log_scale[0] + log_perm[:len(favored)]
+    penalty = np.zeros_like(active)
+    penalty[needed] = np.logaddexp(0, log_scale[1][needed] + log_perm[len(favored):] - active[needed])
+    posterior = np.minimum(0, beta * favored - active)
+    return tuple(x.reshape(size, -1) / y for x, y in ((posterior, LN2), (penalty, LN2), (favored, 1)))
+
+
+def _calibrate_information_curve(draws, info, first_gain, prior_bits):
+    """Project a Monte Carlo curve onto the exact shape of ``I(theta; D_1:t)`` for i.i.d. draws.
+
+    Fix ``I(0) = 0`` and ``I(1) = first_gain``, snap an end already within ``1e-6`` bits of the prior
+    to ``prior_bits``, then make the per-draw increments non-increasing by weighted
+    pool-adjacent-violators and clip them to ``[0, first_gain]``.
+    """
+    width = np.diff(draws).astype(np.float64)
+    anchored = np.array(info, dtype=np.float64)
+    anchored[[0, 1]] = 0, first_gain
+    if prior_bits - anchored[-1] < 1e-6:
+        anchored[-1] = prior_bits
+    blocks = []
+    for slope, weight in zip(np.diff(anchored) / width, width):
+        blocks.append([slope, weight, 1])
+        while len(blocks) > 1 and blocks[-1][0] > blocks[-2][0]:
+            slope, weight, size = blocks.pop()
+            last = blocks[-1]
+            last[0] = (last[0] * last[1] + slope * weight) / (last[1] + weight)
+            last[1] += weight
+            last[2] += size
+    slopes = np.clip(np.repeat([b[0] for b in blocks], [b[2] for b in blocks]), 0, first_gain)
+    return np.concatenate(([0], np.cumsum(slopes * width)))
+
+
+def estimate_bijection_information_curves(beta, *, draws=BIJECTION_DRAW_GRID, n_mc=2048, seed=20261218,
+                                          chunk_size=16, workers=None):
+    """Bayesian information curves of a ``20 x 20`` bijection contact at the given draw counts.
+
+    For ``pi ~ Unif(S_20)`` and count matrix ``C`` after ``t`` draws,
+    ``P_fixed(D_1:t) = (q/20)^t perm(exp(beta C)) / 20!``, so the excess Bayes redundancy over the
+    oracle is ``I_fixed(t) = E[-log2 P_fixed] - t L_oracle = log2(20!) + E[log2 P(pi* | D_1:t)]``.
+    A choice slot adds one bit selecting the active pair and an inactive uniform pair:
+    ``I_choice(t) = I_fixed(t) + 1 - E[log2(1 + rho_t)]``. Permanents are exact (Ryser); the
+    expectation is a deterministic Monte Carlo mean over ``n_mc`` trajectories that does not depend
+    on ``workers``. The favored-draw count, whose mean ``t p`` is known, is a control variate for
+    the active term and is exact at ``t = 1``. ``draws`` must start ``0, 1``. Returns calibrated
+    ``(I_fixed, I_choice)`` in bits.
+    """
+    tasks = [(beta, draws, seed, chunk, chunk_size) for chunk in range(-(-n_mc // chunk_size))]
+    if workers == 1:
+        parts = [_bijection_information_chunk(task) for task in tasks]
+    else:
+        with concurrent.futures.ProcessPoolExecutor(workers) as pool:
+            parts = list(pool.map(_bijection_information_chunk, tasks))
+    posterior, penalty, favored = (np.concatenate(x) for x in zip(*parts))
+    centered = favored - favored.mean(axis=0)
+    variance = (centered**2).mean(axis=0)
+    slope = np.divide((centered * posterior).mean(axis=0), variance, out=np.zeros_like(variance), where=variance > 0)
+    p = 1 / (1 + (VOCAB_AA - 1) * math.exp(-beta))
+    fixed = BIJECTION_PRIOR_BITS + posterior.mean(axis=0) - slope * (favored.mean(axis=0) - p * np.array(draws))
+    gain = _channel(beta, VOCAB_AA)[0]
+    return (
+        _calibrate_information_curve(draws, fixed, gain, BIJECTION_PRIOR_BITS),
+        _calibrate_information_curve(draws, fixed + 1 - penalty.mean(axis=0), gain, BIJECTION_PRIOR_BITS + 1),
+    )
+
+
+# Calibrated ``(I_fixed, I_choice)`` in bits on ``BIJECTION_DRAW_GRID`` for the canonical contact strength.
+# Reproduce with ``estimate_bijection_information_curves(4.0, n_mc=16384)``. The Monte Carlo standard
+# error before the isotonic projection is at most 0.04 bits per contact, largest near 28 draws.
+BIJECTION_CANONICAL_BETA = 4.0
+BIJECTION_CANONICAL_CURVES = ((
+    0.0, 2.401333769911071, 4.712766960251904, 6.9526689176890715, 9.09700354725927,
+    11.168696559193348, 13.167812372364505, 15.113175480067929, 16.99089749548497, 18.78843802344083,
+    20.54207124120458, 22.23545525941764, 23.87058272725213, 25.414815938101025, 26.912507500798245,
+    28.356978462410147, 29.74567759679812, 31.083545733871624, 32.3659678076234, 33.59865307771098,
+    34.787995814251275, 35.960028666318244, 37.06401341664213, 38.1473869588443, 39.18858296076889,
+    40.16160842062194, 41.110829871131685, 42.02261497360001, 42.917964606766176, 43.764831016579876,
+    44.5785171776815, 45.33902007290797, 46.09845205836501, 46.80922700391722, 47.470562866732706,
+    48.11673868176756, 48.75737409490504, 49.3685591961054, 49.9403993585882, 50.498643212249405,
+    51.0344306115103, 51.53278063318344, 52.01528996079729, 52.47496037731185, 52.919406373552164,
+    53.31982253774005, 53.71734885584327, 54.09917191825762, 54.46867516160668, 54.81731477318465,
+    55.154826341510294, 55.45899087511903, 55.751567976882335, 56.03394289631529, 56.29957824374321,
+    56.56426582623887, 56.81115680700441, 57.0337995559227, 57.25644230484099, 57.46391923129379,
+    57.65838501241171, 57.83750835414606, 58.011461873867454, 58.183431114307744, 58.3453951262024,
+    58.49963454345088, 58.65387396069936, 58.78700946977771, 58.91809718809497, 59.031175940875954,
+    59.142863695836496, 59.25455145079704, 59.353331070785416, 59.451573603148745, 59.54290970117819,
+    59.625008143199224, 59.703207523381195, 59.781406903563166, 59.854516373287346, 59.927625843011526,
+    59.9909104517658, 60.05419506052007, 60.11440121468342, 60.17452933660648, 60.226032681657685,
+    60.27416158152577, 60.31953599050266, 60.36082788180365, 60.39793693626869, 60.43504599073374,
+    60.47215504519879, 60.50926409966384, 60.541310054157805, 60.571815782938806, 60.60232151171981,
+    60.63282724050081, 60.65836956042921, 60.68103925284651, 60.70370894526381, 60.72329386453541,
+    60.742878783807, 60.76214271024804, 60.781406636689084, 60.79725045070455, 60.81309426472002,
+    60.82893807873549, 60.84349422009821, 60.858050361460926, 60.87112184220858, 60.884193322956236,
+    60.89593070497715, 60.90766808699806, 60.91866034819386, 60.928271996471494, 60.93771642993274,
+    60.94597370302789, 60.954230976123036, 60.96248824921818, 60.97074552231333, 60.976604022016744,
+    60.98145033412653, 60.98629664623631, 60.991142958346096, 60.99598927045588, 61.000835582565664,
+    61.00509508069335, 61.00935457882104, 61.01361407694873, 61.01781461877747, 61.04013882781761,
+    61.05565310833357, 61.06537815430481, 61.069433934197214, 61.07336791683453, 61.07480285879876,
+    61.076237800762996, 61.076610265461575, 61.07681654963423, 61.077022833806886, 61.077167207944434,
+    61.07719777068151, 61.07722833341858, 61.077258896155655, 61.07728945889273, 61.0773200216298,
+    61.077383887575614, 61.077383920322625, 61.07738392089547, 61.077383920905994, 61.07738392090621,
+    61.07738392090622, 61.07738392090623, 61.077383920906236,
+), (
+    0.0, 2.401333769911071, 4.745860347045016, 7.048361623509377, 9.27615864880691,
+    11.438177111266869, 13.52879982644585, 15.570289680575604, 17.53321241139125, 19.41108994041466,
+    21.2373811832969, 22.99098696611853, 24.67978298793746, 26.268864576025738, 27.803282797120872,
+    29.273842701722142, 30.68459770013282, 32.0397482334905, 33.33484792900709, 34.57416984277336,
+    35.77100478700266, 36.94652020441781, 38.05441196996219, 39.13998674356679, 40.1839541480407,
+    41.158034657031834, 42.108415263383655, 43.020427267269575, 43.916456704514616, 44.763865445275876,
+    45.57787233666707, 46.33873136824793, 47.098208934076645, 47.80899242927205, 48.470236863203255,
+    49.11625564362936, 49.75695137049622, 50.36782263399695, 50.939781406004855, 51.4980306118645,
+    52.034069902526106, 52.53255468718756, 53.01507250418971, 53.474912308480036, 53.91939540269945,
+    54.31982187265159, 54.71734882573608, 55.09917191761907, 55.46867516157961, 55.817314773183696,
+    56.15482634150985, 56.458990875118815, 56.75156797688231, 57.033942896315274, 57.29957824374321,
+    57.56426582623887, 57.81115680700441, 58.0337995559227, 58.25644230484099, 58.46391923129379,
+    58.65838501241171, 58.83750835414606, 59.011461873867454, 59.183431114307744, 59.3453951262024,
+    59.49963454345088, 59.65387396069936, 59.78700946977771, 59.91809718809497, 60.031175940875954,
+    60.142863695836496, 60.25455145079704, 60.353331070785416, 60.451573603148745, 60.54290970117819,
+    60.625008143199224, 60.703207523381195, 60.781406903563166, 60.854516373287346, 60.927625843011526,
+    60.9909104517658, 61.05419506052007, 61.11440121468342, 61.17452933660648, 61.226032681657685,
+    61.27416158152577, 61.31953599050266, 61.36082788180365, 61.39793693626869, 61.43504599073374,
+    61.47215504519879, 61.50926409966384, 61.541310054157805, 61.571815782938806, 61.60232151171981,
+    61.63282724050081, 61.65836956042921, 61.68103925284651, 61.70370894526381, 61.72329386453541,
+    61.742878783807, 61.76214271024804, 61.781406636689084, 61.79725045070455, 61.81309426472002,
+    61.82893807873549, 61.84349422009821, 61.858050361460926, 61.87112184220858, 61.884193322956236,
+    61.89593070497715, 61.90766808699806, 61.91866034819386, 61.928271996471494, 61.93771642993274,
+    61.94597370302789, 61.954230976123036, 61.96248824921818, 61.97074552231333, 61.976604022016744,
+    61.98145033412653, 61.98629664623631, 61.991142958346096, 61.99598927045588, 62.000835582565664,
+    62.00509508069335, 62.00935457882104, 62.01361407694873, 62.01781461877747, 62.04013882781761,
+    62.05565310833357, 62.06537815430481, 62.069433934197214, 62.07336791683453, 62.07480285879876,
+    62.076237800762996, 62.076610265461575, 62.07681654963423, 62.077022833806886, 62.077167207944434,
+    62.07719777068151, 62.07722833341858, 62.077258896155655, 62.07728945889273, 62.0773200216298,
+    62.077383887575614, 62.077383920322625, 62.07738392089547, 62.077383920905994, 62.07738392090621,
+    62.07738392090622, 62.07738392090623, 62.077383920906236,
+))
+
+
+@functools.lru_cache(maxsize=None)
+def _bijection_information_curves(beta):
+    """``(I_fixed, I_choice)`` in bits at every integer draw count up to saturation at 512 draws."""
+    curves = BIJECTION_CANONICAL_CURVES if beta == BIJECTION_CANONICAL_BETA else estimate_bijection_information_curves(beta)
+    draws = np.arange(BIJECTION_DRAW_GRID[-1] + 1)
+    return tuple(np.interp(draws, BIJECTION_DRAW_GRID, curve) for curve in curves)
+
+
+def _saturated_sum(*curves):
+    """Add information curves of different horizons, each flat beyond its last draw."""
+    length = max(map(len, curves)) + 1
+    return sum(np.pad(curve, (0, length - len(curve)), mode="edge") for curve in curves)
 
 
 def _domain_prequential(curve, multiplicities, n, cutoff):
@@ -1258,26 +1515,19 @@ def _contact_residual_bits(cfg, n):
 
 
 def _domain_demand(ham, ms, ns, eps, device):
-    """Discrete ideal predictor plus independent conditional entropy bounds for saturation."""
+    """Exact Bayesian information curves per channel, plus independent entropy bounds for saturation."""
     cfg = ham.config
     solver = ExactBlockTreeSolver(ham, device)
     losses = _domain_losses(ham)
-    global_gain, ag = _channel(cfg.beta_hop1_pair, 5)
-    contact_gain, _ = _channel(cfg.beta_contact, VOCAB_AA)
-    cons_gain, ac = _channel(cfg.beta_cons, VOCAB_AA)
-    max_multiplicity = max(np.bincount(col).max() for col in ham.motif_table_ids[:max(ms)].T)
-    draws = np.arange(max(513, int(max(ns) * max_multiplicity) + 8), dtype=np.float64)
+    ag, ac, aa = (_channel(beta, k)[1] for beta, k in (
+        (cfg.beta_hop1_pair, 5), (cfg.beta_cons, VOCAB_AA), (cfg.beta_anchor, VOCAB_AA)
+    ))
     pairs = len(ham.domain_pairs)
-    anchor_gain, aa = _channel(cfg.beta_anchor, VOCAB_AA)
-    grammar = pairs * _discrete_curve(5, global_gain, draws)
-    grammar += len(DOMAIN_HEADERS) * _discrete_curve(VOCAB_AA, anchor_gain, draws)
-    permutations = math.factorial(VOCAB_AA)
-    contacts = DOMAIN_CHOICE_CONTACTS * _discrete_curve(2 * permutations, contact_gain, draws)
-    contacts += DOMAIN_FIXED_CONTACTS * _discrete_curve(permutations, contact_gain, draws)
-    cluster = contacts + DOMAIN_SIGNATURE_SITES * _discrete_curve(VOCAB_AA, cons_gain, draws)
-    # The constant tail contributes zero excess, even when tables have very different depths.
-    grammar = grammar[:np.searchsorted(grammar, grammar[-1]) + 2]
-    cluster = cluster[:np.searchsorted(cluster, cluster[-1]) + 2]
+    grammar = _saturated_sum(pairs * _categorical_information_curve(5, cfg.beta_hop1_pair),
+                             len(DOMAIN_HEADERS) * _categorical_information_curve(VOCAB_AA, cfg.beta_anchor))
+    fixed, choice = _bijection_information_curves(cfg.beta_contact)
+    cluster = _saturated_sum(DOMAIN_FIXED_CONTACTS * fixed + DOMAIN_CHOICE_CONTACTS * choice,
+                             DOMAIN_SIGNATURE_SITES * _categorical_information_curve(VOCAB_AA, cfg.beta_cons))
     grid, identification = {}, {}
     for m in ms:
         counts = np.concatenate([np.unique(col, return_counts=True)[1] for col in ham.motif_table_ids[:m].T])
@@ -1294,7 +1544,7 @@ def _domain_demand(ham, ms, ns, eps, device):
             cells[f"n{n}"] = dict(
                 M=m, n=n, D_tokens=m * n * SEQ_LEN, distinct_motif_tables=len(counts),
                 archetype_prior_bits=DOMAIN_PRIOR_BITS,
-                demand_model="discrete_information_interpolation",
+                demand_model="exact_bayes_marginal_likelihood",
                 eps_res_cutoff=eps, K_global_true_bits=kg, K_cluster_true_bits=kc, K_reuse_true_bits=kg + kc,
                 global_saturation_lower_bound=max(0, 1 - global_residual / grammar[-1]),
                 contact_saturation_lower_bound=max(0, 1 - contact_residual / DOMAIN_CONTACT_BITS),

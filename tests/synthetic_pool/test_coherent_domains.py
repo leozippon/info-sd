@@ -16,9 +16,11 @@ from src.infosd.synthetic_pool.hamiltonian import (
     domain_assignments,
     unpack_family_contact_maps,
 )
+from src.infosd.synthetic_pool import true_demand
 from src.infosd.synthetic_pool.true_demand import (
     compute_exact_block_tree_marginals,
     compute_synthetic_true_demand,
+    ryser_permanent,
 )
 
 
@@ -130,14 +132,16 @@ def test_domain_ownership_and_exact_solver():
 def test_single_family_masked_cross_entropy_and_identity():
     ham = build_synthetic_hamiltonian(HamiltonianConfig.coherent_domains(1), n_families=1)
     solver = ExactBlockTreeSolver(ham)
-    truth = compute_synthetic_true_demand(ham, m_grid=[1], n_grid=[1, 16, 32, 64, 2048, 4096])
+    depths = [1, 4, 8, 16, 32, 64, 128, 256, 2048, 4096]
+    truth = compute_synthetic_true_demand(ham, m_grid=[1], n_grid=depths)
     assert truth["grid"]["M1"]["n4096"]["K_cluster_true_bits"] == pytest.approx(
         truth["grid"]["M1"]["n2048"]["K_cluster_true_bits"]
     )
     grid = truth["grid"]["M1"]
-    half = grid["n4096"]["K_cluster_true_bits"] / 2
-    assert grid["n1"]["K_cluster_true_bits"] == 0
-    assert grid["n16"]["K_cluster_true_bits"] < half < grid["n32"]["K_cluster_true_bits"]
+    demand = np.array([grid[f"n{n}"]["K_cluster_true_bits"] for n in depths])
+    assert demand[0] == 0 and (np.diff(demand) >= 0).all() and demand[-1] <= 4 * grid["n1"]["archetype_prior_bits"]
+    # Demand rises smoothly with depth. The single-exponential curve multiplied it by 26 from depth 16 to 32.
+    assert (demand[2:8] / demand[1:7]).max() < 3
     assert grid["n64"]["contact_saturation_lower_bound"] > 0.8
     assert len(ham.domain_pairs) == 20
     assert not np.isin(DOMAIN_SIGNATURES, np.r_[ham.domain_pairs.ravel(), ham.contact_edges.ravel()]).any()
@@ -169,3 +173,109 @@ def test_single_family_masked_cross_entropy_and_identity():
         nll = fields[np.arange(256), seq] + np.log(np.exp(-fields).sum(-1))
         loss = (nll.sum() - gain) / seq.size / math.log(2)
         assert loss == pytest.approx(truth["exact_mlm15_vs_ar_bayes"][f"L_{tier}_mlm15_star"], abs=0.003)
+
+
+def test_ryser_permanent_matches_enumeration_and_closed_forms():
+    from itertools import permutations
+
+    rng = np.random.default_rng(7)
+    for n in (1, 2, 5, 6):
+        small = rng.random((3, n, n))
+        expected = [sum(np.prod(a[np.arange(n), list(p)]) for p in permutations(range(n))) for a in small]
+        np.testing.assert_allclose(ryser_permanent(small), expected, rtol=1e-12)
+    blocks = rng.random((4, 5, 5))
+    block_diagonal = np.zeros((20, 20))
+    for i, block in enumerate(blocks):
+        block_diagonal[5 * i:5 * i + 5, 5 * i:5 * i + 5] = block
+    scale = rng.random(20) + 0.5
+    monomial = np.zeros((20, 20))
+    monomial[np.arange(20), rng.permutation(20)] = scale
+    # A one-draw contact count matrix: one entry exp(beta), all others one.
+    one_draw = np.ones((20, 20))
+    one_draw[3, 11] = math.exp(4)
+    result = ryser_permanent(np.stack((np.ones((20, 20)), block_diagonal, monomial, one_draw)))
+    expected = [math.factorial(20), np.prod(ryser_permanent(blocks)), scale.prod(),
+                math.factorial(19) * (math.exp(4) + 19)]
+    np.testing.assert_allclose(result, expected, rtol=1e-9)
+
+
+def test_categorical_information_curve_is_the_exact_bayes_marginal():
+    from itertools import product
+
+    beta, states = 1.9, 3
+    q = 1 / (math.exp(beta) + states - 1)
+    curve = true_demand._categorical_information_curve(states, beta)
+    for t in range(6):
+        info = 0.0
+        for draws in product(range(states), repeat=t):
+            counts = np.bincount(draws, minlength=states)
+            info -= (1 - 2 * q)**counts[0] * q**(t - counts[0]) * math.log2(np.exp(beta * (counts - counts[0])).mean())
+        assert curve[t] == pytest.approx(info, abs=1e-11)
+    for states, beta in ((5, 2.0), (20, 4.2), (20, 6.5)):
+        curve = true_demand._categorical_information_curve(states, beta)
+        steps = np.diff(curve)
+        assert curve[0] == 0 and curve[1] == pytest.approx(true_demand._channel(beta, states)[0], abs=1e-12)
+        assert (steps > -1e-12).all() and (np.diff(steps) < 1e-12).all()
+        assert 0 <= math.log2(states) - curve[-1] < 1e-11
+
+
+def _rival_affinity_sum(beta, draws):
+    """Summed Bhattacharyya affinities of every rival bijection, grouped by number of changed rows."""
+    affinity = true_demand._channel(beta, 20)[1]
+    total = np.zeros(len(draws))
+    previous, derangements = 1, 0
+    for k in range(2, 21):
+        previous, derangements = derangements, (k - 1) * (derangements + previous)
+        total += math.comb(20, k) * derangements * (1 - k * (1 - affinity) / 20)**draws
+    return total
+
+
+def test_bijection_information_curves_are_bounded_smooth_and_reproducible():
+    fixed, choice = true_demand._bijection_information_curves(4.0)
+    gain = true_demand._channel(4.0, 20)[0]
+    prior = math.log2(math.factorial(20))
+    draws = np.arange(len(fixed))
+    assert len(draws) > 512
+    for curve, bits in ((fixed, prior), (choice, prior + 1)):
+        steps = np.diff(curve)
+        assert curve[0] == 0 and curve[1] == pytest.approx(gain, abs=1e-12)
+        assert curve[-1] == pytest.approx(bits, abs=1e-9)
+        assert (steps >= 0).all() and (np.diff(steps) <= 1e-12).all()
+        # The single-exponential curve kept the full gain through 18 draws, then lost 96% of it by 32.
+        assert 0.6 < steps[15] / steps[7] < 0.9 and 0.4 < steps[31] / steps[15] < 0.7
+    assert ((choice >= fixed) & (choice <= fixed + 1)).all()
+    # Coupon-collector bound: rows never drawn keep a uniform bijection onto the unseen symbols.
+    seen = np.zeros((len(draws), 21))
+    seen[0, 0] = 1
+    for t in draws[1:]:
+        seen[t, 1:] = seen[t - 1, 1:] * np.arange(1, 21) / 20 + seen[t - 1, :-1] * (20 - np.arange(20)) / 20
+    hidden = np.array([math.log2(math.factorial(20 - rows)) for rows in range(21)])
+    assert (fixed <= np.minimum(draws * gain, prior - seen @ hidden) + 1e-9).all()
+    # Bhattacharyya bound: E log2(1 + sum of likelihood ratios) <= 2 log2(1 + sum of affinities).
+    assert (fixed >= prior - 2 * np.log2(1 + _rival_affinity_sum(4.0, draws)) - 1e-9).all()
+    # A small live Ryser Monte Carlo run agrees with the stored lookup within its sampling error.
+    grid = (0, 1, 2, 4, 8, 16, 32)
+    live = true_demand.estimate_bijection_information_curves(4.0, draws=grid, n_mc=32, seed=5, chunk_size=32, workers=1)
+    for curve, stored in zip(live, (fixed, choice)):
+        np.testing.assert_allclose(curve[:3], stored[:3], atol=0.2)
+        np.testing.assert_allclose(curve, stored[list(grid)], atol=3)
+
+
+def test_cluster_demand_rises_smoothly_and_sharing_orders_cross_once():
+    # The canonical pool reads the stored lookup instead of running the live estimator.
+    assert HamiltonianConfig.coherent_domains(1).beta_contact == true_demand.BIJECTION_CANONICAL_BETA
+    depths = [1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048]
+    for m in (64, 256):
+        demand = {}
+        for alpha in (0.5, 0.7, 1.0):
+            ham = build_synthetic_hamiltonian(HamiltonianConfig.coherent_domains(alpha), n_families=m)
+            grid = compute_synthetic_true_demand(ham, m_grid=[m], n_grid=depths)["grid"][f"M{m}"]
+            demand[alpha] = np.array([grid[f"n{n}"]["K_cluster_true_bits"] for n in depths])
+            assert (np.diff(demand[alpha]) >= 0).all()
+            assert (demand[alpha][2:] / demand[alpha][1:-1]).max() < 3
+        # Unshared tables seen once carry no reusable demand, so shared pools lead at shallow depth.
+        # Each pair of sharing exponents then crosses once and stays ordered from depth 32.
+        assert demand[1.0][0] == 0 < demand[0.7][0]
+        for low, high in ((0.5, 0.7), (0.5, 1.0), (0.7, 1.0)):
+            ahead = demand[low] > demand[high]
+            assert ahead[0] and not ahead[4:].any() and (np.diff(ahead.astype(int)) <= 0).all()
