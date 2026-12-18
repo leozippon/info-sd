@@ -162,7 +162,7 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
     free = {g: set(range(slots_per_gpu)) for g in devices}
     running = {}
     launched = []
-    failures = set()
+    failures = {}
     complete = set()
     ctx = mp.get_context("spawn")
     stopped = stopped or threading.Event()
@@ -174,8 +174,9 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
             try:
                 process.join()
                 if process.exitcode != 0 or not valid_receipt(path):
-                    failures.add(path)
-                    print(f"Task failed (exitcode={process.exitcode}): {path}", file=sys.stderr, flush=True)
+                    failures[path] = failures.get(path, 0) + 1
+                    print(f"Task failed ({failures[path]}x, exitcode={process.exitcode}): {path}",
+                          file=sys.stderr, flush=True)
                 else:
                     complete.add(path)
             finally:
@@ -187,7 +188,7 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
         active = {path for _, _, _, path in running.values()}
         for task in tasks:
             path = task["output_path"]
-            if path in active or path in complete or path in failures:
+            if path in active or path in complete or failures.get(path, 0) >= 2:
                 continue
             claims = find_slots(free, *resources[path])
             if claims is None:
@@ -232,7 +233,7 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
                 continue
             if running:
                 finish()
-            elif wait_for_peers and max_tasks is None and not failures and any(pending()):
+            elif wait_for_peers and max_tasks is None and any(pending()):
                 stopped.wait(min(5.0, stale_lease_sec / 10))
             else:
                 break
