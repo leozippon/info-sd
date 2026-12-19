@@ -57,11 +57,14 @@ The three-tier likelihood benchmark measures training loss $L_T$, calibrated see
 
 - [docs/foundational-plm-theory.md](docs/foundational-plm-theory.md): Complete InfoSD mathematical formulation, dynamic loss transitions, and empirical reference constants.
 - [docs/downstream-plm-design.md](docs/downstream-plm-design.md): General InfoSD downstream mid-training specialization framework and multi-mutant enzyme optimization track.
-- [Architectural overview and verification workflows](docs/summary.md).
 
 ## Clustered capacity benchmarks
 
-The synthetic, curated CATH/Pfam, and MMseqs natural studies share breadth and depth anchors. They use paired data and training seeds, coarse-to-fine manifests, and adaptive rungs near the measured saturation scale. The joint fleet prioritizes MMseqs and synthetic ladders and their refinements, then runs CATH/Pfam. The MMseqs study includes eight blind sets with whole-cluster draws and capped controls. [Staging, execution and analysis workflow](docs/summary.md#clustered-capacity-scaling)
+The synthetic, curated CATH/Pfam, and MMseqs natural studies share breadth and depth anchors. They use paired data and training seeds, coarse-to-fine manifests, and adaptive rungs near the measured saturation scale. The joint fleet prioritizes MMseqs and synthetic ladders and their refinements, then runs CATH/Pfam. The MMseqs study includes eight blind sets with whole-cluster draws and capped controls.
+
+The synthetic pool has 384-residue chains in eight 48-site domains. Each domain holds two universal header anchors, eight rooted directed conditional stars of one root and four leaves, and six family signature sites. Its analytical demand and Bayes losses are exact and are sealed with the Gate 1 audit by `stage_clustered_benchmarks.py --truth-output`.
+
+Staging runs through `scripts/capacity_scaling/stage_clustered_benchmarks.py` and `stage_mmseqs_natural_benchmark.py`, manifests through `build_scaling_manifest.py`, execution through `run_spot_queue.py` under `scripts/cluster_ops/manage_cuihu_spot_fleet.py`, and whole-curve surface fits through `analyze_capacity_scaling.py`.
 
 ## Verification
 

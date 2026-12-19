@@ -95,22 +95,52 @@ def test_sharp_hinge_accepts_rank_three_and_noisy_plateau():
     assert params[2] == pytest.approx(center, abs=0.001)
 
 
+def test_knee_with_interpolation_drift_and_genuine_unsaturation():
+    # The first drop ends before parity. A second, weaker trend starts above it.
+    rows = [dict(P_total=p, D=6e5, seed=seed, SE_3=0.018, L_F_cal=4.25,
+                 L_H_cal=3.9 + 0.09 * max(0, math.log(3e5 / p)) - 0.02 * max(0, math.log(p / 6e5)))
+            for p in np.geomspace(5e4, 2e8, 16) for seed in (0, 1)]
+    rungs = law.aggregate_multiseed_rungs(rows)
+    fit = law.estimate_saturation_scale(rungs, bootstrap_draws=40)
+    assert fit["status"] == "ok"
+    assert fit["P_sat"] == pytest.approx(3e5, rel=0.01)
+    assert fit["L_inf"] == pytest.approx(3.9, abs=1e-3)
+    assert fit["P_star_low"] == pytest.approx(3e5 * math.exp(-0.02 / 0.09), rel=0.02)
+    assert fit["P_star_high"] == pytest.approx(3e5 * math.exp(-0.005 / 0.09), rel=0.02)
+    assert fit["P_star_low"] < fit["P_star_high"] < fit["P_sat"]
+    assert fit["overcapacity_drift"] == pytest.approx(0.02)
+    assert fit["r2"] == pytest.approx(1)
+    for ladder_rows in ([dict(r, D=2e8) for r in rungs],
+                        [dict(r, L_H_cal=4 - 0.08 * math.log(r["P_total"] / 5e4)) for r in rungs],
+                        [dict(r, SE_3=0.001) for r in rungs]):
+        censored = law.estimate_saturation_scale(ladder_rows, bootstrap_draws=0)
+        assert censored["status"] == "refused_unsaturated"
+        assert censored["P_sat_lower_bound"] == rows[-1]["P_total"]
+
+
 def test_weighted_slices_and_joint_uncertainty():
     def point(m, n):
         s = (n - 1) ** 1.3 / ((n - 1) ** 1.3 + 15**1.3)
-        return dict(M=m, n=n, P_sat=2e5 + 4e4 * (m * s) ** 1.11, se_ln_p_sat=0.01, cluster_counts=[n] * m)
+        return dict(M=m, n=n, P_sat=2e5 + 4e4 * (m * s) ** 0.8, se_ln_p_sat=0.01, cluster_counts=[n] * m)
 
     breadth = [point(m, 96) for m in (16, 32, 64, 128, 256, 512)]
     for fixed in (None, 2e5):
         fit = law.fit_inter_cluster_slice_power_law(breadth, p_global_fixed=fixed)
         assert fit["status"] == "ok" and fit["r2_log"] == pytest.approx(1)
-        assert fit["alpha_hat"] == pytest.approx(1.11)
-        assert fit["alpha_loglog_raw"] < fit["alpha_loglog"] == pytest.approx(1.11)
-        assert fit["alpha_ci95"][0] < 1.11 < fit["alpha_ci95"][1]
+        assert fit["alpha_hat"] == pytest.approx(0.8)
+        assert fit["ols_slope_raw"] < fit["ols_slope_shifted"] == pytest.approx(0.8)
+        assert fit["alpha_ci95"][0] < 0.8 < fit["alpha_ci95"][1] <= 1
         assert fit["predictions"] == pytest.approx([r["P_sat"] for r in breadth])
+        steep = [dict(r, P_sat=2e5 + 4e4 * r["M"]**1.11) for r in breadth]
+        ceiling = law.fit_inter_cluster_slice_power_law(steep, p_global_fixed=fixed)
+        assert ceiling["status"] == "ok" and ceiling["alpha_at_upper_bound"]
+        assert ceiling["alpha_hat"] == pytest.approx(1) and ceiling["alpha_ci95"][1] == 1
+        assert ceiling["predictions"] == pytest.approx(
+            [ceiling["P_0"] + ceiling["B"] * r["M"] for r in breadth])
     depth = [point(64, n) for n in (1, 8, 16, 32, 64, 128, 256, 512)]
     joint = law.fit_clustered_scaling_law(breadth + depth)
-    assert joint["alpha_hat"] == pytest.approx(1.11) and joint["alpha_se"] > 0
+    assert joint["alpha_hat"] == pytest.approx(0.8) and joint["alpha_se"] > 0
+    assert set(joint["uncertainty"]) == set(joint["parameters"])
     for row in depth:
         t = (row["n"] - 1) ** 1.3
         row["P_sat"] = 2e5 + 4e6 * t / (t + 15**1.3)
@@ -118,6 +148,8 @@ def test_weighted_slices_and_joint_uncertainty():
         fit = law.fit_intra_cluster_slice_hill(rows)
         assert fit["n_half"] == pytest.approx(16)
         assert fit["gamma"] == pytest.approx(1.3)
+        lo, hi = fit["uncertainty"]["n_half"]["ci95"]
+        assert lo < 16 < hi
         assert fit["r2_log"] == pytest.approx(1)
     assert law.fit_inter_cluster_slice_power_law(breadth[:3])["status"] == "refused_insufficient_data"
     with pytest.raises(ValueError, match="fixed"):
@@ -167,7 +199,8 @@ def test_synthetic_staging_records_paired_draws_and_reuses_completed_cells(tmp_p
     from src.infosd.capacity_scaling.study import load_config
 
     config = load_config()
-    config.pop("ignition_gate")
+    for section in ("ignition_gate", "gate2_pilot", "moe_sweep"):
+        config.pop(section)
     config.update(data_root=str(tmp_path), alphas=[0.5])
     config["grid"] = dict(breadth_depths=[4], depth_widths=[8],
                           breadth=dict(coarse_anchor=[8], fine_fill=[]),
@@ -176,11 +209,11 @@ def test_synthetic_staging_records_paired_draws_and_reuses_completed_cells(tmp_p
 
     class Solver:
         def __init__(self, ham, device):
-            self.seed = ham.config.master_seed
+            self.seed, self.seq_len = ham.config.master_seed, ham.config.seq_len
 
         def sample_equilibrium_sequences(self, ids, *, seed, batch_size):
             used_seeds.append((self.seed, seed))
-            return np.random.default_rng([self.seed, seed]).integers(0, 20, (len(ids), 256), dtype=np.uint8)
+            return np.random.default_rng([self.seed, seed]).integers(0, 20, (len(ids), self.seq_len), dtype=np.uint8)
 
     def hamiltonian(cfg, *, n_families, n_seen_families, device):
         return SimpleNamespace(config=cfg, motif_table_ids=np.arange(n_seen_families),
@@ -193,10 +226,20 @@ def test_synthetic_staging_records_paired_draws_and_reuses_completed_cells(tmp_p
     seqs = [load_archive(tmp_path / f"seed_{i}" / name / "train.npz").sequences() for i in range(3)]
     assert len(set.intersection(*seqs)) == 0
     assert all(len(sequences) == 32 for sequences in seqs)
+    assert set(inventory[name].values()) == {8 * 4 * 384}
     assert {seed for seed, _ in used_seeds} == {config["seed"] + i for i in range(3)}
     count = len(used_seeds)
     assert staging.stage_synthetic(config) == inventory
     assert len(used_seeds) == count
+    # A wave that names its seeds stages only them, and --cells narrows the cells.
+    pilot = dict(config, data_root=str(tmp_path / "pilot"), alphas=[1.0],
+                 gate2_pilot=dict(alpha=1.0, seed_indices=[0], cells=["M8_n4"]))
+    assert staging.stage_synthetic(pilot, wave="gate2_pilot") == {"synthetic_benchmark_alpha_1_M8_n4": {"0": 8 * 4 * 384}}
+    assert not (tmp_path / "pilot" / "seed_1").exists()
+    with pytest.raises(ValueError, match="No cell matches"):
+        staging.stage_synthetic(pilot, cells=["M16_n4"])
+    with pytest.raises(ValueError, match="Pilot cells outside the grid"):
+        staging.stage_synthetic(dict(pilot, gate2_pilot=dict(alpha=1.0, cells=["M64_n128"])))
 
 
 def test_domain_staging_rejects_obsolete_inputs_and_truth(tmp_path):
@@ -204,8 +247,9 @@ def test_domain_staging_rejects_obsolete_inputs_and_truth(tmp_path):
     from scripts.capacity_scaling.stage_clustered_benchmarks import stage_synthetic
     from src.infosd.capacity_scaling.staging import staging_lock
     from src.infosd.core.io import write_json_with_sha256
-    from src.infosd.synthetic_pool.hamiltonian import DOMAIN_PRIOR_BITS
+    from src.infosd.synthetic_pool.hamiltonian import HamiltonianConfig
 
+    pool = HamiltonianConfig.coherent_domains(1.0)
     config = dict(load_config(), data_root=str(tmp_path))
     with staging_lock(tmp_path, config):
         pass
@@ -217,6 +261,10 @@ def test_domain_staging_rejects_obsolete_inputs_and_truth(tmp_path):
     write_json_with_sha256(path, dict(cells=[row]))
     with pytest.raises(ValueError, match="archetype"):
         load_truth(path)
-    row.update(archetype_prior_bits=DOMAIN_PRIOR_BITS)
+    row.update(archetype_prior_bits=pool.domain_prior_bits)
+    write_json_with_sha256(path, dict(cells=[row]))
+    with pytest.raises(ValueError, match="archetype"):
+        load_truth(path)
+    row.update(contact_mode=pool.contact_mode)
     write_json_with_sha256(path, dict(cells=[row]))
     assert load_truth(path)[1, 16, 64][0] == row

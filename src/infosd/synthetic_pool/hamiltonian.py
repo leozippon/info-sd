@@ -1,6 +1,8 @@
 """Exact tractable block-tree protein Hamiltonian (K_global + K_cluster + K_instance).
 
-The coherent_domains control uses independent pairs within four 64-site domains.
+The coherent_domains mode builds eight 48-site domains of rooted directed conditional stars
+(two universal headers, eight roots with four leaves each, six signature sites),
+with the zero-marginal bijective four-domain layout kept as an optional control.
 The default motif model constructs a zero-burn-in, analytically normalized generative distribution over
 canonical 20-AA sequences of length ``L = 256`` across ``M_seen = 4,096`` training
 clusters and ``M_unseen = 512`` disjoint held-out clusters:
@@ -62,6 +64,28 @@ N_LOCAL_BLOCKS: int = 3 * N_BLOCKS_PER_ORDER  # 48
 
 VALID_M_TIERS: tuple[int, ...] = (64, 128, 256, 512, 1024, 2048, 4096)
 VALID_D_TIERS: tuple[int, ...] = (5_000_000, 25_000_000, 100_000_000)
+
+# Directed conditional domain: headers at offsets 0..1, roots at 2..9, the four leaves of root r at
+# 10 + 4r .. 13 + 4r, then the signature sites at 42..47.
+DIRECTED_DOMAINS: int = 8
+DIRECTED_HEADERS: int = 2
+DIRECTED_ROOTS: int = 8
+DIRECTED_LEAVES_PER_ROOT: int = 4
+DIRECTED_PAIRS: int = DIRECTED_ROOTS * DIRECTED_LEAVES_PER_ROOT  # 32 directed (root -> leaf) pairs
+DIRECTED_SIGNATURES: int = 6
+DIRECTED_DOMAIN_LENGTH: int = DIRECTED_HEADERS + DIRECTED_ROOTS + DIRECTED_PAIRS + DIRECTED_SIGNATURES  # 48
+# Calibrated against Gate 1 by true_demand.evaluate_gate_one.
+DIRECTED_BETA_ANCHOR: float = 5.75
+DIRECTED_BETA_ROOT: float = 2.3
+DIRECTED_BETA_GROUP: float = 2.0
+DIRECTED_BETA_PARTNER: float = 3.25
+DIRECTED_BETA_CONS: float = 3.85
+# Zero-marginal bijective control domain: two headers, cross-sheet contacts, five class pairs, signatures.
+BIJECTIVE_DOMAIN_LENGTH: int = 64
+BIJECTIVE_HEADERS: int = 2
+BIJECTIVE_CHOICE_CONTACTS: int = 8
+BIJECTIVE_FIXED_CONTACTS: int = 6
+BIJECTIVE_SIGNATURES: int = 8
 
 # Balanced 5-class partition of AA20 ("ACDEFGHIKLMNPQRSTVWY"), exactly 4 AAs per class:
 #   0 (Aliphatic): A(0), I(7), L(9), V(17)
@@ -136,14 +160,32 @@ class HamiltonianConfig:
     mode: str = "motif_sharing"
     beta_anchor: float = 0.0
     beta_cons: float = 0.0
+    beta_root: float = 0.0
+    beta_group: float = 0.0
+    beta_partner: float = 0.0
+    seq_len: int = SEQ_LEN
+    n_domains: int = 0
+    domain_length: int = 0
+    zero_marginal_bijective: bool = False
 
     @classmethod
-    def coherent_domains(cls, alpha: float, *, master_seed: int = 20261217):
+    def coherent_domains(cls, alpha: float, *, master_seed: int = 20261217,
+                         zero_marginal_bijective: bool = False, n_domains: int | None = None):
+        """Directed conditional stars by default, or the zero-marginal bijective control."""
+        silent = dict(beta_3mer=0, beta_4mer=0, beta_5mer=0, beta_hop3_target=0, beta_site_sparse=0,
+                      site_sparse_prob=0, beta_burial=0, beta_secondary=0)
+        if zero_marginal_bijective:
+            n_domains, length = n_domains or 4, BIJECTIVE_DOMAIN_LENGTH
+            betas = dict(beta_hop1_pair=2.0, beta_anchor=6.5, beta_cons=4.2, beta_contact=4.0)
+        else:
+            n_domains, length = n_domains or DIRECTED_DOMAINS, DIRECTED_DOMAIN_LENGTH
+            betas = dict(beta_hop1_pair=0, beta_contact=0, beta_anchor=DIRECTED_BETA_ANCHOR,
+                         beta_root=DIRECTED_BETA_ROOT, beta_group=DIRECTED_BETA_GROUP,
+                         beta_partner=DIRECTED_BETA_PARTNER, beta_cons=DIRECTED_BETA_CONS)
         return cls(
             master_seed=master_seed, motif_sharing_alpha=alpha, mode="coherent_domains",
-            beta_3mer=0, beta_4mer=0, beta_5mer=0, beta_hop3_target=0,
-            beta_hop1_pair=2.0, beta_site_sparse=0, site_sparse_prob=0,
-            beta_anchor=6.5, beta_cons=4.2, beta_contact=4.0, beta_burial=0, beta_secondary=0,
+            seq_len=n_domains * length, n_domains=n_domains, domain_length=length,
+            zero_marginal_bijective=zero_marginal_bijective, **silent, **betas,
         )
 
     def __post_init__(self) -> None:
@@ -155,6 +197,56 @@ class HamiltonianConfig:
             raise ValueError(
                 f"motif_sharing_alpha must be in (0, 1], got {self.motif_sharing_alpha!r}"
             )
+        if self.mode == "motif_sharing":
+            if (self.seq_len, self.n_domains, self.domain_length, self.zero_marginal_bijective) != (SEQ_LEN, 0, 0, False):
+                raise ValueError("The motif-sharing topology has a fixed length and no domains")
+        else:
+            length = BIJECTIVE_DOMAIN_LENGTH if self.zero_marginal_bijective else DIRECTED_DOMAIN_LENGTH
+            if self.n_domains < 1 or self.domain_length != length or self.seq_len != self.n_domains * length:
+                raise ValueError("Domain geometry does not match the contact mode")
+
+    @property
+    def contact_mode(self) -> str:
+        return "zero_marginal_bijective" if self.zero_marginal_bijective else "directed_conditional"
+
+    @property
+    def domain_contacts(self) -> int:
+        """Family pair factors per domain."""
+        if self.zero_marginal_bijective:
+            return BIJECTIVE_CHOICE_CONTACTS + BIJECTIVE_FIXED_CONTACTS
+        return DIRECTED_PAIRS
+
+    @property
+    def leaves_per_root(self) -> int:
+        """Consecutive pair factors that share one root. Bijective contacts are disjoint pairs."""
+        return 1 if self.zero_marginal_bijective else DIRECTED_LEAVES_PER_ROOT
+
+    @property
+    def domain_signatures(self) -> int:
+        return BIJECTIVE_SIGNATURES if self.zero_marginal_bijective else DIRECTED_SIGNATURES
+
+    @property
+    def domain_prior_bits(self) -> float:
+        """Prior entropy of one domain table in bits."""
+        if self.zero_marginal_bijective:
+            return ((BIJECTIVE_CHOICE_CONTACTS + BIJECTIVE_FIXED_CONTACTS) * math.log2(math.factorial(VOCAB_AA))
+                    + BIJECTIVE_CHOICE_CONTACTS + BIJECTIVE_SIGNATURES * H0_BITS)
+        # One anchor per root, twenty partners per directed pair, plus the signature sites.
+        return (DIRECTED_ROOTS + DIRECTED_PAIRS * VOCAB_AA + DIRECTED_SIGNATURES) * H0_BITS
+
+    def domain_sites(self, offsets) -> np.ndarray:
+        """Absolute sites at the given offsets of every domain."""
+        starts = np.arange(self.n_domains)[:, None] * self.domain_length
+        return (starts + np.asarray(offsets, dtype=np.int64)).reshape(-1)
+
+    @property
+    def signature_sites(self) -> np.ndarray:
+        return self.domain_sites(np.arange(self.domain_length - self.domain_signatures, self.domain_length))
+
+    @property
+    def header_sites(self) -> np.ndarray:
+        """Universal positional anchors. Header ``u`` of domain ``d`` favors residue ``(2 d + u) mod 20``."""
+        return self.domain_sites(np.arange(BIJECTIVE_HEADERS if self.zero_marginal_bijective else DIRECTED_HEADERS))
 
 
 @dataclass
@@ -179,18 +271,22 @@ class SyntheticHamiltonian:
     e_hop3_target: np.ndarray          # float32[16, 4, 20]  indexed by (q, u2, s_i3)
     log_z_univ: float                  # exact universal log partition function (float64)
     # Family-specific 3D scaffolds & Hamiltonians (M_total = 4608: 0..4095 seen, 4096..4607 unseen)
-    scaffolds_xyz: np.ndarray          # float32[4608, 256, 3], exact 3.80 A step
-    burial: np.ndarray                 # float32[4608, 256] in [0, 1]
-    local_geom_mu: np.ndarray          # float32[4608, 256, 3] (centered burial, curvature, torsion)
-    contacts_packed: np.ndarray        # uint8[4608, 256, 32] bit-packed C_{ij} (|i-j| >= 24)
-    site_fields: np.ndarray            # float32[4608, 256, 20] h_i^{(m)}(a)
+    scaffolds_xyz: np.ndarray          # float32[M, L, 3], exact 3.80 A step
+    burial: np.ndarray                 # float32[M, L] in [0, 1]
+    local_geom_mu: np.ndarray          # float32[M, L, 3] (centered burial, curvature, torsion)
+    contacts_packed: np.ndarray        # uint8[M, L, ceil(L / 8)] bit-packed C_{ij}
+    site_fields: np.ndarray            # [M, L, 20] h_i^{(m)}(a)
     contact_edges: np.ndarray          # int16[M, K, 2] (-1, -1) if inactive
     contact_block_ids: np.ndarray      # int16[M, K, 2] block index 0..47 for each endpoint
     contact_rel_pos: np.ndarray        # int8[M, K, 2]  offset inside block
     contact_couplings: np.ndarray      # [M, K, 20, 20] J_{ij}^{(m)}(a, b)
     log_z_families: np.ndarray         # float64[4608] exact analytical log Z^{(m)}
-    motif_table_ids: np.ndarray | None = None  # [M_train, 48 blocks or 4 domains]
+    motif_table_ids: np.ndarray | None = None  # [M_train, 48 blocks or n_domains]
     domain_pairs: np.ndarray | None = None
+
+    @property
+    def seq_len(self) -> int:
+        return int(self.site_fields.shape[1])
 
     def compute_distinct_motif_counts(
         self,
@@ -235,6 +331,11 @@ class SyntheticHamiltonian:
                     self.config.motif_sharing_alpha,
                     self.config.beta_anchor,
                     self.config.beta_cons,
+                    self.config.beta_root,
+                    self.config.beta_group,
+                    self.config.beta_partner,
+                    float(self.config.zero_marginal_bijective),
+                    float(self.config.n_domains),
                 ],
                 dtype=np.float64,
             ),
@@ -276,10 +377,20 @@ class SyntheticHamiltonian:
         arr = data["config_Seed_and_betas"]
         alpha = float(arr[11]) if len(arr) >= 12 else 1.0
         domain = "domain_pairs" in data
-        if domain and (len(arr) < 14 or data["contact_edges"].shape[1] != N_DOMAINS * DOMAIN_CONTACTS):
+        if domain and len(arr) < 19:
             raise ValueError("Incompatible domain contacts. Regenerate the synthetic pool.")
         energy_dtype = np.float64 if domain else np.float32
+        geometry = {}
+        if domain:
+            n_domains = int(round(float(arr[18])))
+            seq_len = int(data["site_fields"].shape[1])
+            geometry = dict(
+                beta_root=float(arr[14]), beta_group=float(arr[15]), beta_partner=float(arr[16]),
+                zero_marginal_bijective=bool(arr[17]), n_domains=n_domains, seq_len=seq_len,
+                domain_length=seq_len // max(n_domains, 1),
+            )
         cfg = HamiltonianConfig(
+            **geometry,
             mode="coherent_domains" if domain else "motif_sharing",
             master_seed=int(round(float(arr[0]))),
             beta_3mer=float(arr[1]),
@@ -296,6 +407,8 @@ class SyntheticHamiltonian:
             beta_anchor=float(arr[12]) if len(arr) > 12 else 0.0,
             beta_cons=float(arr[13]) if domain else 0.0,
         )
+        if domain and data["contact_edges"].shape[1] != cfg.n_domains * cfg.domain_contacts:
+            raise ValueError("Incompatible domain contacts. Regenerate the synthetic pool.")
         motif_ids = (
             np.array(data["motif_table_ids"], dtype=np.int32)
             if "motif_table_ids" in data
@@ -698,7 +811,7 @@ def generate_compact_3d_scaffolds(
 
 
 def unpack_family_contact_maps(contacts_packed: np.ndarray, family_ids: np.ndarray | None = None) -> np.ndarray:
-    """Unpack bit-packed ``uint8[..., 256, 32]`` contact maps into ``uint8[..., 256, 256]``."""
+    """Unpack bit-packed ``uint8[..., L, ceil(L / 8)]`` contact maps into ``uint8[..., L, L]``."""
     sub = contacts_packed if family_ids is None else contacts_packed[family_ids]
     return np.unpackbits(sub, axis=-1)
 
@@ -822,21 +935,7 @@ def _build_family_hamiltonians(
     return site_fields, contact_edges, contact_block_ids, contact_rel_pos, contact_couplings
 
 
-DOMAIN_LENGTH = 64
-N_DOMAINS = SEQ_LEN // DOMAIN_LENGTH
-DOMAIN_CHOICE_CONTACTS = 8
-DOMAIN_FIXED_CONTACTS = 6
-DOMAIN_CONTACTS = DOMAIN_CHOICE_CONTACTS + DOMAIN_FIXED_CONTACTS
-DOMAIN_SIGNATURE_SITES = 8
-DOMAIN_CONTACT_BITS = DOMAIN_CONTACTS * math.log2(math.factorial(VOCAB_AA)) + DOMAIN_CHOICE_CONTACTS
-DOMAIN_PRIOR_BITS = DOMAIN_CONTACT_BITS + DOMAIN_SIGNATURE_SITES * H0_BITS
-DOMAIN_SIGNATURES = (
-    np.arange(N_DOMAINS)[:, None] * DOMAIN_LENGTH + np.arange(DOMAIN_LENGTH - DOMAIN_SIGNATURE_SITES, DOMAIN_LENGTH)
-).ravel()
-DOMAIN_HEADERS = (np.arange(N_DOMAINS)[:, None] * DOMAIN_LENGTH + np.arange(2)).ravel()
-
-
-def domain_assignments(m_train: int, alpha: float, seed: int) -> tuple[np.ndarray, np.ndarray]:
+def domain_assignments(m_train: int, alpha: float, seed: int, n_domains: int = 16) -> tuple[np.ndarray, np.ndarray]:
     """Sample ranks and reuse uniformly conditional on distinct tuples.
 
     After rank 1, the first shell spans 2..4. For alpha < 1, ranks 1 and 2 force ID
@@ -846,7 +945,7 @@ def domain_assignments(m_train: int, alpha: float, seed: int) -> tuple[np.ndarra
     if not 0.5 <= alpha <= 1 or m_train < (1 if alpha == 1 else 4):
         raise ValueError("Coherent domains require alpha in [0.5, 1] and at least four families for shared tables")
     rng = np.random.default_rng(seed)
-    ranks = np.empty((m_train, N_DOMAINS), dtype=np.int32)
+    ranks = np.empty((m_train, n_domains), dtype=np.int32)
     ids = np.empty_like(ranks)
     ranks[0] = 1
     ids[0] = 0
@@ -856,12 +955,13 @@ def domain_assignments(m_train: int, alpha: float, seed: int) -> tuple[np.ndarra
         stop = min(m_train, 2 * start if alpha == 1 else max(4, 2 * start))
         shell = np.arange(start + 1, stop + 1)
         for _ in range(256):
-            r = np.column_stack([rng.permutation(shell) for _ in range(N_DOMAINS)])
+            r = np.column_stack([rng.permutation(shell) for _ in range(n_domains)])
             count = np.floor(r ** alpha).astype(int)
             opening = count > np.floor((r - 1) ** alpha)
             choices = np.where(opening, 1, count)
             proposed = set()
-            for i in np.argsort(choices.prod(axis=1)):
+            # A stable order keeps the assignment identical across hosts.
+            for i in np.argsort(np.log(choices).sum(axis=1), kind="stable"):
                 for _ in range(64):
                     row = np.where(opening[i], count[i] - 1, rng.integers(choices[i]))
                     key = tuple(row)
@@ -881,19 +981,44 @@ def domain_assignments(m_train: int, alpha: float, seed: int) -> tuple[np.ndarra
     return ranks, ids
 
 
-def _domain_scaffolds(rng, size):
-    """Fold a serpentine 4x4 sheet back and forth through four layers.
+def _serpentine_lattice(length, layer, width):
+    """Fold a serpentine sheet back and forth through stacked layers.
 
-    Perturb unit bonds before integration. Sites i and i+32 are two layers
-    apart, leaving two disjoint geometric contact candidates per slot.
+    Sites i and i + 2 * layer are two layers apart and directly above each other,
+    which places every bijective contact pair within the cutoff.
     """
-    i = np.arange(DOMAIN_LENGTH)
-    layer = i // 16
-    j = np.where(layer % 2, 15 - i % 16, i % 16)
-    sheet = np.column_stack((np.where(j // 4 % 2, 3 - j % 4, j % 4), j // 4, layer))
-    bonds = np.diff(sheet, axis=0) + rng.uniform(-0.003, 0.003, (size, DOMAIN_LENGTH - 1, 3))
+    i = np.arange(length)
+    level = i // layer
+    j = np.where(level % 2, layer - 1 - i % layer, i % layer)
+    return np.column_stack((np.where(j // width % 2, width - 1 - j % width, j % width), j // width, level))
+
+
+def directed_star_lattice() -> np.ndarray:
+    """Unit-step self-avoiding path of one directed domain with every leaf within two steps of its root.
+
+    The eight roots form a hairpin in the plane ``z = 0``, so the chain is back beside the first
+    root when the leaves start. Each group of four leaves then wraps its own root, out along the
+    first strand and back along the second. Headers lead in from below and signatures leave on top.
+    """
+    headers = [(0, 0, -2), (0, 0, -1)]
+    roots = [(x, 0, 0) for x in range(4)] + [(x, 1, 0) for x in reversed(range(4))]
+    leaves = [(-1, 1, 0), (-1, 0, 0), (-1, -1, 0), (0, -1, 0)]
+    for x in (1, 2, 3):
+        group = [(x, -1, 0), (x, -1, 1), (x, 0, 1), (x, 0, 2)]
+        leaves += group if x % 2 else group[::-1]
+    for x in (3, 2, 1, 0):
+        group = [(x, 1, 2), (x, 1, 1), (x, 2, 1), (x, 2, 0)]
+        leaves += group if x % 2 else group[::-1]
+    signatures = [(0, 1, 3), (1, 1, 3), (2, 1, 3), (3, 1, 3), (3, 0, 3), (2, 0, 3)]
+    return np.array(headers + roots + leaves + signatures)
+
+
+def _domain_scaffolds(rng, size, lattice):
+    """Perturb the unit bonds of a lattice path before integration."""
+    length = len(lattice)
+    bonds = np.diff(lattice, axis=0) + rng.uniform(-0.003, 0.003, (size, length - 1, 3))
     bonds *= CA_BOND_STEP_ANGSTROM / np.linalg.norm(bonds, axis=-1, keepdims=True)
-    xyz = np.zeros((size, DOMAIN_LENGTH, 3))
+    xyz = np.zeros((size, length, 3))
     xyz[:, 1:] = bonds.cumsum(axis=1)
     xyz -= xyz.mean(axis=1, keepdims=True)
     burial = np.exp(-np.square(xyz).sum(axis=2) / 64)
@@ -909,58 +1034,135 @@ def _domain_scaffolds(rng, size):
     return xyz, burial, geom
 
 
+def directed_group_masks() -> np.ndarray:
+    """``[pair, a, b]`` mask of the universal class rule ``c5(b) == (c5(a) + pair % 5) % 5``."""
+    c5 = AA_TO_CLASS5_NP
+    shift = np.arange(DIRECTED_PAIRS) % 5
+    return c5[None, None, :] == (c5[None, :, None] + shift[:, None, None]) % 5
+
+
+def _log_normalize(logits: np.ndarray) -> np.ndarray:
+    peak = logits.max(axis=-1, keepdims=True)
+    return logits - peak - np.log(np.exp(logits - peak).sum(axis=-1, keepdims=True))
+
+
+def directed_leaf_log_probability(cfg: HamiltonianConfig, partners: np.ndarray) -> np.ndarray:
+    """``ln P(S_j = b | S_i = a, b*(a))`` for partner tables ``[..., pair, a]``, as ``[..., pair, a, b]``."""
+    on_partner = np.arange(VOCAB_AA) == np.asarray(partners)[..., None]
+    return _log_normalize(cfg.beta_group * directed_group_masks() + cfg.beta_partner * on_partner)
+
+
+def directed_root_log_probability(cfg: HamiltonianConfig, anchors: np.ndarray) -> np.ndarray:
+    """``ln P(S_i = a | a*)`` for anchors ``[...]``, as ``[..., a]``."""
+    on_anchor = np.arange(VOCAB_AA) == np.asarray(anchors)[..., None]
+    return cfg.beta_root * on_anchor - math.log(math.exp(cfg.beta_root) + VOCAB_AA - 1)
+
+
+def directed_universal_leaf_log_probability(cfg: HamiltonianConfig) -> np.ndarray:
+    """Unseen-family leaf law ``ln P_univ(b | a)`` per pair, averaging the partners uniformly.
+
+    Averaging the anchors leaves the root uniform, and the leaves of a star stay independent given its root.
+    """
+    every_partner = np.broadcast_to(np.arange(VOCAB_AA)[:, None, None], (VOCAB_AA, DIRECTED_PAIRS, VOCAB_AA))
+    return np.log(np.exp(directed_leaf_log_probability(cfg, every_partner)).mean(axis=0))
+
+
+def _domain_streams(cfg: HamiltonianConfig, d: int) -> list[np.random.Generator]:
+    """Structure, topology, contact and signature streams of one domain.
+
+    Independent streams preserve table prefixes when the pool is extended.
+    """
+    return [np.random.default_rng(child) for child in np.random.SeedSequence([cfg.master_seed, d, 101]).spawn(4)]
+
+
+def directed_domain_tables(cfg: HamiltonianConfig, d: int, size: int) -> tuple[np.ndarray, np.ndarray]:
+    """Root anchors ``[size, root]`` and partners ``[size, pair, a]`` of the first tables of domain ``d``."""
+    draws = _domain_streams(cfg, d)[2].integers(VOCAB_AA, size=(size, DIRECTED_ROOTS + DIRECTED_PAIRS * VOCAB_AA))
+    return draws[:, :DIRECTED_ROOTS], draws[:, DIRECTED_ROOTS:].reshape(size, DIRECTED_PAIRS, VOCAB_AA)
+
+
+def _pack_domain_contacts(packed, contacts, index, start):
+    """Write a domain's square contact block into byte-aligned columns of the packed maps."""
+    length = contacts.shape[-1]
+    low, high = start // 8 * 8, -(-(start + length) // 8) * 8
+    padded = np.zeros((len(contacts), length, high - low), dtype=bool)
+    padded[:, :, start - low : start - low + length] = contacts
+    packed[:, start : start + length, low // 8 : high // 8] |= np.packbits(padded, axis=-1)[index]
+
+
 def _build_domains(cfg, n_families, n_seen):
-    """Disjoint headers, five-class grammar, amino-acid bijections and signatures."""
-    _, ids = domain_assignments(n_seen, cfg.motif_sharing_alpha, cfg.master_seed)
+    """Shared domain tables with universal class structure and family pair factors."""
+    _, ids = domain_assignments(n_seen, cfg.motif_sharing_alpha, cfg.master_seed, cfg.n_domains)
     n_tables = int(ids.max()) + 1
     unseen = np.arange(n_families - n_seen) + n_tables
-    all_ids = np.vstack((ids, np.broadcast_to(unseen[:, None], (len(unseen), N_DOMAINS))))
+    all_ids = np.vstack((ids, np.broadcast_to(unseen[:, None], (len(unseen), cfg.n_domains))))
     size = n_tables + len(unseen)
-    rng = np.random.default_rng(cfg.master_seed + 1)
-    c5 = AA_TO_CLASS5_NP
-    diff = (c5[None, :] - c5[:, None]) % 5
-    # Offsets 2..23 and 34..55 are reserved for cross-sheet contacts.
-    local = np.arange(24, 34).reshape(-1, 2)
-    pairs = (local[None] + DOMAIN_LENGTH * np.arange(N_DOMAINS)[:, None, None]).reshape(-1, 2)
-    grammar = -cfg.beta_hop1_pair * (diff == rng.integers(5, size=(len(pairs), 1, 1)))
-    xyz = np.empty((n_families, SEQ_LEN, 3), dtype=np.float32)
-    burial = np.empty((n_families, SEQ_LEN), dtype=np.float32)
+    length, n_contacts, n_signatures = cfg.domain_length, cfg.domain_contacts, cfg.domain_signatures
+    bijective = cfg.zero_marginal_bijective
+    if bijective:
+        # Offsets 2..23 and 34..55 are reserved for cross-sheet contacts.
+        pairs = cfg.domain_sites(np.arange(24, 34)).reshape(-1, 2)
+        c5 = AA_TO_CLASS5_NP
+        diff = (c5[None, :] - c5[:, None]) % 5
+        rng = np.random.default_rng(cfg.master_seed + 1)
+        universal = -cfg.beta_hop1_pair * (diff == rng.integers(5, size=(len(pairs), 1, 1)))
+        lattice, min_separation = _serpentine_lattice(length, 16, 4), 16
+    else:
+        # Pair slot 4 r + u joins root r to its leaf u.
+        root_offsets = DIRECTED_HEADERS + np.repeat(np.arange(DIRECTED_ROOTS, dtype=np.int16), DIRECTED_LEAVES_PER_ROOT)
+        leaf_offsets = DIRECTED_HEADERS + DIRECTED_ROOTS + np.arange(DIRECTED_PAIRS, dtype=np.int16)
+        pairs = np.stack((cfg.domain_sites(root_offsets), cfg.domain_sites(leaf_offsets)), axis=-1)
+        universal = np.tile(-directed_universal_leaf_log_probability(cfg), (cfg.n_domains, 1, 1))
+        # The first leaf follows its root after the remaining roots.
+        lattice, min_separation = directed_star_lattice(), DIRECTED_ROOTS
+    seq_len = cfg.seq_len
+    xyz = np.empty((n_families, seq_len, 3), dtype=np.float32)
+    burial = np.empty((n_families, seq_len), dtype=np.float32)
     geom = np.empty_like(xyz)
-    fields = np.zeros((n_families, SEQ_LEN, VOCAB_AA))
-    edges = np.empty((n_families, N_DOMAINS * DOMAIN_CONTACTS, 2), dtype=np.int16)
+    fields = np.zeros((n_families, seq_len, VOCAB_AA))
+    edges = np.empty((n_families, cfg.n_domains * n_contacts, 2), dtype=np.int16)
     couplings = np.empty((*edges.shape[:2], VOCAB_AA, VOCAB_AA))
-    packed = np.zeros((n_families, SEQ_LEN, SEQ_LEN // 8), dtype=np.uint8)
+    packed = np.zeros((n_families, seq_len, -(-seq_len // 8)), dtype=np.uint8)
     for d, index in enumerate(all_ids.T):
-        # Independent streams preserve table prefixes when the pool is extended.
-        structure, topology, contact, signature = (
-            np.random.default_rng(child) for child in np.random.SeedSequence([cfg.master_seed, d, 101]).spawn(4)
-        )
-        start = d * DOMAIN_LENGTH
-        sites = slice(start, start + DOMAIN_LENGTH)
-        slots = slice(d * DOMAIN_CONTACTS, (d + 1) * DOMAIN_CONTACTS)
-        scaffold, depth, angles = _domain_scaffolds(structure, size)
+        structure, topology, contact, signature = _domain_streams(cfg, d)
+        start = d * length
+        sites = slice(start, start + length)
+        slots = slice(d * n_contacts, (d + 1) * n_contacts)
+        scaffold, depth, angles = _domain_scaffolds(structure, size, lattice)
         xyz[:, sites] = scaffold[index]
         burial[:, sites] = depth[index]
         geom[:, sites] = angles[index]
-        favored = signature.integers(VOCAB_AA, size=(size, DOMAIN_SIGNATURE_SITES, 1))
-        np.put_along_axis(fields[:, sites][:, -DOMAIN_SIGNATURE_SITES:], favored[index], -cfg.beta_cons, axis=2)
-        # Choose one edge per twin slot. The unused sites stay uniform and independent.
-        left = np.empty((size, DOMAIN_CONTACTS), dtype=np.int16)
-        left[:, :DOMAIN_CHOICE_CONTACTS] = (
-            2 + 2 * np.arange(DOMAIN_CHOICE_CONTACTS) + topology.integers(2, size=(size, DOMAIN_CHOICE_CONTACTS))
-        )
-        left[:, DOMAIN_CHOICE_CONTACTS:] = 18 + np.arange(DOMAIN_FIXED_CONTACTS)
-        right = left + 32
+        favored = signature.integers(VOCAB_AA, size=(size, n_signatures, 1))
+        np.put_along_axis(fields[:, sites][:, -n_signatures:], favored[index], -cfg.beta_cons, axis=2)
+        if bijective:
+            # Choose one edge per twin slot. The unused sites stay uniform and independent.
+            left = np.empty((size, n_contacts), dtype=np.int16)
+            left[:, :BIJECTIVE_CHOICE_CONTACTS] = (
+                2 + 2 * np.arange(BIJECTIVE_CHOICE_CONTACTS)
+                + topology.integers(2, size=(size, BIJECTIVE_CHOICE_CONTACTS))
+            )
+            left[:, BIJECTIVE_CHOICE_CONTACTS:] = 18 + np.arange(BIJECTIVE_FIXED_CONTACTS)
+            permutations = contact.random((size, n_contacts, VOCAB_AA)).argsort(axis=-1)
+            couplings[:, slots] = -cfg.beta_contact * (np.eye(VOCAB_AA)[permutations[index]] - 1 / VOCAB_AA)
+            right = left + 32
+        else:
+            left = np.broadcast_to(root_offsets, (size, n_contacts))
+            right = np.broadcast_to(leaf_offsets, (size, n_contacts))
+            anchors, partners = directed_domain_tables(cfg, d, size)
+            # The root field is -beta_root on its anchor. E_ij(a, b) = -ln P(b | a, b*(a)) is normalized
+            # over b, so a star's leaves sum out exactly and its root marginal ignores the partners.
+            root_fields = fields[:, start + DIRECTED_HEADERS : start + DIRECTED_HEADERS + DIRECTED_ROOTS]
+            np.put_along_axis(root_fields, anchors[index][..., None], -cfg.beta_root, axis=2)
+            for rows in np.array_split(np.arange(n_families), max(1, n_families // 256)):
+                couplings[rows, slots] = -directed_leaf_log_probability(cfg, partners[index[rows]])
         edges[:, slots] = start + np.stack((left, right), axis=-1)[index]
-        permutations = contact.random((size, DOMAIN_CONTACTS, VOCAB_AA)).argsort(axis=-1)
-        couplings[:, slots] = -cfg.beta_contact * (np.eye(VOCAB_AA)[permutations[index]] - 1 / VOCAB_AA)
         dist_sq = np.square(scaffold).sum(axis=-1)
         distances = dist_sq[:, :, None] + dist_sq[:, None, :] - 2 * scaffold @ scaffold.transpose(0, 2, 1)
-        sep = np.arange(DOMAIN_LENGTH)
-        contacts = (distances < CONTACT_CUTOFF_ANGSTROM**2) & (np.abs(sep[:, None] - sep) >= 16)
+        sep = np.arange(length)
+        contacts = (distances < CONTACT_CUTOFF_ANGSTROM**2) & (np.abs(sep[:, None] - sep) >= min_separation)
         if not contacts[np.arange(size)[:, None], left, right].all():
             raise ValueError("Domain contact outside geometric cutoff")
-        packed[:, sites, start // 8 : sites.stop // 8] = np.packbits(contacts, axis=-1)[index]
+        _pack_domain_contacts(packed, contacts, index, start)
 
     # Contacts connect singleton blocks, so block IDs are absolute sites.
     empty = np.empty(0)
@@ -968,7 +1170,7 @@ def _build_domains(cfg, n_families, n_seen):
         config=cfg, domain_pairs=pairs, motif_table_ids=ids,
         multihop_chords=empty, blocks_3mer=empty, blocks_4mer=empty, blocks_5mer=empty,
         e_3mer=empty, e_4mer_c5=empty, e_5mer_c5=empty,
-        g1_table=empty, g2_table=empty, g3_perm=empty, e_hop1_pair=grammar, e_hop3_target=empty,
+        g1_table=empty, g2_table=empty, g3_perm=empty, e_hop1_pair=universal, e_hop3_target=empty,
         scaffolds_xyz=xyz, burial=burial, local_geom_mu=geom,
         contacts_packed=packed, site_fields=fields, contact_edges=edges,
         contact_block_ids=edges, contact_rel_pos=np.zeros_like(edges, dtype=np.int8),
@@ -989,15 +1191,27 @@ class ExactBlockTreeSolver:
         c5_members = np.stack([np.flatnonzero(AA_TO_CLASS5_NP == k) for k in range(5)], axis=0)
         self.c5_members = torch.tensor(c5_members, dtype=torch.long, device=self.device)
 
+        self.seq_len = ham.seq_len
+        # The bijective control and the motif model add family terms to the universal energy.
+        # Directed families replace the universal leaf law, which marginalizes their tables,
+        # and keep only the universal headers.
+        self.universal_in_family = ham.domain_pairs is None or ham.config.zero_marginal_bijective
         if ham.domain_pairs is not None:
-            self.signatures = torch.as_tensor(DOMAIN_SIGNATURES, device=self.device)
-            self.headers = torch.as_tensor(DOMAIN_HEADERS, device=self.device)
+            self.leaves = ham.config.leaves_per_root
+            self.signatures = torch.as_tensor(ham.config.signature_sites, device=self.device)
+            self.headers = torch.as_tensor(ham.config.header_sites, device=self.device)
+            # Header h favors residue h mod 20 for any number of headers.
             self.header_fields = torch.zeros((len(self.headers), VOCAB_AA), dtype=torch.float64, device=self.device)
-            self.header_fields.diagonal().fill_(-ham.config.beta_anchor)
+            order = torch.arange(len(self.headers), device=self.device)
+            self.header_fields[order, order % VOCAB_AA] = -ham.config.beta_anchor
             self.pairs = torch.as_tensor(ham.domain_pairs, device=self.device)
             self.edges = torch.as_tensor(ham.contact_edges, device=self.device, dtype=torch.long)
             self.couplings = torch.as_tensor(ham.contact_couplings, device=self.device)
             self.e_hop1_pair = torch.as_tensor(ham.e_hop1_pair, device=self.device)
+            # Leaf normalizer of every family pair per root state. It is constant for both contact modes.
+            self.root_logits = torch.cat([
+                torch.logsumexp(-chunk, dim=-1) for chunk in self.couplings.split(256)
+            ]) if len(self.couplings) else self.couplings.new_zeros((0, self.edges.shape[1], VOCAB_AA))
             return
 
         self.chords = torch.tensor(ham.multihop_chords, dtype=torch.long, device=self.device)
@@ -1028,38 +1242,64 @@ class ExactBlockTreeSolver:
         self.e_4mer_flat = self.e_4mer_c5.reshape(N_BLOCKS_PER_ORDER, 625)
         self.e_5mer_flat = self.e_5mer_c5.reshape(N_BLOCKS_PER_ORDER, 3125)
 
-    def _domain_pairs(self, h, contact_block_ids, contact_couplings):
-        """Eliminate independent two-site factors, including arbitrary pinned fields."""
+    def _domain_stars(self, h, contact_block_ids, contact_couplings):
+        """Eliminate independent rooted stars exactly, including arbitrary pinned fields.
+
+        A star is one root ``i`` with ``m`` leaves ``j_1..j_m`` that are independent given the root, so
+
+            ln Z_star = logsumexp_a [-h_i(a) + sum_u logsumexp_b (-E_u(a, b) - h_{j_u}(b))]
+
+        costs ``O(20 * 20 * m)``. Consecutive pair slots share a root. Disjoint pairs are stars with one leaf.
+        """
         h = h.clone()
         h[:, self.headers] += self.header_fields
         batch = torch.arange(len(h), device=self.device)[:, None]
         log_site = torch.logsumexp(-h, dim=-1)
         p = torch.softmax(-h, dim=-1)
         log_z = log_site.sum(dim=-1)
-        factors = [(self.pairs.expand(len(h), -1, -1), self.e_hop1_pair)]
+        factors = []
+        if contact_block_ids is None or self.universal_in_family:
+            factors.append((self.pairs.expand(len(h), -1, -1), self.e_hop1_pair))
         if contact_block_ids is not None:
             factors.append((contact_block_ids.to(self.device).long(), contact_couplings.to(self.device).double()))
         for edges, energy in factors:
             i, j = edges.unbind(-1)
-            logits = -h[batch, i, :, None] - h[batch, j, None, :] - energy
-            flat = logits.flatten(-2)
-            joint = flat.softmax(-1).view_as(logits)
-            p[batch, i] = joint.sum(-1)
-            p[batch, j] = joint.sum(-2)
-            log_z += (torch.logsumexp(flat, -1) - log_site[batch, i] - log_site[batch, j]).sum(-1)
+            root = i[:, :: self.leaves]
+            logits = -energy - h[batch, j, None, :]
+            message = torch.logsumexp(logits, dim=-1)
+            root_logits = -h[batch, root] + message.unflatten(1, (-1, self.leaves)).sum(dim=2)
+            p_root = root_logits.softmax(-1)
+            p[batch, root] = p_root
+            given_root = p_root.repeat_interleave(self.leaves, dim=1)
+            p[batch, j] = (given_root[..., None] * logits.softmax(-1)).sum(dim=-2)
+            log_z += (torch.logsumexp(root_logits, -1) - log_site[batch, root]).sum(-1) - log_site[batch, j].sum(-1)
         return p, log_z
 
+    def _header_energy(self, seqs):
+        return self.header_fields.T.gather(0, seqs[:, self.headers]).sum(-1)
+
+    def _shared_energy(self, seqs):
+        """Universal terms inside every family energy. Directed families keep the headers alone."""
+        if self.universal_in_family:
+            return self.compute_universal_energy(seqs)
+        return self._header_energy(seqs)
+
     def _sample_domains(self, fids, h, gen):
-        # Every pair has uniform marginals. Draw its right endpoint conditional on its left.
         batch = torch.arange(len(h), device=self.device)[:, None]
         seq = torch.randint(VOCAB_AA, h.shape[:2], generator=gen, device=self.device)
-        i, j = self.pairs.unbind(-1)
-        rows = self.e_hop1_pair[torch.arange(len(i), device=self.device), seq[:, i]]
-        seq[:, j] = self._sample_categorical_2d(-rows, gen)
-        # Gather only the chosen row per contact, even when a family occurs many times.
+        if self.universal_in_family:
+            # Universal class pairs have uniform marginals. Draw the right endpoint given the left.
+            i, j = self.pairs.unbind(-1)
+            rows = self.e_hop1_pair[torch.arange(len(i), device=self.device), seq[:, i]]
+            seq[:, j] = self._sample_categorical_2d(-rows, gen)
+        # Draw each star root from its exact marginal, then every leaf from the chosen row.
+        # Gather only that row per contact, even when a family occurs many times.
         ids = torch.as_tensor(fids, device=self.device, dtype=torch.long)
         i, j = self.edges[ids].unbind(-1)
         slots = torch.arange(i.size(1), device=self.device)
+        root = i[:, :: self.leaves]
+        marginal = -h[batch, root] + self.root_logits[ids].unflatten(1, (-1, self.leaves)).sum(dim=2)
+        seq[batch, root] = self._sample_categorical_2d(marginal, gen)
         rows = self.couplings[ids[:, None], slots, seq[batch, i]]
         seq[batch, j] = self._sample_categorical_2d(-rows, gen)
         seq[:, self.signatures] = self._sample_categorical_2d(-h[:, self.signatures], gen)
@@ -1074,10 +1314,10 @@ class ExactBlockTreeSolver:
         contact_rel_pos: torch.Tensor | None = None,
         contact_couplings: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Compute exact analytical ``log Z`` in ``float64`` for batch ``B`` of site fields ``[B, 256, 20]``."""
+        """Compute exact analytical ``log Z`` in ``float64`` for batch ``B`` of site fields ``[B, L, 20]``."""
         h = site_fields.to(device=self.device, dtype=torch.float64)
         if self.ham.domain_pairs is not None:
-            return self._domain_pairs(h, contact_block_ids, contact_couplings)[1]
+            return self._domain_stars(h, contact_block_ids, contact_couplings)[1]
         bsz = h.shape[0]
 
         # 1) Exact 16 x 3-hop chords log Z: sum_{u1, u2} via tree elimination
@@ -1189,14 +1429,13 @@ class ExactBlockTreeSolver:
 
     @torch.no_grad()
     def compute_universal_energy(self, sequences: torch.Tensor) -> torch.Tensor:
-        """Compute exact universal energy ``E_univ(S)`` in ``float64`` for ``sequences [N, 256]``."""
+        """Compute exact universal energy ``E_univ(S)`` in ``float64`` for ``sequences [N, L]``."""
         seqs = sequences.to(device=self.device, dtype=torch.long)
         n_seq = seqs.shape[0]
         if self.ham.domain_pairs is not None:
             i, j = self.pairs.unbind(-1)
             slots = torch.arange(len(i), device=self.device)
-            anchors = self.header_fields.T.gather(0, seqs[:, self.headers]).sum(-1)
-            return anchors + self.e_hop1_pair[slots, seqs[:, i], seqs[:, j]].sum(-1)
+            return self._header_energy(seqs) + self.e_hop1_pair[slots, seqs[:, i], seqs[:, j]].sum(-1)
         b_idx3 = torch.arange(N_BLOCKS_PER_ORDER, device=self.device)[None, :]
 
         # 3-mer
@@ -1231,10 +1470,10 @@ class ExactBlockTreeSolver:
         sequences: torch.Tensor,
         family_ids: torch.Tensor,
     ) -> torch.Tensor:
-        """Compute exact paired ``E_true^{(m_n)}(S_n)`` for ``sequences [N, 256]`` and ``family_ids [N]``."""
+        """Compute exact paired ``E_true^{(m_n)}(S_n)`` for ``sequences [N, L]`` and ``family_ids [N]``."""
         seqs = sequences.to(device=self.device, dtype=torch.long)
         fids = family_ids.to(dtype=torch.long).cpu().numpy()
-        e_univ = self.compute_universal_energy(seqs)
+        e_univ = self._shared_energy(seqs)
 
         h_batch = torch.tensor(self.ham.site_fields[fids], dtype=torch.float64, device=self.device)
         e_sites = h_batch.gather(dim=-1, index=seqs[:, :, None]).squeeze(-1).sum(dim=-1)
@@ -1271,10 +1510,10 @@ class ExactBlockTreeSolver:
         if n_fams <= 0:
             raise ValueError(f"Empty family_range={family_range}")
 
-        e_univ = self.compute_universal_energy(seqs)  # [N]
+        e_univ = self._shared_energy(seqs)  # [N]
         dtype = torch.float64 if self.ham.domain_pairs is not None else torch.float32
         one_hot = torch.nn.functional.one_hot(seqs, num_classes=VOCAB_AA).to(dtype)
-        one_hot_flat = one_hot.reshape(n_seq, SEQ_LEN * VOCAB_AA)
+        one_hot_flat = one_hot.reshape(n_seq, self.seq_len * VOCAB_AA)
 
         all_nll_nats = torch.empty((n_seq, n_fams), dtype=torch.float64, device=self.device)
         k_arange = torch.arange(self.ham.contact_edges.shape[1], device=self.device)[None, :, None]
@@ -1284,7 +1523,7 @@ class ExactBlockTreeSolver:
             c_sz = end - start
             # Fast GEMM for site fields: [N, 5120] @ [5120, c_sz]
             h_mat = torch.tensor(
-                self.ham.site_fields[start:end].reshape(c_sz, SEQ_LEN * VOCAB_AA).T,
+                self.ham.site_fields[start:end].reshape(c_sz, self.seq_len * VOCAB_AA).T,
                 dtype=dtype,
                 device=self.device,
             )
@@ -1318,7 +1557,7 @@ class ExactBlockTreeSolver:
         best_nats, best_rel_idx = all_nll_nats.min(dim=-1)
         best_family_ids = best_rel_idx + f_lo
         log_mix_prob = torch.logsumexp(-all_nll_nats, dim=-1) - math.log(float(n_fams))
-        denom = float(SEQ_LEN) * LN2
+        denom = float(self.seq_len) * LN2
         return best_nats / denom, (-log_mix_prob) / denom, best_family_ids
 
     @torch.no_grad()
@@ -1329,9 +1568,9 @@ class ExactBlockTreeSolver:
         seed: int,
         batch_size: int = 4096,
     ) -> np.ndarray:
-        """Draw exact zero-burn-in equilibrium ancestral samples ``uint8[N, 256]`` on GPU/CPU."""
+        """Draw exact zero-burn-in equilibrium ancestral samples ``uint8[N, L]`` on GPU/CPU."""
         n_total = int(family_ids.shape[0])
-        out = np.empty((n_total, SEQ_LEN), dtype=np.uint8)
+        out = np.empty((n_total, self.seq_len), dtype=np.uint8)
         gen = torch.Generator(device=self.device)
         gen.manual_seed(int(seed))
 
@@ -1355,10 +1594,10 @@ class ExactBlockTreeSolver:
     @torch.no_grad()
     def _sample_batch(self, fids: np.ndarray, gen: torch.Generator) -> np.ndarray:
         bsz = int(fids.shape[0])
-        h = torch.tensor(self.ham.site_fields[fids], dtype=torch.float64, device=self.device)  # [B, 256, 20]
+        h = torch.tensor(self.ham.site_fields[fids], dtype=torch.float64, device=self.device)  # [B, L, 20]
         if self.ham.domain_pairs is not None:
             return self._sample_domains(fids, h, gen)
-        seqs = torch.zeros((bsz, SEQ_LEN), dtype=torch.long, device=self.device)
+        seqs = torch.zeros((bsz, self.seq_len), dtype=torch.long, device=self.device)
         b_arange = torch.arange(bsz, device=self.device)
 
         # 1) Ancestral sampling of 16 x 3-hop chords: sample (u2, s_i3) -> (u1, s_i2) -> (s_i0, s_i1)
@@ -1558,12 +1797,12 @@ class ExactBlockTreeSolver:
         contact_rel_pos: torch.Tensor | None = None,
         contact_couplings: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute exact float64 single-site marginals ``p_site [B, 256, 20]`` and ``log_z [B]`` via cavity BP."""
+        """Compute exact float64 single-site marginals ``p_site [B, L, 20]`` and ``log_z [B]`` via cavity BP."""
         h = site_fields.to(device=self.device, dtype=torch.float64)
         if self.ham.domain_pairs is not None:
-            return self._domain_pairs(h, contact_block_ids, contact_couplings)
+            return self._domain_stars(h, contact_block_ids, contact_couplings)
         bsz = h.shape[0]
-        p_site = torch.zeros((bsz, SEQ_LEN, VOCAB_AA), dtype=torch.float64, device=self.device)
+        p_site = torch.zeros((bsz, self.seq_len, VOCAB_AA), dtype=torch.float64, device=self.device)
 
         # 1) Exact 3-hop chords forward-backward
         h_c = h[:, self.chords, :]
@@ -1762,10 +2001,10 @@ class ExactBlockTreeSolver:
             raise ValueError("Cannot compute MLM-15% Bayes entropy on empty sequences")
 
         # Build exact 7-pass disjoint mask groups per sequence
-        groups_np = np.empty((n_seq, SEQ_LEN), dtype=np.int16)
+        groups_np = np.empty((n_seq, self.seq_len), dtype=np.int16)
         for i in range(n_seq):
             rng_i = np.random.Generator(np.random.PCG64([int(eval_seed), int(i)]))
-            groups_np[i] = (rng_i.permutation(SEQ_LEN) % int(n_groups)).astype(np.int16)
+            groups_np[i] = (rng_i.permutation(self.seq_len) % int(n_groups)).astype(np.int16)
 
         aa_grid = torch.arange(VOCAB_AA, device=self.device, dtype=torch.long)[None, None, :]
         pin_inf = torch.tensor(1.0e25, dtype=torch.float64, device=self.device)
@@ -1773,7 +2012,7 @@ class ExactBlockTreeSolver:
         sum_mlm_f_bits = 0.0
         sum_ar_h_bits = 0.0
         sum_ar_f_bits = 0.0
-        denom_seq = float(SEQ_LEN) * LN2
+        denom_seq = float(self.seq_len) * LN2
 
         for start in range(0, n_seq, batch_size):
             end = min(n_seq, start + batch_size)
@@ -1813,8 +2052,8 @@ class ExactBlockTreeSolver:
                 b_bits_h += torch.where(mask_g, -torch.log2(p_h_true), torch.zeros_like(p_h_true)).sum(dim=-1)
                 b_bits_f += torch.where(mask_g, -torch.log2(p_f_true), torch.zeros_like(p_f_true)).sum(dim=-1)
 
-            sum_mlm_h_bits += float((b_bits_h / float(SEQ_LEN)).sum().item())
-            sum_mlm_f_bits += float((b_bits_f / float(SEQ_LEN)).sum().item())
+            sum_mlm_h_bits += float((b_bits_h / float(self.seq_len)).sum().item())
+            sum_mlm_f_bits += float((b_bits_f / float(self.seq_len)).sum().item())
 
         l_h_mlm = sum_mlm_h_bits / float(n_seq)
         l_f_mlm = sum_mlm_f_bits / float(n_seq)
@@ -1841,7 +2080,7 @@ def compute_multihop_circuit_targets(
       - ``hop1_chord``: ``uint8[N, 16]`` (values ``0..3`` at ``chords[:, 1]``)
       - ``hop2_chord``: ``uint8[N, 16]`` (values ``0..3`` at ``chords[:, 2]``)
       - ``hop3_chord``: ``uint8[N, 16]`` (values ``0..3`` at ``chords[:, 3]``)
-      - ``pos_labels``: ``int8[N, 3, 256]`` (``0..3`` at active hop positions, ``-1`` elsewhere)
+      - ``pos_labels``: ``int8[N, 3, L]`` (``0..3`` at active hop positions, ``-1`` elsewhere)
     """
     seqs = np.asarray(sequences, dtype=np.int64)
     n_seq = seqs.shape[0]
@@ -1851,7 +2090,7 @@ def compute_multihop_circuit_targets(
     u2 = ham.g2_table[q_idx, u1, sc[:, :, 2]]           # uint8[N, 16]
     u3 = ham.g3_perm[q_idx, u2]                         # uint8[N, 16]
 
-    pos_labels = np.full((n_seq, 3, SEQ_LEN), -1, dtype=np.int8)
+    pos_labels = np.full((n_seq, 3, ham.seq_len), -1, dtype=np.int8)
     pos_labels[:, 0, ham.multihop_chords[:, 1]] = u1.astype(np.int8)
     pos_labels[:, 1, ham.multihop_chords[:, 2]] = u2.astype(np.int8)
     pos_labels[:, 2, ham.multihop_chords[:, 3]] = u3.astype(np.int8)
@@ -2074,7 +2313,7 @@ def build_synthetic_hamiltonian(
     )
 
     solver = ExactBlockTreeSolver(ham, device=dev)
-    zero_field = torch.zeros((1, SEQ_LEN, VOCAB_AA), dtype=torch.float64, device=dev)
+    zero_field = torch.zeros((1, ham.seq_len, VOCAB_AA), dtype=torch.float64, device=dev)
     ham.log_z_univ = float(solver.compute_log_z_from_fields(zero_field).item())
 
     log_z_fams = np.empty(n_families, dtype=np.float64)

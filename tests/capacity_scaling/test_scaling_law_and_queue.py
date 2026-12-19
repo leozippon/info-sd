@@ -239,12 +239,17 @@ def test_clustered_law(form):
         [dict(item, P_sat=1e6 / len(item["cluster_counts"])) for item in items], form
     )
     assert pinned["status"] == "refused_bound_pinned"
-    assert pinned["parameters"] is pinned["predictions"] is predict_blind_p_sat(pinned, [5]) is None
+    # A constrained diagnostic curve can still be drawn, but cannot drive extrapolation.
+    assert pinned["parameters"] and len(pinned["predictions"]) == len(items)
+    assert predict_blind_p_sat(pinned, [5]) is None
     superlinear = [
         dict(item, P_sat=capacity(len(item["cluster_counts"]), item["cluster_counts"][0], alpha=1.4))
         for item in items
     ]
-    assert fit_clustered_scaling_law(superlinear, form)["status"] == "refused_bound_pinned"
+    ceiling = fit_clustered_scaling_law(superlinear, form)
+    assert ceiling["status"] == "ok" and ceiling["alpha_at_upper_bound"]
+    assert ceiling["alpha"] == pytest.approx(1) and ceiling["alpha_ci95"][1] == 1
+    assert predict_blind_p_sat(ceiling, [32] * 256) == pytest.approx(ceiling["predictions"][6])
 
 
 def test_passive_law():

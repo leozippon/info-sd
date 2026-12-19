@@ -23,19 +23,27 @@ from src.infosd.capacity_scaling.study import (
     GRID_WAVES,
     INDEX,
     JOINT_STUDIES,
+    MOE_SWEEP,
     P0_STUDIES,
     UNSTAGEABLE,
     WAVES,
     cell_directory,
+    completes_right_edge,
     gpu_allocation,
     load_config,
+    moe_sweep_variants,
     read_sealed_json,
     seed_count,
+    select_cells,
     staged_cells,
     study_cells,
+    wave_seed_indices,
 )
 from src.infosd.capacity_scaling.trainer import compute_adaptive_schedule, valid_receipt
 from src.infosd.core.io import write_json_with_sha256
+
+
+TOP_RUNGS = LADDER_RUNGS[-3:]
 
 
 def rung_counts(config):
@@ -45,27 +53,33 @@ def rung_counts(config):
     }
 
 
-def receipt_path(root, config, name, seed_idx, rung):
-    return root / cell_directory(name, seed_idx) / config["arch"] / config["objective"] / f"{rung}.json"
+def rung_stem(rung, model):
+    # Expert variants share a rung, so the expert count keeps their receipts apart.
+    return f"{rung}_experts{model['n_experts']}" if model and "n_experts" in model else rung
 
 
-def make_task(config, cell, seed_idx, rung, p, d, slots_per_gpu):
+def receipt_path(root, config, name, seed_idx, rung, model=None):
+    stem = rung_stem(rung, model)
+    return root / cell_directory(name, seed_idx) / config["arch"] / config["objective"] / f"{stem}.json"
+
+
+def make_task(config, cell, seed_idx, rung, p, d, slots_per_gpu, model=None):
     arch, objective = config["arch"], config["objective"]
+    paths = [receipt_path(Path(config[root]), config, cell["name"], seed_idx, rung, model)
+             for root in ("output_root", "checkpoint_root")]
     data = Path(config["data_root"]) / cell_directory(cell["name"], seed_idx)
     gpus, slots = gpu_allocation(p, d, slots_per_gpu)
     steps = compute_adaptive_schedule(d)["S_total"]
     return dict(
         dataset=cell["name"], role=cell["role"], benchmark=config["benchmark"], arch=arch,
-        objective=objective, rung=rung, model={}, compile=p >= 1_000_000 or steps >= 1200,
+        objective=objective, rung=rung, model=model or {}, compile=p >= 1_000_000 or steps >= 1200,
         early_stop=True, seed=config["seed"] + seed_idx, seed_idx=seed_idx,
         train_path=str(data / "train.npz"),
         holdout_H_paths=[str(data / f"holdout_H_set{i}.npz") for i in range(3)],
         holdout_F_paths=[str(data / f"holdout_F_set{i}.npz") for i in range(3)],
         loader={"min_homolog_sequences": 8} if "alpha" not in cell else {},
         D=d, P_total=p, estimated_steps=steps, gpus_per_task=gpus, gpu_slots=slots,
-        output_path=str(receipt_path(Path(config["output_root"]), config, cell["name"], seed_idx, rung)),
-        checkpoint_path=str(receipt_path(Path(config["checkpoint_root"]), config, cell["name"],
-                                         seed_idx, rung).with_suffix(".pt")),
+        output_path=str(paths[0]), checkpoint_path=str(paths[1].with_suffix(".pt")),
     )
 
 
@@ -153,7 +167,32 @@ def turning_tasks(config, cell, measured, root, spine):
                 yield rung, spine[rung], i
 
 
-def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_gpu=3, inventory=None):
+def build_moe_sweep_manifest(config, *, receipts=None, slots_per_gpu=3, inventory=None):
+    """Fixed-active expert sweeps: every variant keeps the base rung's active count and adds routed experts."""
+    sweep = config[MOE_SWEEP]
+    moe = dict(config, arch=sweep["arch"])
+    if inventory is None:
+        inventory = staged_cells(config)
+    root = Path(receipts or config["output_root"])
+    tasks = []
+    for cell, rung, n_experts in moe_sweep_variants(config):
+        measured = inventory.get(cell["name"], {})
+        model = {"n_experts": n_experts}
+        p = backbone_parameter_count(ladder_config(moe["arch"], rung, moe["objective"], **model))
+        for i in sweep["seed_indices"]:
+            if str(i) not in measured:
+                raise ValueError(f"Stage {cell['name']}, seed {i} before building its expert sweep")
+            if not valid_receipt(receipt_path(root, moe, cell["name"], i, rung, model)):
+                tasks.append(make_task(moe, cell, i, rung, p, measured[str(i)], slots_per_gpu, model))
+    return dict(benchmark=config["benchmark"], wave="all", stage=MOE_SWEEP, tasks=tasks)
+
+
+def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_gpu=3, inventory=None,
+                   names=None):
+    if stage == MOE_SWEEP:
+        if wave is not None or names:
+            raise ValueError("The expert sweep runs on its configured anchor cells")
+        return build_moe_sweep_manifest(config, receipts=receipts, slots_per_gpu=slots_per_gpu, inventory=inventory)
     if stage not in ("base", "refine") or (wave is not None and wave not in WAVES):
         raise ValueError("Unknown stage or wave")
     if slots_per_gpu < 1 or (config["arch"], config["objective"]) != ("dense_transformer", "mlm_15"):
@@ -162,6 +201,8 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
         inventory = staged_cells(config)
     root = Path(receipts or config["output_root"])
     cells = list(study_cells(config))
+    selected = {c["name"] for c in select_cells(cells, wave, names)}
+    seeds = wave_seed_indices(config, wave)
     unstageable = inventory.get(UNSTAGEABLE, {})
     spine = rung_counts(config)
     cutoffs = saturation_cutoffs(
@@ -171,7 +212,7 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
     excluded = {}
     for cell in sorted(cells, key=lambda c: min(WAVES.index(w) for w in c["waves"])):
         name = cell["name"]
-        if wave is not None and wave not in cell["waves"]:
+        if name not in selected:
             continue
         if name in unstageable:
             excluded[name] = unstageable[name]
@@ -183,7 +224,7 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
         if name not in inventory:
             raise ValueError(f"Stage {name} before building its manifest")
         measured = inventory[name]
-        expected = range(seed_count(cell, max(measured.values()), turning=True))
+        expected = [i for i in range(seed_count(cell, max(measured.values()), turning=True)) if i in seeds]
         if not set(map(str, expected)) <= measured.keys() or any(d < 1 for d in measured.values()):
             raise ValueError(f"Incomplete paired data inventory for {name}")
         d = max(measured.values())
@@ -199,9 +240,14 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
                 rungs = rungs[: rungs.index(config[wave]["max_rung"]) + 1]
             variants = [(r, spine[r], i) for r in rungs for i in range(seed_count(cell, d))]
         for rung, p, i in variants:
+            if i not in seeds:
+                continue
             task = make_task(config, cell, i, rung, p, measured[str(i)], slots_per_gpu)
             if not valid_receipt(receipt_path(root, config, name, i, rung)):
                 tasks.append(task)
+    edge = {c["name"] for c in cells if completes_right_edge(c)}
+    # Finish the right edge first: its cells and top rungs fix the large-M asymptote of the surface.
+    tasks.sort(key=lambda task: 2 - (task["dataset"] in edge) - (bool(edge) and task["rung"] in TOP_RUNGS))
     return dict(benchmark=config["benchmark"], wave=wave or "all", stage=stage,
                 tasks=tasks, saturated_depth_cells=skipped, unrefined_cells=waiting, unstageable_cells=excluded)
 
@@ -247,6 +293,8 @@ def build_joint_manifest(
             membership = cells[task["dataset"]]
             (early if "coarse_anchor" in membership or "blind" in membership else late).append(task)
         early.sort(key=lambda task: task["role"] != "blind")
+        if MOE_SWEEP in config:
+            early.extend(build_moe_sweep_manifest(config, **options)["tasks"])
         waves[benchmark] = (refined["tasks"], ignition + early, late)
         milestones[benchmark] = {
             "saturated_depth_cells": base["saturated_depth_cells"],
@@ -269,13 +317,14 @@ def main():
     parser.add_argument("--receipts", type=Path)
     parser.add_argument("--inventory-root", type=Path, help="Root of locally mirrored staged inventories for --joint")
     parser.add_argument("--wave", choices=WAVES)
-    parser.add_argument("--stage", choices=("base", "refine"), default="base")
+    parser.add_argument("--cells", nargs="+", help="Cell names or suffixes such as M64_n128")
+    parser.add_argument("--stage", choices=("base", "refine", MOE_SWEEP), default="base")
     parser.add_argument("--slots-per-gpu", type=int, default=3)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.joint:
-        if args.wave or args.data_root:
-            parser.error("--joint uses each study's configured data root and all waves")
+        if args.wave or args.cells or args.data_root or args.stage == MOE_SWEEP:
+            parser.error("--joint uses each study's configured data root and all configured waves and sweeps")
         root = args.output_root or Path("results/capacity_scaling")
         manifest = build_joint_manifest(
             output_root=root, checkpoint_root=args.checkpoint_root or Path("checkpoints/capacity_scaling"),
@@ -291,8 +340,8 @@ def main():
         if path := getattr(args, key):
             config[key] = str(path)
     manifest = build_manifest(config, args.wave, stage=args.stage, receipts=args.receipts,
-                              slots_per_gpu=args.slots_per_gpu)
-    stem = f"{args.wave or 'all'}_{args.stage}"
+                              slots_per_gpu=args.slots_per_gpu, names=args.cells)
+    stem = f"{args.wave or ('cells' if args.cells else 'all')}_{args.stage}"
     write_json_with_sha256(args.output or Path(config["output_root"]) / "manifests" / f"{stem}.json", manifest)
 
 

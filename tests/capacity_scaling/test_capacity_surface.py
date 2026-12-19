@@ -6,24 +6,30 @@ import pytest
 from src.infosd.capacity_scaling import scaling_law as law
 
 
-def test_surface_blind_scale_and_curve():
-    planted = dict(P_global=42000, A=82000, alpha=0.74, n_half=21, gamma=1.55, L_0=4.22, tau=0.48)
+@pytest.mark.parametrize("unseen_decay", [False, True])
+def test_surface_blind_scale_and_curve(unseen_decay):
+    # The unseen-family loss is either flat in P or falls from L_F0 to its width-dependent floor.
+    planted = dict(P_global=42000, A=82000, alpha=0.74, n_half=21, gamma=1.55, L_0=4.22, tau=0.48, kappa=2.1)
 
     def dataset(name, counts):
         d = sum(counts) * 180
         t = (np.array(counts) - 1) ** 1.55
         share = t / (t + 20**1.55)
         k = 42000 + 82000 * sum(share)**0.74
-        level = 3.65 + 0.37 / (1 + len(counts) / 45) - 0.78 * np.average(share, weights=counts)
+        breadth = sum(counts)**2 / sum(n**2 for n in counts)
+        blind_floor = 3.65 + 0.37 / (1 + breadth / 45)
+        evaluated = share[np.array(counts) > 1]
+        remote = 0.25 * sum(share)**2 / (45**2 + sum(share)**2)
+        level = blind_floor - 0.78 * (evaluated.mean() if len(evaluated) else 0) - remote
         denom = math.log1p((k / 1e4)**(1 / 0.48))
         rungs = [
             dict(
                 P_total=p,
-                L_F_cal=4,
+                L_F_cal=blind_floor + (4.26 - blind_floor) * law._phi(math.log(p), 3e5, 0.6) * unseen_decay,
                 SE=0.002,
-                L_H_cal=level + (4.22 - level) * math.log1p((k / p)**(1 / 0.48)) / denom,
+                L_H_cal=4.22 - (4.22 - level) * (1 - math.log1p((k / p)**(1 / 0.48)) / denom)**2.1,
             )
-            for p in np.geomspace(10000, 1e9, 15)
+            for p in np.geomspace(10000, 1e9, 11)
         ]
         return dict(
             dataset=name,
@@ -35,7 +41,7 @@ def test_surface_blind_scale_and_curve():
             L_inf=level,
         )
 
-    train = [dataset(f"M{m}_n{n}", [n] * m) for m in (8, 32, 128, 512) for n in (1, 4, 16, 64, 128, 512)]
+    train = [dataset(f"M{m}_n{n}", [n] * m) for m in (8, 32, 128, 512, 2048) for n in (1, 4, 16, 64, 128, 512)]
     targets = [
         dataset("few", [512] * 16),
         dataset("many", [8] * 1024),
@@ -52,9 +58,27 @@ def test_surface_blind_scale_and_curve():
     assert law.fit_continuous_capacity_surface(no_tokens + [missing]) == law.fit_continuous_capacity_surface(no_tokens)
     assert not fit["joint"]["pinned"] and not fit["collapse"]["pinned"]
     assert fit["joint"]["params"] == pytest.approx(
-        dict(planted, L_global_inf=3.65, g_M=0.37, M_0=45, g_cluster=0.78), rel=1e-5
+        dict(planted, L_global_inf=3.65, g_M=0.37, M_0=45, g_cluster=0.78, g_remote=0.25), rel=1e-5
     )
     assert fit["collapse"]["params"] == pytest.approx(planted, rel=1e-5)
+    # The bracket holds the planted asymptote strictly inside: below the lowest measured floor and above
+    # the asymptote extrapolated at the slowest admitted width decay.
+    anchor = fit["global_loss_anchor"]
+    # The fitted transition is resolved even below half the log spacing of this grid.
+    assert 0.35 < fit["joint"]["params"]["tau"] < 0.5 * math.log(1e5) / 10
+    for key, value in fit["joint"]["params"].items():
+        lo, hi = fit["joint"]["uncertainty"][key]["ci95"]
+        assert lo <= value <= hi
+    assert anchor["lower"] < 3.65 < anchor["upper"] == pytest.approx(3.65 + 0.37 / (1 + 2048 / 45))
+    assert anchor["nu_F"] == law.NU_F_MIN and anchor["n_widths"] == 5
+    assert "P_F" not in anchor and "tau_F" not in anchor
+    # A rebounding tail after the lowest unseen-family loss is homolog overfitting and leaves the bracket unchanged.
+    rebound = [dict(item, rungs=item["rungs"] + [dict(item["rungs"][-1], P_total=2e9, L_F_cal=4.3)]) for item in train]
+    widths = [len(item["cluster_counts"]) for item in train]
+    assert law._global_loss_bracket([item["rungs"] for item in rebound], widths) == pytest.approx(anchor)
+    few_widths = [item for item in no_tokens if len(item["cluster_counts"]) > 32]
+    assert "global_loss_anchor" not in law.fit_continuous_capacity_surface(few_widths)
+    assert fit["joint"]["params"]["P_global"] > law.P_MIN
     assert fit["metrics"]["r2"] == pytest.approx(1)
     assert fit["metrics"]["rmse"] < 1e-7 < fits["token_1d"]["metrics"]["rmse"]
     assert fit["metrics"]["mean_abs_log_error"] < 1e-6
@@ -78,6 +102,39 @@ def test_surface_blind_scale_and_curve():
         law.fit_continuous_capacity_surface([dict(train[0], cluster_counts=[0]), *train[1:]])
     with pytest.raises(ValueError, match="surface"):
         law.fit_continuous_capacity_surface(train, form="invalid")
+
+
+def test_surface_pools_seed_variance_once_and_preserves_observed_envelope():
+    fold, seed = 0.0018, 0.03
+    rows = [dict(P_total=1e5, L_H_cal=4.0, n_seeds=1, SE_3=fold)]
+    rows.extend(dict(P_total=p, L_H_cal=3.9, n_seeds=3, SEM=sd / math.sqrt(3),
+                     SE_3=math.hypot(fold, sd) / math.sqrt(3))
+                for p, sd in zip((2e5, 4e5, 8e5), (0.0, seed, 0.2)))
+    variance = law._seed_variance([rows])
+    assert variance == pytest.approx(seed**2)
+    _, _, env, sigma = law._surface_rows(rows, variance)
+    assert env == pytest.approx(law._surface_rows(rows)[2])
+    assert sigma**2 - 0.001**2 == pytest.approx([
+        fold**2 + seed**2, (fold**2 + seed**2) / 3, (fold**2 + seed**2) / 3, (fold**2 + 0.2**2) / 3,
+    ])
+    assert law._seed_variance([rows[:1]]) == 0
+
+
+def test_surface_separates_total_demand_from_evaluated_cluster_gain():
+    params = dict(P_global=1e5, A=1e4, alpha=0.8, n_half=21, gamma=1, L_0=4.2,
+                  L_global_inf=3.85, M_0=100, g_M=0.2, g_cluster=0.7, g_remote=0.3)
+    counts = [{"1": 50}, {"1": 50, "21": 2, "201": 1}, {"21": 100}, {"21": 10000}]
+    inputs = law._surface_inputs([dict(cluster_counts=c) for c in counts], "clustered_hill")
+    scale, floor = law._surface_scales(params, inputs)
+    effective = np.array([0, 1 + 10 / 11, 50, 5000])
+    assert scale == pytest.approx(1e5 + 1e4 * effective**0.8)
+    mean = np.array([0, effective[1] / 3, 0.5, 0.5])
+    width = np.array([50, (50 + 42 + 201)**2 / (50 + 2 * 21**2 + 201**2), 100, 10000])
+    assert law._training_breadth(*inputs) == pytest.approx(width)
+    remote = 0.3 * effective**2 / (100**2 + effective**2)
+    assert floor == pytest.approx(3.85 + 0.2 / (1 + width / 100) - 0.7 * mean - remote)
+    assert 3.85 - 0.35 - 0.3 < floor[-1] < floor[-2]
+
 
 def test_right_censored_blind_ladder_is_scored_by_its_whole_curve():
     def dataset(name, m, n, top=1e9):
@@ -178,10 +235,13 @@ def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(t
     from scripts.capacity_scaling.analyze_capacity_scaling import _is_companion, analyze, write_summaries
     from src.infosd.capacity_scaling.study import load_config, study_cells
     from src.infosd.capacity_scaling.trainer import valid_receipt
-    from src.infosd.synthetic_pool.hamiltonian import DOMAIN_PRIOR_BITS
+    from src.infosd.synthetic_pool.hamiltonian import HamiltonianConfig
 
+    prior, length = (getattr(HamiltonianConfig.coherent_domains(1.0), key) for key in ("domain_prior_bits", "seq_len"))
     config = dict(load_config(), data_root=str(tmp_path), alphas=[1.0])
-    config.pop("ignition_gate")
+    for section in ("ignition_gate", "gate2_pilot"):
+        config.pop(section)
+    config["moe_sweep"] = dict(config["moe_sweep"], anchors={"M8_n32": "rung1"})
     config["grid"] = dict(breadth_depths=[32], depth_widths=[16],
                           breadth=dict(coarse_anchor=[8, 32, 128], fine_fill=[]),
                           depth=dict(coarse_anchor=[1, 8], fine_fill=[]))
@@ -189,21 +249,33 @@ def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(t
     for cell in study_cells(config):
         m, n = cell["M"], cell["n"]
         s = {1: 0.0, 8: 0.3, 32: 0.8}[n]
-        k = 4 * m * DOMAIN_PRIOR_BITS * s
+        k = 4 * m * prior * s
         scale, level = 5e4 + k / 0.03, 3.9 - 1.1 * s
-        truth[1.0, m, n] = {0: dict(D_tokens=m * n * 256, K_cluster_true_bits=k, K_reuse_true_bits=k + 80,
+        truth[1.0, m, n] = {0: dict(D_tokens=m * n * length, K_cluster_true_bits=k, K_reuse_true_bits=k + 80,
                                     delta_h_reuse_star=1.4, distinct_motif_tables=4 * m,
-                                    archetype_prior_bits=DOMAIN_PRIOR_BITS)}
+                                    archetype_prior_bits=prior)}
         receipts.extend(
             dict(dataset=cell["name"], arch=config["arch"], objective=config["objective"], rung=f"rung{i}",
-                 P_total=p, D=m * n * 256, seed=config["seed"], cluster_counts=[n] * m, SE_3=0.002, L_F_cal=4.1,
+                 P_total=p, D=m * n * length, seed=config["seed"], cluster_counts=[n] * m, SE_3=0.002, L_F_cal=4.1,
                  L_T=2.0, L_H_cal=level + (4.2 - level) * law._phi(np.log(p), scale, 0.45),
                  config=dict(role="calibration"))
             for i, p in enumerate(np.geomspace(5.6e4, 4e6, 10))
         )
+    # Fixed-active expert receipts on the anchor stay out of the dense ladder and feed the sweep table.
+    anchor = next(r for r in receipts if r["dataset"].endswith("M8_n32") and r["rung"] == "rung1")
+    for experts in config["moe_sweep"]["n_experts"]:
+        receipts.append(dict(
+            anchor, arch="sparse_moe", P_total=anchor["P_total"] + (experts - 2) * 3e5, P_active=anchor["P_total"],
+            L_H_cal=anchor["L_H_cal"] - 0.01 * experts, config=dict(role="calibration", model=dict(n_experts=experts)),
+        ))
     summary = analyze(receipts, config=config, truth=truth, bootstrap_draws=25)
     statuses = {row["dataset"]: row["status"] for row in summary["saturation"]}
     assert "refused_unsaturated" in statuses.values() and len(statuses) == 5
+    sweep, = summary["moe_sweep"]
+    assert sweep["dataset"] == anchor["dataset"] and sweep["n_experts"] == [2, 4, 8, 16, 32, 64]
+    # The anchor's dense ladder stops below its knee here, so there is no matched scale to exchange against.
+    assert statuses[anchor["dataset"]] == "refused_unsaturated" and sweep["status"] == "refused_no_dense_matched_scale"
+    assert any(row.get("dataset") == anchor["dataset"] for row in summary["moe_sweep"])
     assert {"saturation", "fits", "missing_ladders", "n_receipts", "unstageable_cells", "blind_contrasts",
             "mdl_tracking"} <= summary.keys()
     assert {"L_F_cal", "L_T"} <= summary["saturation"][0]["rungs"][0].keys()
@@ -222,6 +294,42 @@ def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(t
         assert valid_receipt(tmp_path / "out" / name)
     table = json.loads((tmp_path / "out" / "surface_fits.json").read_text())
     assert _is_companion(table) and table["rows"] == json.loads(json.dumps(summary["surface_fits"]))
+
+
+def test_routed_capacity_ratio_is_the_iso_loss_exchange_rate():
+    scale, level, ratio = 3e6, 3.2, 0.35
+
+    def loss(p):
+        return level + (4.2 - level) * law._phi(np.log(p), scale, 0.4)
+
+    dense = [dict(P_total=p, L_H_cal=loss(p)) for p in np.geomspace(5e4, 4e8, 40)]
+    active = 4e5
+
+    def sweep(top):
+        return [dict(P_total=active + routed, P_active=active, L_H_cal=loss(active + ratio * routed))
+                for routed in np.r_[0, np.geomspace(1e5, top, 40)]]
+
+    fit = law.estimate_routed_capacity_ratio(dense, sweep(1e8), scale)
+    assert fit["status"] == "ok" and fit["L_iso"] == pytest.approx(loss(scale), abs=1e-3)
+    assert fit["c2_over_c1"] == pytest.approx(ratio, rel=0.02)
+    assert fit["P_2_star"] == pytest.approx((scale - active) / ratio, rel=0.02)
+    # A sweep that stops short of the dense loss bounds the ratio from above.
+    short = law.estimate_routed_capacity_ratio(dense, sweep(2e6), scale)
+    assert short["status"] == "censored" and "c2_over_c1" not in short
+    assert short["c2_over_c1_upper_bound"] == pytest.approx((scale - active) / 2e6) and (scale - active) / 2e6 > ratio
+    assert law.estimate_routed_capacity_ratio(dense, sweep(1e8), active / 2)["status"] == "refused_base_not_undercapacity"
+    assert law.estimate_routed_capacity_ratio(dense, sweep(1e8), None)["status"] == "refused_no_dense_matched_scale"
+    assert law.estimate_routed_capacity_ratio(dense, sweep(1e8), 1e9)["status"] == "refused_matched_scale_outside_ladder"
+
+
+def test_hill_share_is_overflow_safe_and_zero_for_singletons():
+    n = np.array([1.0, 2.0, 21.0, 512.0, 1e12])
+    for gamma in (0.05, 1.5, 16.0):
+        t = (n - 1) ** gamma
+        np.testing.assert_allclose(law._hill_share(n, 21.0, gamma), t / (t + 20.0**gamma), rtol=1e-12, atol=1e-300)
+    with np.errstate(all="raise"):
+        share = law._hill_share(np.array([1.0, 1e300]), 1.01, 16.0)
+    assert share[0] == 0 and share[1] == 1
 
 
 def test_anchored_limits_and_log_slope():

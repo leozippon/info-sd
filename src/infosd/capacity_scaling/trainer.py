@@ -242,7 +242,15 @@ def _updates(split, budget, world, seed, *, max_micro_tokens=None):
     return groups
 
 
+# Bits per residue just under the uniform prior H_0 = log2(20). A loss above it has not ignited.
+UNIGNITED_LOSS = 4.25
+# Gap in bits per residue under which the homolog and training losses show no gain over unseen families.
+ZERO_CLUSTER_GAIN = 0.02
+MIN_IGNITION_STEPS = 20_000
+
+
 def _regime_stop(trajectory, total):
+    """Stop on two memorization rebounds or on a three-milestone plateau of an ignited model."""
     if len(trajectory) < 4 or trajectory[-1]["step"] < 0.20 * total:
         return False
     best = select_cross_fitted_trajectory_optimum(trajectory[:-2])
@@ -253,9 +261,18 @@ def _regime_stop(trajectory, total):
     def means(key):
         return np.array([np.mean([r[key] for r in point["folds"]]) for point in trajectory[-3:]])
 
-    pool, train = means("L_H_pool_cal"), means("L_T_test")
+    pool, train, unseen = means("L_H_pool_cal"), means("L_T_test"), means("L_F_pool_cal")
+    # On the uniform plateau flat losses and their noise are a saddle point, not convergence or memorization.
+    if train[-1] > UNIGNITED_LOSS or pool[-1] > UNIGNITED_LOSS:
+        return False
+    step = trajectory[-1]["step"]
     rebound = (pool > best_pool + 0.02) & ((means("delta_cal_H_pool") > 0.08) | (pool - train > 0.25))
-    plateau = trajectory[-1]["step"] >= 0.50 * total and np.ptp(pool) < 0.003 and np.ptp(train) < 0.005
+    plateau = step >= 0.50 * total and np.ptp(pool) < 0.003 and np.ptp(train) < 0.005
+    # A model level with its unseen-family loss has learned the global structure only. Cluster
+    # structure can ignite late, so that plateau has to outlast the ignition budget.
+    zero_gain = unseen[-1] - pool[-1] < ZERO_CLUSTER_GAIN and unseen[-1] - train[-1] < ZERO_CLUSTER_GAIN
+    if zero_gain and step < max(MIN_IGNITION_STEPS, int(0.85 * total)):
+        plateau = False
     return bool(rebound[-2:].all() or plateau)
 
 

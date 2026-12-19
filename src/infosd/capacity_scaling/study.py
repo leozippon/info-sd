@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from .trainer import valid_receipt
+from ..synthetic_pool.hamiltonian import HamiltonianConfig
 
 ROOT = Path(__file__).resolve().parents[3]
 CONFIGS = ROOT / "configs/capacity_scaling"
@@ -18,8 +19,10 @@ INDEX = "staged_datasets.json"
 UNSTAGEABLE = "unstageable_cells"
 TRUTH = "synthetic_domain_true_demand.json"
 GRID_WAVES = ("coarse_anchor", "fine_fill")
-WAVES = ("ignition_gate", *GRID_WAVES, "blind")
+PILOT_WAVE = "gate2_pilot"
+WAVES = ("ignition_gate", PILOT_WAVE, *GRID_WAVES, "blind")
 SEED_INDICES = (0, 1, 2)
+MOE_SWEEP = "moe_sweep"
 
 
 def load_config(path=DEFAULT_CONFIG):
@@ -41,6 +44,9 @@ def study_cells(config):
     for m in ignition.get("M", []):
         for n in ignition["n"]:
             coordinates[m, n]
+    pilot = config.get(PILOT_WAVE, {})
+    if unknown := set(pilot.get("cells", ())) - {f"M{m}_n{n}" for m, n in coordinates}:
+        raise ValueError(f"Pilot cells outside the grid: {sorted(unknown)}")
 
     for alpha in config.get("alphas", [None]):
         prefix = config["benchmark"]
@@ -49,6 +55,8 @@ def study_cells(config):
         for (m, n), (breadth, depth) in sorted(coordinates.items()):
             is_ignition = m in ignition.get("M", []) and n in ignition["n"]
             waves = breadth | depth | ({"ignition_gate"} if is_ignition else set())
+            if alpha is not None and alpha == pilot.get("alpha") and f"M{m}_n{n}" in pilot["cells"]:
+                waves.add(PILOT_WAVE)
             yield dict(
                 name=f"{prefix}_M{m}_n{n}", M=m, n=n, breadth=sorted(breadth),
                 depth=sorted(depth), waves=[wave for wave in WAVES if wave in waves],
@@ -75,6 +83,39 @@ def study_cells(config):
                 yield dict(name=f"{source}_capped{cap}", budget=blind["D_cal"] * multiplier, **control, **common)
 
 
+def select_cells(cells, wave=None, names=None):
+    """Keep the cells of a wave and, when names are given, those whose name is or ends with one of them."""
+    chosen = [c for c in cells if wave is None or wave in c["waves"]]
+    if names:
+        matches = {s: [c for c in chosen if c["name"] == s or c["name"].endswith(f"_{s}")] for s in names}
+        if unmatched := [s for s, found in matches.items() if not found]:
+            raise ValueError(f"No cell matches {unmatched}")
+        chosen = [c for c in chosen if any(c in found for found in matches.values())]
+    return chosen
+
+
+def wave_seed_indices(config, wave):
+    """Seed indices a wave stages and trains. Only a wave that names its seeds narrows them."""
+    return tuple(config.get(wave, {}).get("seed_indices", SEED_INDICES)) if wave else SEED_INDICES
+
+
+def synthetic_pool_config(config, alpha, seed_idx=0):
+    """The pool of a synthetic study, the one source of its sequence length and contact mode."""
+    return HamiltonianConfig.coherent_domains(alpha, master_seed=config["seed"] + seed_idx)
+
+
+def moe_sweep_variants(config):
+    """Yield ``(cell, base rung, n_experts)`` of the fixed-active expert sweeps on the anchor cells."""
+    sweep = config[MOE_SWEEP]
+    cells = {c["name"]: c for c in study_cells(config)}
+    prefix = f"{config['benchmark']}_alpha_{sweep['alpha']:g}".replace(".", "p")
+    for anchor, rung in sweep["anchors"].items():
+        if f"{prefix}_{anchor}" not in cells:
+            raise ValueError(f"Expert sweep anchor {anchor} is outside the grid")
+        for n_experts in sweep["n_experts"]:
+            yield cells[f"{prefix}_{anchor}"], rung, n_experts
+
+
 def cell_directory(name, seed_idx):
     return Path(f"seed_{seed_idx}") / name
 
@@ -90,10 +131,18 @@ def read_sealed_json(path):
     return json.loads(Path(path).read_text())
 
 
+def completes_right_edge(cell):
+    """The widest MMseqs2 calibration cells and the largest blind budgets fix the large-M asymptote."""
+    if cell["role"] == "blind":
+        return cell["multiplier"] >= 64
+    return cell["M"] >= 512 and cell["name"].startswith("mmseqs_natural")
+
+
 def seed_count(cell, d, *, turning=False):
     if cell["role"] == "blind":
-        return {8: 3, 16: 3 if turning else 2, 32: 2 if turning else 1, 64: 1, 128: 1}[cell["multiplier"]]
-    if cell["M"] <= 128 or d <= 5_000_000:
+        return {8: 3, 16: 3 if turning else 2, 32: 3, 64: 3, 128: 3}[cell["multiplier"]]
+    # Right-edge cells carry three seeds on every rung, top rungs included.
+    if cell["M"] <= 128 or completes_right_edge(cell) or d <= 5_000_000:
         return 3
     return 3 if turning else 1
 

@@ -21,7 +21,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.capacity_scaling import analyze_capacity_scaling
-from scripts.capacity_scaling.build_scaling_manifest import build_joint_manifest
+from scripts.capacity_scaling.build_scaling_manifest import build_joint_manifest, rung_stem
 from scripts.capacity_scaling.run_capacity_scaling import read_manifest
 from scripts.capacity_scaling.run_spot_queue import find_slots, task_resources
 from src.infosd.capacity_scaling.study import CONFIGS, INDEX, JOINT_STUDIES, P0_STUDIES, ROOT, TRUTH, load_config
@@ -289,8 +289,9 @@ def configured_checkpoint_root(args):
         for task in read_manifest(args.manifest):
             if task.get("benchmark") in JOINT_STUDIES:
                 path = PurePosixPath(task["checkpoint_path"])
+                stem = rung_stem(task["rung"], task.get("model"))
                 canonical = (task["benchmark"], f"seed_{task['seed_idx']}", task["dataset"],
-                             task["arch"], task["objective"], f"{task['rung']}.pt")
+                             task["arch"], task["objective"], f"{stem}.pt")
                 if path.parts[-6:] != canonical:
                     raise ValueError("Existing manifest has a noncanonical checkpoint path")
                 roots.add(args.repo / path.parents[5])
@@ -385,7 +386,8 @@ def run_fleet(client, args, stopped):
                     if receipts[benchmark] and inputs != summaries.get(benchmark):
                         refresh_summary(root, benchmark, receipts[benchmark], inventory)
                         summaries[benchmark] = inputs
-                except RETRYABLE:
+                except Exception:
+                    # A summary is a derived view. No edge case in its analysis may stop the fleet.
                     LOG.exception("Could not refresh the %s summary. Retrying after the polling interval.", benchmark)
                     done = False
             if done:

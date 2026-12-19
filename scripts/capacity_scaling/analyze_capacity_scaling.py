@@ -18,6 +18,7 @@ from src.infosd.capacity_scaling.scaling_law import (
     compare_capacity_surfaces,
     compare_demand_capacity_surfaces,
     cluster_histogram,
+    estimate_routed_capacity_ratio,
     estimate_saturation_scale,
     evaluate_regret_bracket,
     fit_clustered_scaling_law,
@@ -32,9 +33,12 @@ from src.infosd.capacity_scaling.study import (
     TRUTH,
     UNSTAGEABLE,
     load_config,
+    MOE_SWEEP,
+    moe_sweep_variants,
     read_sealed_json,
     staged_cells,
     study_cells,
+    synthetic_pool_config,
 )
 from src.infosd.capacity_scaling.trainer import valid_receipt
 from src.infosd.core.io import sha256_file, write_json_with_sha256
@@ -143,16 +147,16 @@ def _analyze_legacy(receipts, *, bootstrap_draws, min_rungs):
 
 
 def load_truth(path, *, master_seed=None):
-    from src.infosd.synthetic_pool.hamiltonian import DOMAIN_PRIOR_BITS
-
     doc = read_sealed_json(path)
     if master_seed is not None and doc["master_seed"] != master_seed:
         raise ValueError("Synthetic demand seed mismatch")
     groups = defaultdict(dict)
+    # Geometry and contact mode are the same for every alpha and seed.
+    pool = synthetic_pool_config(dict(seed=doc.get("master_seed", 0)), 1.0)
     for row in doc["cells"]:
         key = row["alpha"], row["M"], row["n"]
         seed = row.get("seed_idx", 0)
-        if row.get("archetype_prior_bits") != DOMAIN_PRIOR_BITS:
+        if (row.get("archetype_prior_bits"), row.get("contact_mode")) != (pool.domain_prior_bits, pool.contact_mode):
             raise ValueError("Incompatible synthetic archetype. Regenerate analytical demand.")
         if seed in groups[key] or row["source"] != "synthetic_domain":
             raise ValueError("Invalid or duplicate analytical cell")
@@ -205,7 +209,7 @@ def surface_tables(fits, demand):
             for kind in kinds:
                 report = fit[kind]
                 row = dict(common, fit=kind, status=report["status"],
-                           **{k: report.get(k) for k in ("r2", "rmse", "mae", "pinned", "params")})
+                           **{k: report.get(k) for k in ("r2", "rmse", "mae", "pinned", "params", "uncertainty")})
                 if kind == "joint":
                     row.update({"blind_" + k.removeprefix("blind_"): v for k, v in fit.get("metrics", {}).items()})
                 surfaces.append(row)
@@ -229,7 +233,9 @@ def surface_tables(fits, demand):
     return surfaces, predictions
 
 
-def ladder_metadata(rows, cell, base_seed):
+def ladder_metadata(rows, cell, config):
+    base_seed = config["seed"]
+    seq_len = synthetic_pool_config(config, cell["alpha"]).seq_len if "alpha" in cell else None
     seeds = {}
     for r in rows:
         seed = r.get("seed", r["config"].get("seed", base_seed))
@@ -243,7 +249,7 @@ def ladder_metadata(rows, cell, base_seed):
             raise ValueError(f"Inconsistent dataset within seed {idx} for {cell['name']}")
         if "M" in cell and counts != {str(cell["n"]): cell["M"]}:
             raise ValueError(f"Unexpected grid geometry for {cell['name']}")
-        budget = cell.get("budget", cell["M"] * cell["n"] * 256 if "alpha" in cell else r["D"])
+        budget = cell.get("budget", cell["M"] * cell["n"] * seq_len if seq_len else r["D"])
         cap = cell.get("cap", cell.get("prune_cap"))
         if r["D"] != budget or (cap and max(depth) > cap):
             raise ValueError(f"Unexpected budget or cap for {cell['name']}")
@@ -304,6 +310,28 @@ def blind_contrasts(items):
     return contrasts
 
 
+def expert_sweeps(receipts, config, items):
+    """Score each fixed-active expert sweep against the dense ladder of its anchor cell."""
+    sweep = config[MOE_SWEEP]
+    reports = []
+    for name, rung in sorted({(cell["name"], rung) for cell, rung, _ in moe_sweep_variants(config)}):
+        by_experts = defaultdict(list)
+        for row in receipts:
+            experts = row["config"].get("model", {}).get("n_experts")
+            if (row["dataset"], row["arch"], row["objective"], row["rung"]) == (
+                name, sweep["arch"], config["objective"], rung,
+            ) and experts in sweep["n_experts"] and row.get("L_H_cal") is not None:
+                by_experts[experts].append(row)
+        rows = [dict(n_experts=experts, **{key: mean(r[key] for r in runs) for key in ("P_total", "P_active", "L_H_cal")})
+                for experts, runs in sorted(by_experts.items())]
+        dense = items.get(name, {})
+        reports.append(dict(
+            dataset=name, rung=rung, n_experts=[r["n_experts"] for r in rows],
+            **estimate_routed_capacity_ratio(dense.get("rungs", ()), rows, dense.get("P_sat")),
+        ))
+    return reports
+
+
 def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs=8):
     if config is None:
         return _analyze_legacy(receipts, bootstrap_draws=bootstrap_draws, min_rungs=min_rungs)
@@ -319,7 +347,7 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
     items = {}
     for name, rows in sorted(ladders.items()):
         cell = specs[name]
-        metadata = ladder_metadata(rows, cell, config["seed"])
+        metadata = ladder_metadata(rows, cell, config)
         rungs = aggregate_multiseed_rungs(rows)
         estimate = estimate_saturation_scale(rungs, bootstrap_draws=bootstrap_draws, min_rungs=min_rungs)
         items[name] = dict(dataset=name, arch=config["arch"], objective=config["objective"],
@@ -344,6 +372,7 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
         unstageable_cells=unstageable,
         blind_contrasts=blind_contrasts(items),
         mdl_tracking=evaluate_synthetic_mdl_tracking(synthetic, cell_truth),
+        **({MOE_SWEEP: expert_sweeps(receipts, config, items)} if MOE_SWEEP in config else {}),
     )
 
 
@@ -358,11 +387,15 @@ def write_summaries(summary, output_dir):
         if name in summary:
             write_json_with_sha256(root / f"{name}.json", dict(table=name, rows=summary[name]))
     for name, rows in summary.items():
-        if not rows or not isinstance(rows, list) or not isinstance(rows[0], dict):
+        if not isinstance(rows, list) or (not rows and name not in PRIMARY_TABLES):
             continue
+        if rows and not isinstance(rows[0], dict):
+            continue
+        # A study without a blind wave still exports a header-only prediction table.
+        fields = list(dict.fromkeys(k for row in rows for k in row)) if rows else ["scope", "form", "dataset"]
         path = root / f"{name}.csv"
         with path.open("w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for row in rows for k in row)))
+            writer = csv.DictWriter(f, fieldnames=fields)
             writer.writeheader()
             for row in rows:
                 writer.writerow(
@@ -383,20 +416,28 @@ def _is_companion(doc):
     )
 
 
+def receipt_paths(root):
+    """List the visible JSON files considered by a receipt directory scan."""
+    return sorted(
+        path for path in root.rglob("*.json")
+        if path.name != INDEX and not any(part.startswith(".") for part in path.relative_to(root).parts)
+    )
+
+
+def has_new_receipts(root, since_ns):
+    """Test freshness without treating analysis exports or manifests as run receipts."""
+    return any(
+        path.stat().st_mtime_ns > since_ns and not _is_companion(json.loads(path.read_text()))
+        for path in receipt_paths(root)
+    )
+
+
 def load_receipts(sources):
     """Read explicit receipt files and every run receipt below directory sources."""
     receipts = []
     for source in sources:
         scanned = source.is_dir()
-        paths = [source]
-        if scanned:
-            paths = sorted(
-                p
-                for p in source.rglob("*.json")
-                if not any(part.startswith(".") for part in p.relative_to(source).parts)
-                # The staged dataset inventory is synced beside receipts without a checksum.
-                and p.name != INDEX
-            )
+        paths = receipt_paths(source) if scanned else [source]
         for path in paths:
             valid = valid_receipt(path)
             if not valid and scanned:

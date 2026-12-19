@@ -69,6 +69,9 @@ class BackboneConfig:
     aux_coarse_weight: float = 1.0
     dropout: float = 0.0
     max_seq_len: int = 512
+    # None partitions one dense feedforward block across the default experts (matched total).
+    # A count keeps the top-k experts equal to one dense block (fixed active) and adds routed capacity.
+    n_experts: int | None = None
 
     def __post_init__(self):
         if self.arch not in ARCH_NAMES or self.objective not in ("ar", "mlm_15"):
@@ -79,6 +82,10 @@ class BackboneConfig:
             raise ValueError("Expected 64-dimensional heads and positive sequence length")
         if not 0 <= self.dropout < 1 or (self.dropout and self.arch != "dense_transformer"):
             raise ValueError("Residual dropout requires a dense transformer and 0 <= dropout < 1")
+        if self.n_experts is not None and (
+            self.arch != "sparse_moe" or type(self.n_experts) is not int or self.n_experts < SparseMoE.top_k
+        ):
+            raise ValueError("A fixed-active expert count requires a sparse MoE and at least top-k experts")
 
 
 def _lattice_shape(d, layers, ff):
@@ -106,8 +113,11 @@ def backbone_parameter_count(cfg):
     heads = INPUT_VOCAB_SIZE + VOCAB_SIZE + 1
     heads += STRUCT_3DI_VOCAB * cfg.use_input_3di + 5 * cfg.use_aux_coarse + 20 * cfg.use_aux_3di
     mixer = 3 * d * d + 8 * d if cfg.arch == "gated_conv" else 4 * d * d + 2 * cfg.head_dim
-    router = SparseMoE.n_experts if cfg.arch == "sparse_moe" else 0
-    return heads * d + cfg.n_layers * (mixer + d * (2 + 3 * cfg.d_ff + router))
+    hidden = router = 0
+    if cfg.arch == "sparse_moe":
+        router, width = SparseMoE.expert_shape(cfg.d_ff, cfg.n_experts)
+        hidden = router * width
+    return heads * d + cfg.n_layers * (mixer + d * (2 + 3 * (hidden or cfg.d_ff) + router))
 
 
 def _shape(cfg):
@@ -226,13 +236,21 @@ def _dispatch_experts_bmm(tokens, expert, weights, w_gate_up, w_down):
 
 
 class SparseMoE(nn.Module):
-    n_experts = 8
+    matched_total_experts = 8
     top_k = 2
 
-    def __init__(self, d, width=None):
+    @classmethod
+    def expert_shape(cls, width, n_experts=None):
+        """Expert count and hidden width of each expert for a dense feedforward width."""
+        if n_experts is None:
+            # Match total FF parameters across architectures by partitioning the hidden units.
+            return cls.matched_total_experts, width // cls.matched_total_experts
+        # Fixed active capacity: the top-k experts together hold one dense feedforward block.
+        return n_experts, width // cls.top_k
+
+    def __init__(self, d, width, n_experts=None):
         super().__init__()
-        # Match total FF parameters across architectures by partitioning the hidden units.
-        width = d if width is None else width // self.n_experts
+        self.n_experts, width = self.expert_shape(width, n_experts)
         self.router = nn.Linear(d, self.n_experts, bias=False)
         self.w_gate_up = nn.Parameter(torch.empty(self.n_experts, 2 * width, d))
         self.w_down = nn.Parameter(torch.empty(self.n_experts, d, width))
@@ -334,7 +352,7 @@ class Block(nn.Module):
         self.mix_norm = RMSNorm(d)
         self.ff_norm = RMSNorm(d)
         self.mixer = GatedConv(cfg, layer) if cfg.arch == "gated_conv" else Attention(cfg)
-        self.ff = SparseMoE(d, cfg.d_ff) if cfg.arch == "sparse_moe" else SwiGLU(d, cfg.d_ff)
+        self.ff = SparseMoE(d, cfg.d_ff, cfg.n_experts) if cfg.arch == "sparse_moe" else SwiGLU(d, cfg.d_ff)
 
     def forward(self, x, valid_mask, rope, has_pad, attention_bias):
         mask_3d = valid_mask.unsqueeze(-1)

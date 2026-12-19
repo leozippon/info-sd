@@ -126,6 +126,44 @@ def test_regime_stop_requires_two_rebounds_or_stable_losses():
     assert not trainer._regime_stop(trajectory, 50)
 
 
+def _plateau(steps, *, h, f, train):
+    trajectory = [_point(step, h, f) for step in steps]
+    for point in trajectory:
+        for row in point["folds"]:
+            row["L_T_test"] = train
+    return trajectory
+
+
+def test_regime_stop_waits_for_ignition():
+    total = 40_000
+    early, late = (14_000, 16_000, 18_000, 20_000), (28_000, 30_000, 32_000, 34_000)
+    # An ignited model with cluster gain stops on a plateau after half the budget.
+    assert trainer._regime_stop(_plateau(early, h=3.2, f=3.9, train=3.0), total)
+    # The uniform saddle point is flat on every tier. No plateau or rebound may end it at any step.
+    for h, train in ((H_0, H_0), (4.26, 4.0), (4.0, 4.26)):
+        for steps in (early, late):
+            assert not trainer._regime_stop(_plateau(steps, h=h, f=H_0, train=train), total)
+    unignited = _plateau(early, h=4.2, f=H_0, train=3.5)
+    for point in unignited[-2:]:
+        for row in point["folds"]:
+            row.update(L_H_pool_cal=4.30)
+    assert not trainer._regime_stop(unignited, total)
+    for point in unignited[-2:]:
+        for row in point["folds"]:
+            row.update(L_H_pool_cal=4.24)
+    assert trainer._regime_stop(unignited, total)
+    # A global plateau has no cluster gain: homolog and training losses sit on the unseen-family loss.
+    stalled = dict(h=3.914, f=3.916, train=3.91)
+    assert not trainer._regime_stop(_plateau(early, **stalled), total)
+    assert not trainer._regime_stop(_plateau((30_000, 31_000, 32_000, 33_999), **stalled), total)
+    assert trainer._regime_stop(_plateau(late, **stalled), total)
+    # A short budget never ends a zero-gain plateau before its minimum ignition steps.
+    assert not trainer._regime_stop(_plateau((16_000, 17_000, 18_000, 19_999), **stalled), 20_000)
+    # Either gap alone is cluster gain or memorization, so the ordinary plateau rule applies.
+    assert trainer._regime_stop(_plateau(early, h=3.914, f=3.916, train=3.80), total)
+    assert trainer._regime_stop(_plateau(early, h=3.80, f=3.916, train=3.91), total)
+
+
 def test_rescore_receipt_trajectories(tmp_path, capsys):
     root, output = tmp_path / "receipts", tmp_path / "copies"
     relative = "dense_transformer/ar/p0056k.json"

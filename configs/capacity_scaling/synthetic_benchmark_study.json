@@ -66,5 +66,38 @@
       128
     ],
     "max_rung": "p23p0m"
+  },
+  "gate2_pilot": {
+    "alpha": 1.0,
+    "seed_indices": [
+      0
+    ],
+    "cells": [
+      "M16_n512",
+      "M64_n16",
+      "M64_n128",
+      "M256_n512",
+      "M512_n512"
+    ]
+  },
+  "moe_sweep": {
+    "arch": "sparse_moe",
+    "alpha": 1.0,
+    "seed_indices": [
+      0
+    ],
+    "n_experts": [
+      2,
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "anchors": {
+      "M64_n128": "p0646k",
+      "M256_n128": "p02p41m",
+      "M256_n512": "p02p41m"
+    }
   }
 }

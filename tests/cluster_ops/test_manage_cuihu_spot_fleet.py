@@ -10,7 +10,7 @@ import pytest
 
 from scripts.cluster_ops import manage_cuihu_spot_fleet as fleet
 from src.infosd.core.io import write_json_with_sha256
-from src.infosd.synthetic_pool.hamiltonian import DOMAIN_PRIOR_BITS
+from src.infosd.synthetic_pool.hamiltonian import HamiltonianConfig
 
 
 def job(gpus, status, age, *, now=2000):
@@ -132,6 +132,27 @@ def test_reconcile_replaces_preempted_worker_and_drains_after_sync(tmp_path):
     assert fleet.reconcile(client, tasks, prefix, args, stopped)
 
 
+def test_configured_checkpoint_root_accepts_sparse_moe_tasks(tmp_path):
+    args = SimpleNamespace(
+        manifest=tmp_path / "joint.json", repo=PurePosixPath("/shared/repo"), checkpoint_root=None,
+    )
+    root = PurePosixPath("expert-checkpoints")
+    benchmark, dataset, rung = "synthetic_benchmark", "synthetic_benchmark_alpha_1_M64_n128", "p0646k"
+    tail = root / benchmark / "seed_0" / dataset
+    task = dict(benchmark=benchmark, dataset=dataset, seed_idx=0, objective="mlm_15", rung=rung)
+    dense = dict(task, arch="dense_transformer", model={},
+                 checkpoint_path=str(tail / "dense_transformer/mlm_15" / f"{rung}.pt"))
+    moe = dict(task, arch="sparse_moe", model={"n_experts": 8},
+               checkpoint_path=str(tail / "sparse_moe/mlm_15" / f"{rung}_experts8.pt"))
+    write_json_with_sha256(args.manifest, {"tasks": [dense, moe]})
+    assert fleet.configured_checkpoint_root(args) == args.repo / root
+
+    moe["checkpoint_path"] = str(tail / "sparse_moe/mlm_15" / f"{rung}.pt")
+    write_json_with_sha256(args.manifest, {"tasks": [dense, moe]})
+    with pytest.raises(ValueError, match="noncanonical checkpoint path"):
+        fleet.configured_checkpoint_root(args)
+
+
 def test_first_receipt_sync_creates_remote_directory(tmp_path, monkeypatch):
     client = fleet.Cuihu("compute")
     calls = []
@@ -221,6 +242,37 @@ def test_fleet_recovers_and_republishes_after_new_receipt(tmp_path, monkeypatch,
     assert any(record.exc_info and record.exc_info[1] is error for record in caplog.records)
 
 
+def test_fleet_survives_any_summary_failure(tmp_path, monkeypatch, caplog):
+    args = SimpleNamespace(
+        manifest=tmp_path / "joint.json", remote_manifest=PurePosixPath("/shared/manifest.json"),
+        remote_receipts=PurePosixPath("/shared/receipts"), local_receipts=tmp_path / "receipts",
+        repo=PurePosixPath("/shared/repo"), checkpoint_root=PurePosixPath("/shared/checkpoints"),
+        inventory_root=tmp_path / "receipts", slots_per_gpu=3, job_prefix="infosd-scaling-joint-", interval=1,
+    )
+    for benchmark in fleet.JOINT_STUDIES:
+        (args.local_receipts / benchmark).mkdir(parents=True)
+        (args.local_receipts / benchmark / fleet.INDEX).write_text("{}")
+    write_json_with_sha256(args.local_receipts / "mmseqs_natural/seed_0/cell/dense_transformer/mlm_15/p0056k.json", {})
+    error = OverflowError("math range error")
+    calls = []
+
+    def refresh(root, benchmark, receipts, inventory):
+        calls.append(benchmark)
+        if len(calls) == 1:
+            raise error
+
+    ticks = []
+    client = SimpleNamespace(sync_receipts=lambda *_: None, upload_manifest=lambda *_: None)
+    stopped = SimpleNamespace(is_set=lambda: len(ticks) >= 4, wait=ticks.append)
+    monkeypatch.setattr(fleet, "build_joint_manifest", lambda **_: {"tasks": []})
+    monkeypatch.setattr(fleet, "reconcile", lambda *_: True)
+    monkeypatch.setattr(fleet, "refresh_summary", refresh)
+    fleet.run_fleet(client, args, stopped)
+    # The failed refresh is logged and retried on the next tick. The fleet then completes.
+    assert calls == ["mmseqs_natural", "mmseqs_natural"] and len(ticks) == 1
+    assert any(record.exc_info and record.exc_info[1] is error for record in caplog.records)
+
+
 def test_fleet_refreshes_surface_tables_when_fallback_truth_changes(tmp_path, monkeypatch):
     monkeypatch.setattr(fleet, "ROOT", tmp_path)
     args = SimpleNamespace(
@@ -239,6 +291,7 @@ def test_fleet_refreshes_surface_tables_when_fallback_truth_changes(tmp_path, mo
     receipt = {"complete": True}
     write_json_with_sha256(root / "seed_0/cell/dense_transformer/mlm_15/rung.json", receipt)
     truth_path = tmp_path / "results/demand_measurement/synthetic_controls" / fleet.TRUTH
+    pool = HamiltonianConfig.coherent_domains(0.5)
     seal_path = Path(f"{truth_path}.sha256")
     analyses, manifests = [], []
 
@@ -252,7 +305,7 @@ def test_fleet_refreshes_surface_tables_when_fallback_truth_changes(tmp_path, mo
     def sync(remote, local):
         if tick < 2:
             write_json_with_sha256(truth_path, {"master_seed": seed, "cells": [
-                dict(alpha=0.5, M=16, n=64, archetype_prior_bits=DOMAIN_PRIOR_BITS,
+                dict(alpha=0.5, M=16, n=64, archetype_prior_bits=pool.domain_prior_bits, contact_mode=pool.contact_mode,
                      source="synthetic_domain", K_cluster=100 + tick),
             ]})
         elif tick == 2:

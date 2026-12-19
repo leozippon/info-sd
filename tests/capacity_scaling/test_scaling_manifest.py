@@ -17,11 +17,15 @@ from src.infosd.capacity_scaling.study import (
     INDEX,
     JOINT_STUDIES,
     MMSEQS_CONFIG,
+    MOE_SWEEP,
     P0_STUDIES,
+    cell_directory,
+    completes_right_edge,
     gpu_allocation,
     load_config,
     seed_count,
     study_cells,
+    synthetic_pool_config,
 )
 from src.infosd.core.io import write_json_with_sha256
 
@@ -59,9 +63,9 @@ def staged_config(tmp_path, study=MMSEQS_CONFIG, *, inventory_dir=None):
     cells = {c["name"]: c for c in study_cells(config)}
     inventory = {}
     for name, c in cells.items():
-        d = c["budget"] if "budget" in c else 42_000_000 if "pruned_from" in c else c["M"] * c["n"] * 256
-        count = {32: 2, 64: 1, 128: 1}.get(c.get("multiplier"), 3)
-        inventory[name] = {str(i): d + (i if name.startswith("mmseqs_natural") else 0) for i in range(count)}
+        length = synthetic_pool_config(config, c["alpha"]).seq_len if "alpha" in c else 256
+        d = c["budget"] if "budget" in c else 42_000_000 if "pruned_from" in c else c["M"] * c["n"] * length
+        inventory[name] = {str(i): d + (i if name.startswith("mmseqs_natural") else 0) for i in range(3)}
     write_json_with_sha256(Path(config["data_root"]) / INDEX, inventory)
     return config, cells, inventory
 
@@ -93,7 +97,7 @@ def test_tiered_base_and_refinement(tmp_path):
     assert len(by_name["mmseqs_natural_M64_n512"]) == 3 * len(LADDER_RUNGS)
     assert len(by_name["mmseqs_natural_M512_n32"]) == 3 * len(LADDER_RUNGS)
     assert len(by_name[medium]) == len(LADDER_RUNGS)
-    for multiplier, k in ((8, 3), (16, 2), (32, 1), (64, 1), (128, 1)):
+    for multiplier, k in ((8, 3), (16, 2), (32, 3), (64, 3), (128, 3)):
         name = f"blind_natural_{multiplier}x"
         assert len(by_name[name]) == k * len(LADDER_RUNGS)
         assert {task["D"] for task in by_name[name]} == {4_000_000 * multiplier}
@@ -103,19 +107,26 @@ def test_tiered_base_and_refinement(tmp_path):
     pruned = "blind_natural_32x_pruned64"
     assert cells[pruned]["pruned_from"] == "blind_natural_32x"
     assert {t["D"] for t in by_name[pruned]} == {42_000_000}
-    assert len(by_name[pruned]) == len(LADDER_RUNGS)
+    assert len(by_name[pruned]) == 3 * len(LADDER_RUNGS)
+    # Right-edge cells and the three top rungs lead the queue, right-edge top rungs first.
+    edge = {name for name, c in cells.items() if completes_right_edge(c)}
+    assert edge == {"blind_natural_64x", "blind_natural_128x", *(n for n in cells if "_M512_" in n or "_M1024_" in n
+                                                                  or "_M2048_" in n)}
+    ranks = [2 - (t["dataset"] in edge) - (t["rung"] in LADDER_RUNGS[-3:]) for t in tasks]
+    assert ranks == sorted(ranks) and set(ranks) == {0, 1, 2}
+    assert all(len(by_name[name]) == 3 * len(LADDER_RUNGS) for name in edge)
 
     small = "mmseqs_natural_M64_n512"
     publish_ladder(config, cells[small], inventory[small], [0])
     assert small in build_manifest(config, stage="refine")["unrefined_cells"]
     publish_ladder(config, cells[small], inventory[small], [1, 2])
     publish_ladder(config, cells["blind_natural_16x"], inventory["blind_natural_16x"], [0, 1])
-    for name in (medium, "blind_natural_32x", "blind_natural_128x"):
-        publish_ladder(config, cells[name], inventory[name], [0])
+    publish_ladder(config, cells[medium], inventory[medium], [0])
+    publish_ladder(config, cells["blind_natural_128x"], inventory["blind_natural_128x"], [0, 1, 2])
     refined = build_manifest(config, stage="refine")
     assert small not in refined["unrefined_cells"]
     for name, indices in ((medium, {0, 1, 2}), ("blind_natural_16x", {0, 1, 2}),
-                          ("blind_natural_32x", {0, 1}), ("blind_natural_128x", {0})):
+                          ("blind_natural_128x", {0, 1, 2})):
         new = [t for t in refined["tasks"] if t["dataset"] == name]
         adaptive = [t for t in new if t["rung"] not in LADDER_RUNGS]
         assert adaptive and {t["seed_idx"] for t in new} == indices
@@ -134,6 +145,52 @@ def test_tiered_base_and_refinement(tmp_path):
     path.write_text("{}")
     with pytest.raises(ValueError, match="checksum"):
         read_manifest(path)
+
+
+def test_gate_two_pilot_and_expert_sweep_manifests(tmp_path):
+    config, cells, inventory = staged_config(tmp_path, CONFIGS / "synthetic_benchmark_study.json")
+    pilot = [c for c in cells.values() if "gate2_pilot" in c["waves"]]
+    assert sorted(c["name"].split("alpha_1_")[1] for c in pilot) == [
+        "M16_n512", "M256_n512", "M512_n512", "M64_n128", "M64_n16",
+    ]
+    # The pilot needs only its own cells and seed 0 staged, before the rest of the grid exists.
+    staged = {c["name"]: {"0": inventory[c["name"]]["0"]} for c in pilot}
+    tasks = build_manifest(config, "gate2_pilot", inventory=staged)["tasks"]
+    assert len(tasks) == 80 and {t["seed_idx"] for t in tasks} == {0}
+    assert {t["dataset"] for t in tasks} == set(staged) and {t["rung"] for t in tasks} == set(LADDER_RUNGS)
+    assert {(t["arch"], t["objective"], t["D"] % 384) for t in tasks} == {("dense_transformer", "mlm_15", 0)}
+    named = build_manifest(config, names=["alpha_1_M64_n128", "alpha_0p5_M8_n32"])["tasks"]
+    assert {t["dataset"].split("benchmark_")[1] for t in named} == {"alpha_1_M64_n128", "alpha_0p5_M8_n32"}
+    with pytest.raises(ValueError, match="No cell matches"):
+        build_manifest(config, names=["M3_n3"])
+    with pytest.raises(ValueError, match="Stage"):
+        build_manifest(config, inventory=staged)
+
+    sweep = build_manifest(config, stage=MOE_SWEEP, inventory=staged | {
+        "synthetic_benchmark_alpha_1_M256_n128": {"0": 256 * 128 * 384},
+    })
+    assert sweep["stage"] == MOE_SWEEP and len(sweep["tasks"]) == 18
+    dense = {t["output_path"] for t in tasks}
+    active = {}
+    for t in sweep["tasks"]:
+        experts = t["model"]["n_experts"]
+        cfg = ladder_config("sparse_moe", t["rung"], n_experts=experts)
+        assert t["arch"] == "sparse_moe" and t["seed_idx"] == 0 and t["P_total"] == backbone_parameter_count(cfg)
+        assert Path(t["output_path"]).name == f"{t['rung']}_experts{experts}.json"
+        assert Path(t["output_path"]).parts[-3:-1] == ("sparse_moe", "mlm_15") and t["output_path"] not in dense
+        assert Path(t["checkpoint_path"]).name == f"{t['rung']}_experts{experts}.pt"
+        routed = (experts - 2) // 2 * cfg.n_layers * 3 * cfg.d_model * cfg.d_ff
+        active.setdefault((t["dataset"], t["rung"]), set()).add(t["P_total"] - routed - cfg.n_layers * cfg.d_model * experts)
+    # Each anchor holds one active count, the dense count of its base rung, across its six expert counts.
+    assert {name.split("alpha_1_")[1]: rung for name, rung in active} == config[MOE_SWEEP]["anchors"]
+    assert all(counts == {rung_counts(config)[rung]} for (_, rung), counts in active.items())
+    assert len({t["output_path"] for t in sweep["tasks"]}) == 18
+    path = receipt_path(Path(config["output_root"]), dict(config, arch="sparse_moe"), sweep["tasks"][0]["dataset"], 0,
+                        sweep["tasks"][0]["rung"], sweep["tasks"][0]["model"])
+    write_json_with_sha256(path, {})
+    assert len(build_manifest(config, stage=MOE_SWEEP, inventory=inventory)["tasks"]) == 17
+    with pytest.raises(ValueError, match="anchor cells"):
+        build_manifest(config, "gate2_pilot", stage=MOE_SWEEP)
 
 
 def test_saturation_gate_preserves_breadth(tmp_path):
@@ -203,7 +260,7 @@ def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path)
     for t in tasks[len(refinement):]:
         name = t["benchmark"]
         membership = studies[name][1][t["dataset"]]["waves"]
-        early = any(w in membership for w in ("blind", "coarse_anchor")) or (
+        early = t["arch"] == "sparse_moe" or any(w in membership for w in ("blind", "coarse_anchor")) or (
             "ignition_gate" in membership and t["P_total"] <= ignition_limit
         )
         waves[2 if name == p1 else 0 if early else 1].append(t)
@@ -213,8 +270,17 @@ def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path)
     assert len({t["output_path"] for t in tasks}) == len(tasks)
     for t in tasks:
         tail = Path(t["benchmark"]) / f"seed_{t['seed_idx']}" / t["dataset"] / t["arch"] / t["objective"]
-        assert Path(t["output_path"]) == remote / tail / f"{t['rung']}.json"
-        assert Path(t["checkpoint_path"]) == checkpoints / tail / f"{t['rung']}.pt"
+        stem = f"{t['rung']}_experts{t['model']['n_experts']}" if t["arch"] == "sparse_moe" else t["rung"]
+        assert Path(t["output_path"]) == remote / tail / f"{stem}.json"
+        assert Path(t["checkpoint_path"]) == checkpoints / tail / f"{stem}.pt"
+
+    moe_tasks = [t for t in tasks if t["arch"] == "sparse_moe"]
+    assert len(moe_tasks) == 18 and {t["benchmark"] for t in moe_tasks} == {synthetic}
+    assert [t for t in before["tasks"] if t["arch"] == "sparse_moe"] == moe_tasks
+    for t in moe_tasks:
+        write_json_with_sha256(local / Path(t["output_path"]).relative_to(remote), {})
+    remaining = build_joint_manifest(**opts)["tasks"]
+    assert {t["output_path"] for t in remaining} == {t["output_path"] for t in tasks if t["arch"] != "sparse_moe"}
 
 
 def test_analysis_discovers_flat_and_seeded_receipts(tmp_path):
@@ -294,3 +360,40 @@ def test_slot_policy(p, d, expected):
     assert gpu_allocation(p, d, 3) == expected
     if p <= 8_500_000:
         assert gpu_allocation(p, d, 1) == (1, 1)
+
+
+def test_pilot_stages_and_schedules_in_an_overridden_scratch_root(tmp_path, monkeypatch):
+    import sys
+
+    from scripts.capacity_scaling import stage_clustered_benchmarks as staging
+
+    canonical = load_config()
+    # The committed study keeps the canonical roots. A pilot is isolated on the command line only.
+    assert canonical["data_root"] == "/mnt/c20250608/liuzipeng/infosd_datasets/synthetic_benchmark"
+    assert canonical["output_root"] == "results/capacity_scaling/synthetic_benchmark"
+
+    class Solver:
+        def __init__(self, ham, device):
+            self.seq_len = ham.config.seq_len
+
+        def sample_equilibrium_sequences(self, ids, *, seed, batch_size):
+            return np.random.default_rng(seed).integers(0, 20, (len(ids), self.seq_len), dtype=np.uint8)
+
+    monkeypatch.setattr(staging, "ExactBlockTreeSolver", Solver)
+    monkeypatch.setattr(staging, "build_synthetic_hamiltonian", lambda cfg, *, n_families, n_seen_families, device: (
+        SimpleNamespace(config=cfg, motif_table_ids=np.arange(n_seen_families), site_fields=np.arange(n_families))))
+    data, out, checkpoints = (tmp_path / name for name in ("scratch_data", "scratch_out", "scratch_checkpoints"))
+    pilot = ["--wave", "gate2_pilot", "--cells", "M64_n16"]
+    monkeypatch.setattr(sys, "argv", ["stage", "--data-root", str(data), "--device", "cpu", *pilot])
+    staging.main()
+    name = "synthetic_benchmark_alpha_1_M64_n16"
+    folder = data / cell_directory(name, 0)
+    assert (folder / "train.npz.sha256").is_file() and (data / INDEX).is_file()
+    monkeypatch.setattr(sys, "argv", ["manifest", "--data-root", str(data), "--output-root", str(out),
+                                      "--checkpoint-root", str(checkpoints), *pilot])
+    build_scaling_manifest.main()
+    tasks = read_manifest(out / "manifests" / "gate2_pilot_base.json")
+    assert len(tasks) == len(LADDER_RUNGS) and {t["dataset"] for t in tasks} == {name}
+    for task in tasks:
+        assert task["train_path"] == str(folder / "train.npz")
+        assert Path(task["output_path"]).is_relative_to(out) and Path(task["checkpoint_path"]).is_relative_to(checkpoints)

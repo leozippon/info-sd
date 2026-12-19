@@ -12,6 +12,8 @@ from scipy.stats import norm, spearmanr
 from .data import H_0
 
 EPSILONS = (0.005, 0.01, 0.015, 0.02)
+ALPHA_BOUNDS = (0.02, 1.0)
+KNEE_WIDTH_MAX = 4.0
 
 
 def aggregate_multiseed_rungs(rung_records):
@@ -51,7 +53,7 @@ def _aggregate_ladder(rungs):
             "dataset", "arch", "objective", "rung", "P_total", "n_layers", "d_model"
         ) if key in first}
         merged.update(calibration_status="ok", seeds=sorted(by_seed), n_seeds=k)
-        for key in ("L_H_cal", "L_F_cal", "L_T", "L_H", "L_F", "delta_h_global",
+        for key in ("D", "L_H_cal", "L_F_cal", "L_T", "L_H", "L_F", "delta_h_global",
                     "delta_h_cluster", "delta_h_reuse", "delta_h_instance"):
             if k > 1 and all(r.get(key) is not None for r in rows):
                 merged[key] = float(np.mean([r[key] for r in rows]))
@@ -80,13 +82,15 @@ def _eligible(records):
     return rows
 
 
-def _pinned(fit, bounds, indices=None):
+def _pinned(fit, bounds, indices=None, *, alpha_index=None):
     lower, upper = map(np.asarray, bounds)
-    mask, x = fit.active_mask, fit.x
+    pinned = (fit.active_mask != 0) | (np.minimum(fit.x - lower, upper - fit.x) <= 1e-5)
+    # Independent clusters can attain the physical ceiling exactly.
+    if alpha_index is not None and upper[alpha_index] - fit.x[alpha_index] <= 1e-5:
+        pinned[alpha_index] = False
     if indices is not None:
-        idx = list(indices)
-        lower, upper, mask, x = lower[idx], upper[idx], mask[idx], x[idx]
-    return bool(np.any(mask) or np.any(np.minimum(x - lower, upper - x) <= 1e-5))
+        pinned = pinned[list(indices)]
+    return bool(np.any(pinned))
 
 
 def _suppress_overcapacity_rebound(y, sigma):
@@ -125,7 +129,7 @@ def _log_scale(params, eps):
     return center - tau * (t + math.log(-math.expm1(-t)))
 
 
-def _tail_gate(x, y, weights):
+def _tail_gate(x, y, weights, parity=None):
     iso = _pav(y, weights)
     gain = H_0 - iso
     if gain[-1] < 0.03 - 1e-12:
@@ -139,14 +143,59 @@ def _tail_gate(x, y, weights):
     tail = (gain[-1] - gain[i]) / (x[-1] - x[i])
     peak = np.max((gain[2:] - gain[:-2]) / (x[2:] - x[:-2]))
     if tail > 0.015 and tail / max(peak, 1e-6) > 0.15:
+        # Only a slow, statistically unresolved last doubling entirely beyond
+        # token parity can be attributed to interpolation drift.
+        if (parity is not None and x[-3] > parity and x[i] >= parity and tail < 0.5 * peak
+                and gain[-1] - gain[i] <= 2 * math.sqrt(1 / weights[i] + 1 / weights[-1])):
+            return "check_drift"
         return "refused_unsaturated"
+
+
+def _drift_curve(x, params, excess):
+    level, b, center, drift = params
+    return level + b * np.maximum(center - x, 0) - drift * excess
+
+
+def _fit_drift_knee(x, y, sigma, excess, initial=None):
+    """Separate a sharp capacity knee from a slower trend in log(P/D) above parity.
+
+    The sharp hinge has no free width. Drift is zero at and below token parity,
+    so the fitted level is the undrifted knee plateau.
+    """
+    def residual(theta):
+        return (_drift_curve(x, theta, excess) - y) / sigma
+
+    def jacobian(theta):
+        _, b, center, _ = theta
+        return np.column_stack((np.ones_like(x), np.maximum(center - x, 0), b * (x < center), -excess)) / sigma[:, None]
+
+    bounds = ([0, 0, x[1], 0], [H_0 + 0.5, 5, x[-2], 5])
+    if initial is None:
+        starts = []
+        for center in x[1:-2]:
+            level_start = float(np.interp(center, x, y))
+            b_start = max(0.001, (y[0] - level_start) / (center - x[0]))
+            starts.append([level_start, b_start, center, 0.01])
+    else:
+        starts = [initial]
+    fits = (least_squares(residual, np.clip(start, *bounds), jac=jacobian, bounds=bounds)
+            for start in starts)
+    fit = min((f for f in fits if f.success), key=lambda f: f.cost, default=None)
+    if fit is None or np.linalg.matrix_rank(fit.jac) < 4:
+        return "refused_unidentified", None
+    _, b, center, drift = fit.x
+    if drift >= b or center >= x[-2] - 1e-5:
+        return "refused_unsaturated", None
+    if b * (center - x[0]) < 0.02:
+        return "saturated_below_grid", None
+    return "ok", fit.x
 
 
 def _fit_curve(x, y_env, sigma_env, initial=None):
     plateau = float(np.min(y_env[-3:]))
     bounds = (
         [max(0.0, plateau - 0.15), 1e-5, x[0] - 3.0, 0.02],
-        [min(H_0 + 0.5, float(y_env[-1]) + 0.15), 5.0, x[-1] + 3.0, 4.0],
+        [min(H_0 + 0.5, float(y_env[-1]) + 0.15), 5.0, x[-1] + 3.0, KNEE_WIDTH_MAX],
     )
 
     def residual(params):
@@ -265,7 +314,8 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
     y_env, sigma_env = _suppress_overcapacity_rebound(y_raw, sigma)
     weights_env = 1.0 / sigma_env**2
     iso = _pav(y_env, weights_env)
-    gate = _tail_gate(x, y_env, weights_env)
+    parity = math.log(np.median([r["D"] for r in rows])) if all(r.get("D") for r in rows) else None
+    gate = _tail_gate(x, y_env, weights_env, parity)
     if gate in ("refused_no_signal", "refused_unsaturated"):
         return dict(result, status=gate, P_sat_lower_bound=top if gate == "refused_unsaturated" else None)
     for eps in (0.01, 0.02):
@@ -276,14 +326,29 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
     if gate == "saturated_below_grid":
         result["P_iso_0.01"] = rows[0]["P_total"]
         return dict(result, status=gate, P_sat_upper_bound=rows[0]["P_total"])
-    status, params = _fit_curve(x, y_env, sigma_env)
+    status, params = (gate, None) if gate else _fit_curve(x, y_env, sigma_env)
+    excess = None
+    # A soft hinge at maximum width can absorb a whole second slope.
+    width_pinned = status == "ok" and params[3] >= KNEE_WIDTH_MAX - 1e-5
+    if parity is not None and x[-3] > parity and (width_pinned or status in ("check_drift", "refused_bound_pinned")):
+        drift_excess = np.maximum(x, parity) - parity
+        drift_status, drift_params = _fit_drift_knee(x, y_env, sigma_env, drift_excess)
+        if status != "ok" or drift_status == "ok":
+            excess, status, params = drift_excess, drift_status, drift_params
+        if status == "saturated_below_grid":
+            return dict(result, status=status, P_sat_upper_bound=rows[0]["P_total"])
+    if status == "refused_unsaturated" or (status == "ok" and params[2] > x[-1]):
+        return dict(result, status="refused_unsaturated", P_sat_lower_bound=top)
     if status != "ok":
         return dict(result, status=status)
-    # The knee is the half-slope point, independent of the total attainable gain.
-    ln_sat = params[2]
-    if ln_sat > x[-1]:
-        return dict(result, status="refused_unsaturated", P_sat_lower_bound=top)
-    fitted = _curve(x, params)
+    if excess is None:
+        level, b, center, tau = params.tolist()
+        fitted = _curve(x, params)
+    else:
+        level, b, center, drift = params.tolist()
+        tau = 0.0
+        fitted = _drift_curve(x, params, excess)
+        result["overcapacity_drift"] = drift
     if bootstrap_draws:
         rng = np.random.default_rng(seed)
         logs = []
@@ -291,12 +356,17 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         for _ in range(bootstrap_draws):
             sample = fitted + (y_env - fitted) * rng.choice([-1.0, 1.0], len(x))
             sample, draw_sigma = _suppress_overcapacity_rebound(sample, sigma_env)
-            draw_weights = 1.0 / draw_sigma**2
-            draw_gate = _tail_gate(x, sample, draw_weights)
-            if draw_gate:
-                above_ladder += int(draw_gate == "refused_unsaturated")
-                continue
-            status, draw = _fit_curve(x, sample, draw_sigma, initial=params)
+            if excess is None:
+                draw_gate = _tail_gate(x, sample, 1.0 / draw_sigma**2, parity)
+                if draw_gate and draw_gate != "check_drift":
+                    above_ladder += int(draw_gate == "refused_unsaturated")
+                    continue
+                status, draw = _fit_curve(x, sample, draw_sigma, initial=params)
+            else:
+                # Re-estimate both slopes. A noisy last difference alone cannot
+                # censor a draw with a resolved break and a slower residual slope.
+                status, draw = _fit_drift_knee(x, sample, draw_sigma, excess, initial=params)
+                above_ladder += int(status == "refused_unsaturated")
             if status == "ok":
                 value = draw[2]
                 # Retain fitted values beyond the ladder in the uncertainty
@@ -311,12 +381,12 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         result["ci_lo"], result["ci_hi"] = np.exp(np.quantile(logs, [0.025, 0.975])).tolist()
         q84, q16 = np.quantile(logs, [0.84134475, 0.15865525])
         result["se_ln_p_sat"] = float(max(1e-6, 0.5 * (q84 - q16)))
-    level, b, center, tau = params.tolist()
     knee = math.exp(center)
     ln_iso = math.log(result["P_iso_0.01"])
     regret = y_raw - level
     for eps in EPSILONS:
-        result[f"P_sat_{eps}"] = math.exp(_log_scale(params, eps))
+        crossing = _log_scale(params, eps) if tau else center - eps / b
+        result[f"P_sat_{eps}"] = math.exp(crossing)
     return dict(
         result,
         status="ok",
@@ -327,8 +397,8 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         b=b,
         x_0=center,
         tau_s=tau,
-        P_slope=math.exp(center + tau * math.log(b / 0.015 - 1)) if b > 0.015 else None,
-        isotonic_consistent=bool(abs(_log_scale(params, 0.01) - ln_iso) <= np.diff(x).max()),
+        P_slope=math.exp(center + tau * math.log(b / 0.015 - 1)) if b > 0.015 and tau else None,
+        isotonic_consistent=bool(abs(math.log(result["P_sat_0.01"]) - ln_iso) <= np.diff(x).max()),
         predictions=fitted.tolist(),
         L_H_cal_hat=fitted.tolist(),
         **_curve_metrics(y_raw, fitted),
@@ -353,16 +423,33 @@ def cluster_histogram(counts):
     return n.astype(float), freq
 
 
+GAMMA_MAX = 16.0
+
+
+def _hill_share(n, n_half, gamma):
+    """Depth saturation ``(n-1)^g / ((n-1)^g + (n_half-1)^g)`` in a form that cannot overflow. Zero at ``n <= 1``."""
+    n = np.asarray(n, float)
+    share = expit(gamma * (np.log(np.maximum(n - 1, 1e-300)) - math.log(n_half - 1)))
+    return np.where(n <= 1, 0.0, share)
+
+
 def _prediction(params, form, inputs):
     if form == "passive":
         return params["P_global"] + params["B"] * inputs ** params["beta"]
     n, freq = inputs
     if form == "hill":
-        t = (n - 1) ** params["gamma"]
-        s = t / (t + (params["n_half"] - 1) ** params["gamma"])
+        s = _hill_share(n, params["n_half"], params["gamma"])
     else:
         s = np.log(n) / (np.log(n) + params["kappa"])
     return float(params["P_global"] + params["A_coeff"] * (freq @ s) ** params["alpha"])
+
+
+def _fit_scale_parameters(residual, starts, bounds):
+    # Resolve shallow optima tightly enough to distinguish an active bound
+    # from an interior solution before reporting parameter uncertainty.
+    fits = (least_squares(residual, start, bounds=bounds, ftol=1e-11, xtol=1e-11, max_nfev=1500)
+            for start in starts)
+    return min((f for f in fits if f.success), key=lambda f: f.cost, default=None)
 
 
 def _fit_law(items, form):
@@ -386,9 +473,9 @@ def _fit_law(items, form):
         "P_global": (1e-3, 1e12),
         "A_coeff": (1e-8, 1e12),
         "B": (1e-12, 1e12),
-        "alpha": (0.02, 1.25),
+        "alpha": ALPHA_BOUNDS,
         "beta": (0.02, 1.25),
-        "gamma": (0.02, 8.0),
+        "gamma": (0.02, GAMMA_MAX),
         "n_half": (1.001, 1e6),
         "kappa": (0.001, 1e4),
     }
@@ -415,23 +502,21 @@ def _fit_law(items, form):
                 kappa=depth / 8,
             )
             starts.append(np.clip(np.log([start[k] for k in names]), *bounds))
-    fits = (least_squares(residual, start, bounds=bounds, method="trf") for start in starts)
-    fit = min((f for f in fits if f.success), key=lambda f: f.cost, default=None)
+    fit = _fit_scale_parameters(residual, starts, bounds)
     if fit is None:
         return dict(empty, status="refused_fit_failed")
-    if _pinned(fit, bounds):
-        return dict(empty, status="refused_bound_pinned")
-    if np.linalg.matrix_rank(fit.jac) < len(names):
-        return dict(empty, status="refused_unidentified")
+    pinned = _pinned(fit, bounds, alpha_index=names.index("alpha") if "alpha" in names else None)
+    if (pinned and form == "passive") or np.linalg.matrix_rank(fit.jac) < len(names):
+        return dict(empty, status="refused_bound_pinned" if pinned else "refused_unidentified")
     params = unpack(fit.x)
     predictions = [_prediction(params, form, data) for data in inputs]
-    uncertainty = {}
-    if "alpha" in params:
-        uncertainty = _alpha_stats(params["alpha"], fit, names.index("alpha"))
+    uncertainty = _law_uncertainty(fit, bounds, names)
     return dict(
-        **uncertainty,
+        uncertainty=uncertainty,
+        **(_alpha_stats(params["alpha"], uncertainty) if "alpha" in params else {}),
         r2_log=_r2(y, np.log(predictions), sigma),
-        status="ok",
+        rmse_log=float(np.sqrt(np.mean((y - np.log(predictions))**2))),
+        status="refused_bound_pinned" if pinned else "ok",
         saturation_form=form,
         parameters=params,
         **params,
@@ -479,6 +564,47 @@ def evaluate_regret_bracket(rung_records, p_hat, *, L_inf=None):
     return bracket
 
 
+def estimate_routed_capacity_ratio(dense_rungs, sweep_rungs, p_star):
+    """Iso-loss ``c_2 / c_1 = (P_1* - P_1) / P_2*`` of a fixed-active expert sweep.
+
+    The sweep holds the active count ``P_1 = P_active`` below the dense matched scale ``P_1*`` and
+    varies the routed count ``P_2 = P_total - P_active``. ``P_2*`` is the routed count at which
+    the sweep reaches the dense loss at ``P_1*``. Both curves are read off their running minima,
+    interpolated linearly in ``ln P_total``. A sweep that never reaches the dense loss bounds the
+    ratio from above.
+    """
+    dense = sorted(dense_rungs, key=lambda r: r["P_total"])
+    sweep = sorted(sweep_rungs, key=lambda r: r["P_total"])
+    if not p_star or not 0 < p_star < math.inf:
+        # An unsaturated or refused dense ladder has no matched scale to exchange against.
+        return dict(status="refused_no_dense_matched_scale")
+    if len(dense) < 2 or len(sweep) < 2:
+        return dict(status="refused_insufficient_data")
+    active = np.array([r["P_active"] for r in sweep], float)
+    total = np.array([r["P_total"] for r in sweep], float)
+    # Routers grow with the expert count, so the active count is fixed only up to their size.
+    p_1 = float(np.median(active))
+    report = dict(P_1=p_1, P_1_range=[float(active.min()), float(active.max())], P_1_star=float(p_star),
+                  P_2=(total - active).tolist())
+    dense_p = np.array([r["P_total"] for r in dense], float)
+    if not dense_p[0] <= p_star <= dense_p[-1]:
+        return dict(report, status="refused_matched_scale_outside_ladder")
+    if p_1 >= p_star:
+        return dict(report, status="refused_base_not_undercapacity")
+    dense_loss = np.minimum.accumulate([r["L_H_cal"] for r in dense])
+    target = float(np.interp(math.log(p_star), np.log(dense_p), dense_loss))
+    loss = np.minimum.accumulate([r["L_H_cal"] for r in sweep])
+    report.update(L_iso=target, L_H_cal=loss.tolist(), headroom=float(p_star - p_1))
+    if loss[0] <= target:
+        return dict(report, status="refused_base_already_matched")
+    if loss[-1] > target:
+        return dict(report, status="censored", c2_over_c1_upper_bound=float((p_star - p_1) / (total[-1] - p_1)))
+    hit = int(np.argmax(loss <= target))
+    weight = (loss[hit - 1] - target) / (loss[hit - 1] - loss[hit])
+    crossing = math.exp(math.log(total[hit - 1]) + weight * math.log(total[hit] / total[hit - 1]))
+    return dict(report, status="ok", P_2_star=crossing - p_1, c2_over_c1=float((p_star - p_1) / (crossing - p_1)))
+
+
 def _r2(y, fitted, sigma):
     total = np.sum(((y - np.average(y, weights=sigma**-2)) / sigma) ** 2)
     return float(1 - np.sum(((y - fitted) / sigma) ** 2) / total) if total > 0 else None
@@ -491,9 +617,27 @@ def _parameter_se(jac, residuals, index):
     return math.sqrt(scale) * float(np.linalg.norm(np.linalg.pinv(jac)[index]))
 
 
-def _alpha_stats(alpha, fit, index):
-    se = alpha * _parameter_se(fit.jac, fit.fun, index)
-    return dict(alpha_hat=alpha, alpha_se=se, alpha_ci95=[alpha - 1.96 * se, alpha + 1.96 * se])
+def _law_uncertainty(fit, bounds, names, base_scale=None):
+    """Wald intervals in fit coordinates, restricted to the model's support."""
+    result = {}
+    for i, name in enumerate(names):
+        se = _parameter_se(fit.jac, fit.fun, i)
+        limits = np.clip(fit.x[i] + np.array([-1.96, 1.96]) * se, *bounds[:, i])
+        if name in ("P_0", "P_base"):
+            interval = limits * base_scale
+            se *= base_scale
+        else:
+            interval = np.exp(limits)
+            if name == "n_half" and base_scale is not None:
+                interval += 1  # The slice fits log(n_half - 1).
+            se *= math.exp(fit.x[i])
+        result[name] = dict(se=float(se), ci95=interval.tolist())
+    return result
+
+
+def _alpha_stats(alpha, uncertainty):
+    return dict(alpha_hat=alpha, alpha_at_upper_bound=ALPHA_BOUNDS[1] - alpha <= 1e-5,
+                alpha_se=uncertainty["alpha"]["se"], alpha_ci95=uncertainty["alpha"]["ci95"])
 
 
 def _measurements(rows):
@@ -525,8 +669,7 @@ def _fit_slice(rows, axis, p_global_fixed=None):
         if inter:
             return base + coeff * x**exponent, dict(P_0=base, B=coeff)
         half = 1 + math.exp(theta[2])
-        t = (x - 1) ** exponent
-        return base + coeff * t / (t + (half - 1) ** exponent), dict(
+        return base + coeff * _hill_share(x, half, exponent), dict(
             P_base=base, C=coeff, gamma=exponent, n_half=half
         )
 
@@ -534,36 +677,38 @@ def _fit_slice(rows, axis, p_global_fixed=None):
         return (np.log(unpack(theta)[0]) - y) / sigma
 
     if inter:
-        bounds = [(-50, 50), (math.log(0.02), math.log(1.25))]
+        bounds = [(-50, 50), np.log(ALPHA_BOUNDS)]
         starts = [[y.mean() - a * np.log(x).mean(), math.log(a)] for a in (0.5, 1.0)]
     else:
-        bounds = [(-50, 50), (math.log(0.02), math.log(8)), (-7, math.log(1e6))]
+        bounds = [(-50, 50), (math.log(0.02), math.log(GAMMA_MAX)), (-7, math.log(1e6))]
         starts = [[y.max(), 0, math.log(h)] for h in (1, 16, 128)]
     if p_global_fixed is None:
         bounds.append((0 if inter else 1e-10, np.inf))
         for start in starts:
             start.append(0.8)
     limits = np.asarray(bounds).T
-    fits = (least_squares(residual, start, bounds=limits) for start in starts)
-    fit = min((f for f in fits if f.success), key=lambda f: f.cost, default=None)
+    fit = _fit_scale_parameters(residual, starts, limits)
     if fit is None:
         return dict(status="refused_fit_failed")
-    if _pinned(fit, limits, (0, 1) if inter else None):
-        return dict(status="refused_bound_pinned")
+    pinned = _pinned(fit, limits, (0, 1) if inter else None, alpha_index=1 if inter else None)
     if np.linalg.matrix_rank(fit.jac) < len(fit.x):
         return dict(status="refused_unidentified")
     predicted, params = unpack(fit.x)
+    names = ("B", "alpha", "P_0") if inter else ("C", "gamma", "n_half", "P_base")
+    uncertainty = _law_uncertainty(fit, limits, names[:len(fit.x)], p.min())
     if inter:
-        params.update(_alpha_stats(math.exp(fit.x[1]), fit, 1))
+        params.update(_alpha_stats(math.exp(fit.x[1]), uncertainty))
         shifted = p - params["P_0"]
-        params["alpha_loglog"] = (
+        params["ols_slope_shifted"] = (
             float(np.polyfit(np.log(x), np.log(shifted), 1)[0]) if np.all(shifted > 0) else None
         )
-        params["alpha_loglog_raw"] = float(np.polyfit(np.log(x), y, 1)[0])
+        params["ols_slope_raw"] = float(np.polyfit(np.log(x), y, 1)[0])
     return dict(
-        status="ok",
+        status="refused_bound_pinned" if pinned else "ok",
+        uncertainty=uncertainty,
         **params,
         r2_log=_r2(y, np.log(predicted), sigma),
+        rmse_log=float(np.sqrt(np.mean((y - np.log(predicted))**2))),
         predictions=predicted.tolist(),
         **{axis: x.tolist()},
     )
@@ -713,6 +858,15 @@ def _surface_inputs(datasets, form):
     return n, freq
 
 
+def _training_breadth(n, freq):
+    """Inverse probability that two independent training sequences share a family.
+
+    Equal-depth grids give M exactly. Pruning a dominant family can increase
+    breadth at constant M without changing the definition of cluster demand.
+    """
+    return (freq @ n) ** 2 / (freq @ (n * n))
+
+
 def _surface_scales(params, inputs):
     """Only the null model consumes a token count."""
     if "B" in params:
@@ -722,23 +876,40 @@ def _surface_scales(params, inputs):
         z = np.log(inputs)
         return scale, params["c_0"] - params["c_1"] * z / (1 + z / params["log_D_0"])
     n, freq = inputs
-    t = (n - 1) ** params["gamma"]
-    share = t / (t + (params["n_half"] - 1) ** params["gamma"])
-    scale = params["P_global"] + params["A"] * (freq @ share) ** params["alpha"]
+    share = _hill_share(n, params["n_half"], params["gamma"])
+    effective = freq @ share
+    scale = params["P_global"] + params["A"] * effective ** params["alpha"]
     if "M_0" not in params:
         return scale, None
-    weighted = (freq @ (n * share)) / (freq @ n)
-    level = (params["L_global_inf"] + params["g_M"] / (1 + freq.sum(axis=1) / params["M_0"])
-             - params["g_cluster"] * weighted)
-    return scale, level
+    # Both natural studies sample eligible H families uniformly. The training histogram
+    # only proxies eligibility. Singletons carry no directly identifiable cluster gain.
+    evaluable = freq[:, n > 1].sum(axis=1)
+    mean_share = np.divide(effective, evaluable, out=np.zeros_like(effective), where=evaluable > 0)
+    # Cross-family matches depend on pairs of effective families. Bound their gain
+    # separately from the global width correction and the within-family gain.
+    coverage = (effective / params["M_0"]) ** 2
+    level = (params["L_global_inf"] + params["g_M"] / (1 + _training_breadth(n, freq) / params["M_0"])
+             - params["g_cluster"] * mean_share - params["g_remote"] * coverage / (1 + coverage))
+    return scale, np.clip(level, 0, params["L_0"])
 
 
-def _phi(log_p, scale, tau):
+def _phi(log_p, scale, tau, kappa=1.0):
+    """Remaining loss fraction. Curvature of the acquired gain is independent of knee width."""
     log_scale = np.log(scale)
-    return np.logaddexp(0, (log_scale - log_p) / tau) / np.logaddexp(0, (log_scale - math.log(P_MIN)) / tau)
+    phi = np.logaddexp(0, (log_scale - log_p) / tau) / np.logaddexp(0, (log_scale - math.log(P_MIN)) / tau)
+    if kappa == 1:
+        return phi
+    with np.errstate(divide="ignore"):
+        return -np.expm1(kappa * np.log1p(-np.minimum(phi, 1)))
 
 
-def _surface_rows(rows):
+def _seed_variance(ladders):
+    """Typical single-run variance across replicated calibration rungs, robust to very small families."""
+    estimates = [r["n_seeds"] * r["SEM"] ** 2 for rows in ladders for r in rows if r.get("SEM") is not None]
+    return float(np.median(estimates)) if estimates else 0.0
+
+
+def _surface_rows(rows, seed_variance=0.0):
     if not rows:
         raise ValueError("No calibrated rungs")
     raw = np.array([r["L_H_cal"] for r in rows], float)
@@ -747,7 +918,59 @@ def _surface_rows(rows):
     if not np.all(np.isfinite(raw + se + x)) or np.any(se < 0):
         raise ValueError("Invalid surface measurements")
     env, sigma = _suppress_overcapacity_rebound(raw, np.hypot(se, 0.001))
-    return rows, x, env, sigma
+    # SE_3 already contains SEM² for replicated measurements. Top up only the
+    # missing variance, without changing the observed rebound or blind scores.
+    extra = [max(0, seed_variance / r.get("n_seeds", 1) - (r.get("SEM") or 0) ** 2) for r in rows]
+    return rows, x, env, np.sqrt(sigma**2 + extra)
+
+
+GLOBAL_LOSS_BOUNDS = dict(L_global_inf=(0.01, H_0), g_M=(1e-6, H_0), M_0=(0.01, 1e7))
+NU_F_MIN = 0.2
+
+
+def _global_loss_bracket(ladders, clusters):
+    """Fit the attainable F envelope at the top of each calibration ladder.
+
+    A specialization rebound cannot raise a previously attained minimum. Give each
+    width one vote irrespective of its depth sweep. The lower endpoint extrapolates
+    the slowest admitted decay, so it is conditional on NU_F_MIN. The best observed
+    F loss bounds the other end. No small-P transition is fitted to these endpoints.
+    """
+    widths, groups = np.unique(clusters, return_inverse=True)
+    if len(widths) < 4:
+        return None
+    floors = np.array([np.min(np.asarray([r.get("L_F_cal") for r in rows], float)) for rows in ladders])
+    if not np.isfinite(floors).all() or np.ptp(floors) == 0:
+        return None
+    loss = np.bincount(groups, weights=floors) / np.bincount(groups)
+    upper = float(floors.min())
+    spec = dict(lower=(GLOBAL_LOSS_BOUNDS["L_global_inf"][0], upper - 1e-6), g_F=GLOBAL_LOSS_BOUNDS["g_M"],
+                M_F=GLOBAL_LOSS_BOUNDS["M_0"])
+    low, high = np.log(list(spec.values())).T
+
+    def residual(theta):
+        level, gain, half = np.exp(theta)
+        return level + gain / (1 + (widths / half) ** NU_F_MIN) - loss
+
+    starts = [np.clip(np.log([upper, 2 * np.ptp(floors), half]), low, high)
+              for half in np.geomspace(widths.min(), widths.max(), 3)]
+    fits = [least_squares(residual, start, bounds=(low, high), x_scale="jac") for start in starts]
+    best = min((f for f in fits if f.success), key=lambda f: f.cost, default=None)
+    if best is None:
+        raise ValueError("Unable to fit the unseen-family loss envelope")
+    return dict(zip(spec, np.exp(best.x).tolist()), upper=upper, nu_F=NU_F_MIN, n_ladders=len(ladders),
+                n_widths=len(widths), rmse=float(np.sqrt(np.mean(best.fun ** 2))))
+
+
+def _surface_uncertainty(fit, index, parameters, bounds):
+    """Ladder-clustered sandwich intervals in log coordinates, conditional on the F bracket."""
+    influence = np.linalg.pinv(fit.jac) * fit.fun
+    scores = np.array([np.bincount(index, weights=row) for row in influence])
+    groups = scores.shape[1]
+    se = np.linalg.norm(scores, axis=1) * math.sqrt(groups / (groups - 1))
+    intervals = np.exp(np.clip(fit.x + np.outer([-1.96, 1.96], se), *bounds))
+    return {key: dict(se=float(value * error), ci95=(interval - (key == "g_remote")).tolist())
+            for key, value, error, interval in zip(parameters, np.exp(fit.x), se, intervals.T)}
 
 
 def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
@@ -767,14 +990,24 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
     if len(names) < 3:
         return dict(form=form, status="refused_insufficient_data")
     inputs = _surface_inputs(datasets, form)
-    ladders = [_surface_rows(rows) for _, rows in eligible]
+    variance = _seed_variance(rows for _, rows in eligible)
+    ladders = [_surface_rows(rows, variance) for _, rows in eligible]
     index = np.repeat(np.arange(len(names)), [len(r[0]) for r in ladders])
     x, y, sigma = (np.concatenate(column) for column in list(zip(*ladders))[1:])
-    spec = dict(P_global=(1e5, 1, 1e10), tau=(0.5, 0.03, 5), L_0=(4.25, 3.8, 4.5))
+    spec = dict(P_global=(1e5, P_MIN, 1e10), tau=(0.5, 0.03, 5), L_0=(4.25, 3.8, 4.5))
+    anchor = None
     if form == "clustered_hill":
-        spec.update(A=(3e4, 1e-5, 1e10), alpha=(0.8, 0.02, 1.25), n_half=(16, 1.01, 1e5), gamma=(1.2, 0.05, 8))
-        ceiling = dict(L_global_inf=(3.8, 0.01, H_0), g_M=(0.3, 1e-6, H_0),
-                       M_0=(64, 0.01, 1e7), g_cluster=(0.5, 1e-6, H_0))
+        spec.update(A=(3e4, 1e-5, 1e10), alpha=(0.8, *ALPHA_BOUNDS), n_half=(64, 1.01, 1e5),
+                    gamma=(1.2, 0.05, GAMMA_MAX), kappa=(1, 0.1, 10))
+        ceiling = dict(L_global_inf=(3.8, *GLOBAL_LOSS_BOUNDS["L_global_inf"]), g_M=(0.3, *GLOBAL_LOSS_BOUNDS["g_M"]),
+                       M_0=(512, *GLOBAL_LOSS_BOUNDS["M_0"]), g_cluster=(0.5, 1e-6, H_0),
+                       g_remote=(1.2, 1, 1 + H_0))
+        # The calibration unseen-family loss brackets the global asymptote, so the joint fit cannot
+        # trade it against cluster gain beyond that bracket. The seen-family width decay stays free.
+        anchor = _global_loss_bracket([rows for _, rows in eligible], _training_breadth(*inputs))
+        if anchor:
+            lower, upper = anchor["lower"], anchor["upper"]
+            ceiling["L_global_inf"] = (math.sqrt(lower * upper), lower, upper)
     else:
         spec.update(B=(50, 1e-10, 1e10), beta=(0.65, 0.02, 1.25))
         ceiling = dict(c_0=(4.3, 0.1, 10), c_1=(0.1, 1e-6, 10), log_D_0=(16, 0.1, 1e5))
@@ -787,8 +1020,11 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
 
         def solve(theta):
             params = dict(zip(parameters, np.exp(theta).tolist()))
+            # log1p allows zero transfer without losing rank at the null model.
+            if "g_remote" in params:
+                params["g_remote"] -= 1
             scale, levels = _surface_scales(params, inputs)
-            phi = _phi(x, scale[index], params["tau"])
+            phi = _phi(x, scale[index], params["tau"], params.get("kappa", 1))
             offset = params["L_0"] * phi
             if not joint:
                 # WLS on the coefficient (1 - Phi) of each free loss floor.
@@ -805,11 +1041,11 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
             starts.insert(0, np.log([warm.get(k, v[0]) for k, v in parameters.items()]))
         if form == "clustered_hill":
             deep = dict(zip(parameters, initial))
-            deep.update(A=math.log(2e5), n_half=math.log(256), gamma=math.log(2))
+            deep.update(A=math.log(5e4), n_half=math.log(128), kappa=math.log(2), L_0=math.log(4.05))
             starts.append(list(deep.values()))
         candidates = []
         for start in starts:
-            result = least_squares(lambda z: solve(z)[0], start, bounds=(lower, upper), max_nfev=1500)
+            result = least_squares(lambda z: solve(z)[0], start, bounds=(lower, upper), x_scale="jac", max_nfev=1500)
             if result.success:
                 candidates.append(result)
                 if result.cost < 1e-12:
@@ -820,9 +1056,14 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
         residual, params, levels = solve(result.x)
         singular = np.linalg.svd(result.jac, compute_uv=False)
         identified = singular[-1] > singular[0] * 1e-8
-        report = dict(params=params, pinned=_pinned(result, (lower, upper)),
+        alpha_index = list(parameters).index("alpha") if "alpha" in parameters else None
+        report = dict(params=params, pinned=_pinned(result, (lower, upper), alpha_index=alpha_index),
                       status="ok" if identified else "refused_unidentified",
                       **_curve_metrics(y, y + residual * sigma))
+        if alpha_index is not None:
+            report["alpha_at_upper_bound"] = ALPHA_BOUNDS[1] - params["alpha"] <= 1e-5
+        if identified:
+            report["uncertainty"] = _surface_uncertainty(result, index, parameters, (lower, upper))
         if not joint:
             report["L_inf"] = dict(zip(names, levels.tolist()))
         return report
@@ -830,7 +1071,9 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
     collapse = fit(False)
     joint = fit(True, collapse.get("params"))
     status = next((f["status"] for f in (collapse, joint) if f["status"] != "ok"), "ok")
-    return dict(status=status, form=form, datasets=names, n_rungs=len(x), collapse=collapse, joint=joint)
+    result = dict(status=status, form=form, datasets=names, n_rungs=len(x), sigma_seed=math.sqrt(variance),
+                  collapse=collapse, joint=joint)
+    return dict(result, global_loss_anchor=anchor) if anchor else result
 
 
 def predict_capacity_surface(fit, *, P_total, cluster_counts=None, cluster_counts_by_seed=None, D=None):
@@ -847,9 +1090,10 @@ def predict_capacity_surface(fit, *, P_total, cluster_counts=None, cluster_count
     p = np.asarray(P_total, float)
     if np.any(~np.isfinite(p) | (p <= 0)):
         raise ValueError("Expected positive parameter counts")
-    loss = levels[0] + (joint["L_0"] - levels[0]) * _phi(np.log(p), demand[0], joint["tau"])
+    kappa = joint.get("kappa", 1)
+    loss = levels[0] + (joint["L_0"] - levels[0]) * _phi(np.log(p), demand[0], joint["tau"], kappa)
     # Invert the normalized softplus analytically. These are loss tolerances,
-    # independent of the half-slope knee and its sampling uncertainty.
+    # independent of the fitted demand scale and its sampling uncertainty.
     center, tau = math.log(demand[0]), joint["tau"]
     norm = np.logaddexp(0, (center - math.log(P_MIN)) / tau)
     amplitude = joint["L_0"] - levels[0]
@@ -857,7 +1101,10 @@ def predict_capacity_surface(fit, *, P_total, cluster_counts=None, cluster_count
     def crossing(eps):
         if amplitude <= 0:
             return None
-        return math.exp(_log_scale((levels[0], amplitude / (tau * norm), center, tau), eps))
+        if eps >= amplitude:
+            return P_MIN
+        fraction = -math.expm1(math.log1p(-eps / amplitude) / kappa)
+        return math.exp(_log_scale((levels[0], 1 / (tau * norm), center, tau), fraction))
 
     return dict(P_star=float(demand[0]), L_inf=float(levels[0]),
                 P_star_low=crossing(0.02), P_star_high=crossing(0.005),
@@ -1036,7 +1283,9 @@ def fit_demand_capacity_surface(dataset_records, *, linear=False):
         uncertainty = {}
         for name, value, se in zip(parameters, params.values(), np.sqrt(np.diag(covariance))):
             if name in DEMAND_SURFACE_SCALES:
-                uncertainty[name] = dict(se=value * se, ci95=[value * math.exp(-1.96 * se), value * math.exp(1.96 * se)])
+                # An unidentified log scale has an unbounded interval. exp overflows past about 709.
+                spread = math.exp(1.96 * se) if 1.96 * se <= 700 else math.inf
+                uncertainty[name] = dict(se=value * se, ci95=[value / spread, value * spread])
         return dict(status="ok" if singular[-1] > singular[0] * 1e-8 else "refused_unidentified",
                     params=dict(params, eta=params.get("eta", 1.0)), uncertainty=uncertainty,
                     pinned=_pinned(best, (lower, upper)), **_curve_metrics(y, y + residual * sigma),

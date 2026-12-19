@@ -241,7 +241,7 @@ def test_causality_padding_and_auxiliary_heads(arch, objective):
 
 def test_sparse_moe_matches_per_token_swiglu():
     torch.manual_seed(42)
-    moe = SparseMoE(8)
+    moe = SparseMoE(8, 64)
     # Route more than 64 tokens to one expert and none to the last.
     x = torch.rand(2, 35, 8)
     x[..., 0] = 1
@@ -280,7 +280,7 @@ def test_sparse_moe_matches_per_token_swiglu():
 
 def test_sparse_moe_padding_has_zero_signal_and_gradient():
     torch.manual_seed(42)
-    moe = SparseMoE(8)
+    moe = SparseMoE(8, 64)
     x = torch.randn(2, 9, 8, requires_grad=True)
     valid = torch.ones(x.shape[:2], dtype=torch.bool)
     padded = torch.cat((x.detach(), 10 * torch.randn(2, 5, 8)), dim=1).requires_grad_()
@@ -459,3 +459,24 @@ def test_stratified_holdout_cap(tmp_path):
         assert all(sorted(split.cluster_ids) == ["a", "a", "a", "b"] for split in b.holdout_H + b.holdout_F)
         assert b.audit["holdout_H_set0"]["post_filter"]["sequences"] == 40
     assert np.array_equal(bundles[0].holdout_F[1].seq_ids, bundles[1].holdout_F[1].seq_ids)
+
+
+def test_fixed_active_expert_sweep_holds_active_count_and_grows_routed_count():
+    dense = ladder_config("dense_transformer", "p0056k")
+    block = 3 * dense.d_model * dense.d_ff
+    for experts in (2, 4, 8, 16, 32, 64):
+        cfg = ladder_config("sparse_moe", "p0056k", n_experts=experts)
+        counts = count_backbone_parameters(build_backbone("sparse_moe", "p0056k", n_experts=experts))
+        assert counts["P_total"] == backbone_parameter_count(cfg)
+        # Two active experts of width d_ff / 2 hold one dense feedforward block. Only the routers add to it.
+        assert counts["P_active"] == backbone_parameter_count(dense) + cfg.n_layers * cfg.d_model * experts
+        assert counts["P_total"] - counts["P_active"] == (experts - 2) // 2 * cfg.n_layers * block
+    model = build_backbone("sparse_moe", "p0056k", n_experts=4).eval()
+    ids = torch.randint(0, 20, (2, 12))
+    assert model(ids, has_pad=False).shape[:2] == ids.shape
+    # The default keeps the matched-total partition of one dense block across eight experts.
+    matched = count_backbone_parameters(build_backbone("sparse_moe", "p0056k"))
+    assert matched["P_total"] == backbone_parameter_count(dense) + dense.n_layers * dense.d_model * 8
+    for arch, experts in (("dense_transformer", 4), ("sparse_moe", 1)):
+        with pytest.raises(ValueError, match="fixed-active"):
+            ladder_config(arch, "p0056k", n_experts=experts)

@@ -20,7 +20,6 @@ Computes exact block-tree equilibrium marginals and exact analytical entropies i
 
 from __future__ import annotations
 
-import concurrent.futures
 import functools
 import itertools
 import math
@@ -29,7 +28,8 @@ from pathlib import Path
 import hashlib
 
 import numpy as np
-from scipy.special import erf, gammaln
+from scipy.special import erf
+from scipy.stats import binom, poisson
 import torch
 
 from ..closed_loop.demand_fit import fit_inter_cluster_power_law, fit_separated_cluster_power_law
@@ -40,17 +40,13 @@ from .hamiltonian import (
     AA_TO_CLASS4_NP,
     AA_TO_CLASS5_NP,
     CONTACT_CUTOFF_ANGSTROM,
-    DOMAIN_LENGTH,
-    DOMAIN_HEADERS,
-    DOMAIN_SIGNATURE_SITES,
-    DOMAIN_CHOICE_CONTACTS,
-    DOMAIN_FIXED_CONTACTS,
-    DOMAIN_CONTACT_BITS,
-    DOMAIN_PRIOR_BITS,
-    DOMAIN_CONTACTS,
-    N_DOMAINS,
+    DIRECTED_LEAVES_PER_ROOT,
+    DIRECTED_PAIRS,
+    DIRECTED_ROOTS,
+    DIRECTED_SIGNATURES,
     ExactBlockTreeSolver,
     H0_BITS,
+    HamiltonianConfig,
     LN2,
     MAX_COUPLED_CONTACTS_PER_FAMILY,
     N_BLOCKS_PER_ORDER,
@@ -60,6 +56,12 @@ from .hamiltonian import (
     SyntheticHamiltonian,
     VOCAB_AA,
     _zero_sum_marginalize_nd,
+    directed_domain_tables,
+    directed_group_masks,
+    directed_leaf_log_probability,
+    directed_root_log_probability,
+    directed_universal_leaf_log_probability,
+    domain_assignments,
 )
 
 DEFAULT_M_GRID: tuple[int, ...] = (16, 32, 64, 128, 256, 512, 1024, 4096)
@@ -561,7 +563,7 @@ def compute_exact_block_tree_marginals(
         raise ValueError(f"No valid M tiers in {m_tiers} for m_avail={m_avail}")
     m_max = sorted_m[-1]
 
-    p_site = np.zeros((m_max, SEQ_LEN, VOCAB_AA), dtype=np.float64)
+    p_site = np.zeros((m_max, ham.seq_len, VOCAB_AA), dtype=np.float64)
     p_edge = np.zeros((m_max, ham.contact_edges.shape[1], VOCAB_AA, VOCAB_AA), dtype=np.float64)
     l_f_star_fam = np.zeros(m_max, dtype=np.float64)
     l_h_star_fam = np.zeros(m_max, dtype=np.float64)
@@ -578,9 +580,12 @@ def compute_exact_block_tree_marginals(
             left, right = edges.unbind(-1)
             logits = -h[b, left, :, None] - h[b, right, None, :] - j
             p_edge[rows] = logits.flatten(-2).softmax(-1).view_as(j).cpu().numpy()
-        losses = _domain_losses(ham)
+        table_ids = None if ham.config.zero_marginal_bijective else ham.motif_table_ids
+        if table_ids is not None and m_max > len(table_ids):
+            raise ValueError("Exact domain losses cover seen families only")
+        losses = domain_bayes_losses(ham.config, None if table_ids is None else table_ids[:m_max])
         l_f_star_fam.fill(losses["L_F_ar_star"])
-        l_h_star_fam.fill(losses["L_H_ar_star"])
+        l_h_star_fam[:] = losses["L_H_ar_star"]
         return dict(m_tiers=sorted_m, p_site=p_site, p_edge=p_edge,
                     l_f_star_fam=l_f_star_fam, l_h_star_fam=l_h_star_fam)
 
@@ -1119,438 +1124,356 @@ def _channel(beta, k):
     return gain, 2 * math.sqrt(p * q) + (k - 2) * q
 
 
-def _domain_losses(ham):
-    """Exact class and residue entropies. Only a visible partner helps a masked pair endpoint."""
-    global_gain, _ = _channel(ham.config.beta_hop1_pair, 5)
-    contact_gain, _ = _channel(ham.config.beta_contact, VOCAB_AA)
-    anchor_gain = len(DOMAIN_HEADERS) * _channel(ham.config.beta_anchor, VOCAB_AA)[0] / SEQ_LEN
-    # Unknown favorites average to uniform for F. Known favorites help H even with no context.
-    site_gain = DOMAIN_SIGNATURE_SITES * _channel(ham.config.beta_cons, VOCAB_AA)[0] / DOMAIN_LENGTH
-    global_gain *= len(ham.domain_pairs) / SEQ_LEN
-    contact_gain *= ham.contact_edges.shape[1] / SEQ_LEN
-    # Probability the other endpoint belongs to a different disjoint evaluation pass.
-    sizes = np.bincount(np.arange(SEQ_LEN) % 7)
-    visible = float(sizes @ (SEQ_LEN - sizes)) / (SEQ_LEN * (SEQ_LEN - 1))
-    return dict(
-        L_F_ar_star=H0_BITS - anchor_gain - global_gain,
-        L_H_ar_star=H0_BITS - anchor_gain - global_gain - site_gain - contact_gain,
-        L_F_mlm15_star=H0_BITS - anchor_gain - 2 * visible * global_gain,
-        L_H_mlm15_star=H0_BITS - anchor_gain - 2 * visible * (global_gain + contact_gain) - site_gain,
-    )
+MLM_EVAL_PASSES = 7
+# Quadrature step in ln t. The integrand is entire, so the trapezoid error is far below 1e-12.
+_LOG_STEP = 0.3
+# A curve ends once the Bhattacharyya bound on a wrong posterior mode falls below this probability.
+# The residual entropy is then below about 1e-10 bits.
+_CURVE_TOLERANCE = 1e-12
+_MAX_CURVE_DRAWS = 1200
 
 
-def _domain_affinity(cfg, visible):
-    """Average affinity for two independent tables over uniform visible subsets.
+def _merge(left, right, share):
+    """``out[t, m] = sum_c Binomial(c; m, share) left[t, c] right[t, m - c]`` for every row ``t``.
 
-    Each polynomial coefficient sums affinities for masks of that size.
-    A pair contributes only when both endpoints are visible. Different
-    topology choices compare an active edge with uniform noise twice.
+    Poisson weights turn the binomial convolution into a plain one over positive terms,
+    so no cancellation occurs across the full dynamic range.
     """
-    from numpy.polynomial import Polynomial
-
-    def shared(beta):
-        return (1 + (VOCAB_AA - 1) * _channel(beta, VOCAB_AA)[1]) / VOCAB_AA
-
-    single = Polynomial([1, shared(cfg.beta_cons)])
-    pair = Polynomial([1, 2, shared(cfg.beta_contact)])
-    alternate = Polynomial([1, 2, _contact_uniform_affinity(cfg)])
-    free = Polynomial([1, 1])
-    twin = (pair * free**2 + alternate**2) / 2
-    common = DOMAIN_LENGTH - DOMAIN_SIGNATURE_SITES - 2 * DOMAIN_FIXED_CONTACTS - 4 * DOMAIN_CHOICE_CONTACTS
-    masks = free**common * single**DOMAIN_SIGNATURE_SITES * pair**DOMAIN_FIXED_CONTACTS * twin**DOMAIN_CHOICE_CONTACTS
-    return float(masks.coef[visible] / math.comb(DOMAIN_LENGTH, visible))
+    size = left.shape[1]
+    draws = np.arange(size)
+    rate = max(1.0, (size - 1) / 2)
+    a = left * poisson.pmf(draws, rate * share)
+    b = right * poisson.pmf(draws, rate * (1 - share))
+    out = np.empty_like(left)
+    for row in range(len(left)):
+        out[row] = np.convolve(a[row], b[row])[:size]
+    return out / poisson.pmf(draws, rate)
 
 
-def _contact_uniform_affinity(cfg):
-    p = 1 / (1 + (VOCAB_AA - 1) * math.exp(-cfg.beta_contact))
-    return (math.sqrt(p) + math.sqrt((VOCAB_AA - 1) * (1 - p))) / math.sqrt(VOCAB_AA)
+def _replicate(single, copies):
+    """Merge ``copies`` equiprobable symbols with the same factor by binary composition."""
+    total, total_copies = None, 0
+    power, power_copies = single, 1
+    while copies:
+        if copies & 1:
+            if total is None:
+                total = power
+            else:
+                total = _merge(total, power, total_copies / (total_copies + power_copies))
+            total_copies += power_copies
+        copies >>= 1
+        if copies:
+            power = _merge(power, power, 0.5)
+            power_copies *= 2
+    return total
 
 
-def domain_identification(solver, m, *, draws=16, visible=54):
-    """Compare actual visible likelihoods under all competing tables, with empirical priors."""
-    ham = solver.ham
-    rng = np.random.default_rng(ham.config.master_seed + 6101)
-    fids = rng.integers(m, size=draws)
-    seqs = solver.sample_equilibrium_sequences(fids, seed=ham.config.master_seed + 6102)
-    margins, posterior, table_counts = [], [], []
-    joint = np.zeros((draws, m))
-    norm = math.log1p(math.expm1(ham.config.beta_contact) / VOCAB_AA) - ham.config.beta_contact / VOCAB_AA
-    for d, ids in enumerate(ham.motif_table_ids[:m].T):
-        _, rows, inverse, counts = np.unique(ids, return_index=True, return_inverse=True, return_counts=True)
-        table_counts.append(len(rows))
-        if len(rows) < 2:
-            continue
-        positions = d * DOMAIN_LENGTH + np.arange(DOMAIN_LENGTH)
-        slots = slice(d * DOMAIN_CONTACTS, (d + 1) * DOMAIN_CONTACTS)
-        edges = ham.contact_edges[rows, slots]
-        i, j = edges.transpose(2, 0, 1)
-        for sample, (fid, seq) in enumerate(zip(fids, seqs)):
-            obs = rng.choice(positions, visible, replace=False)
-            mask = np.zeros(SEQ_LEN, dtype=bool)
-            mask[obs] = True
-            # Universal terms and signature normalizers cancel. Singly visible
-            # contacts have the same uniform marginal as unused endpoints.
-            logp = -ham.site_fields[rows[:, None], obs, seq[obs]].sum(axis=1)
-            interaction = ham.contact_couplings[
-                rows[:, None], np.arange(slots.start, slots.stop), seq[i], seq[j]
-            ]
-            both = mask[i] & mask[j]
-            logp -= ((interaction + norm) * both).sum(axis=1)
-            joint[sample] += logp[inverse]
-            correct = inverse[fid]
-            margins.append((logp[correct] - np.delete(logp, correct).max()) / LN2)
-            weights = logp + np.log(counts)
-            posterior.append(1 / np.exp(weights - weights[correct]).sum())
-    average = _domain_affinity(ham.config, visible)
-    remaining = math.log1p((max(table_counts) - 1) * average) / LN2
-    losses = _domain_losses(ham)
-    cluster_gain = losses["L_F_mlm15_star"] - losses["L_H_mlm15_star"]
-    # Full-context competitors share zero or more domain tables. Expand
-    # product_d [average + (1-average) * equal_d] by matching subsets.
-    ids = ham.motif_table_ids[:m]
-    competition = 0.0
-    for mask in range(1 << N_DOMAINS):
-        columns = [d for d in range(N_DOMAINS) if mask & (1 << d)]
-        freq = np.unique(ids[:, columns], axis=0, return_counts=True)[1] if columns else np.array([m])
-        k = len(columns)
-        competition += (freq @ (freq - 1)) / m * average**(N_DOMAINS - k) * (1 - average)**k
-    joint -= joint[np.arange(draws), fids, None]
-    family_posterior = 1 / np.exp(joint).sum(axis=1)
-    joint[np.arange(draws), fids] = -np.inf
-    return dict(
-        min_family_margin_bits=float(-joint.max() / LN2), min_family_posterior=float(family_posterior.min()),
-        family_routing_bits_upper_bound=math.log1p(competition) / LN2,
-        visible=visible, comparisons=len(margins), min_margin_bits=float(min(margins)),
-        min_posterior=float(min(posterior)), mean_routing_bits_upper_bound=remaining,
-        routing_fraction_upper_bound=remaining / cluster_gain,
-    )
+def _expected_log_partition(groups, draws, log_peak):
+    """``E[ln sum_theta exp(beta c_theta + shift_theta)]`` after ``0..draws`` multinomial draws.
+
+    Each group is ``(symbols, probability of each symbol, beta, shift)``. Frullani's integral
+    ``ln Z = int (e^{-t} - e^{-tZ}) dt / t`` reduces the expectation to products of per-symbol
+    factors ``exp(-t exp(beta c + shift))``, which a multinomial merges by binomial convolution.
+    ``log_peak`` bounds ``ln Z`` from above and sets the lower end of the integral in ``ln t``.
+    """
+    if draws > _MAX_CURVE_DRAWS:
+        raise ValueError("Channel too weak for the exact information curve")
+    u = np.arange(-(log_peak + 40.0), 4.5 + _LOG_STEP, _LOG_STEP)
+    counts = np.arange(draws + 1)
+    total, mass = None, 0.0
+    for symbols, probability, beta, shift in groups:
+        exponent = np.minimum(u[:, None] + shift + beta * counts[None, :], 700.0)
+        part = _replicate(np.exp(-np.exp(exponent)), symbols)
+        weight = symbols * probability
+        total = part if total is None else _merge(total, part, mass / (mass + weight))
+        mass += weight
+    return _LOG_STEP * (np.exp(-np.exp(u))[:, None] - total).sum(axis=0)
+
+
+def _information_curve(entropy_nats, states):
+    info = np.clip(math.log2(states) - np.asarray(entropy_nats) / LN2, 0.0, math.log2(states))
+    info[0] = 0.0  # exact: no draws, no information
+    return np.maximum.accumulate(info)
 
 
 @functools.lru_cache(maxsize=None)
-def _categorical_information_curve(states, beta):
-    """Exact ``I(a*; D_1:t)`` in bits for ``t = 0..T`` draws of a K-state favored-symbol channel.
+def favored_symbol_information_curve(beta, states=VOCAB_AA):
+    """Exact ``I(a*; D_1:k)`` in bits for ``k = 0..K`` draws of a favored-symbol categorical channel.
 
-    With a uniform favorite ``a*`` the marginal likelihood is ``P_K(D_1:t) = q^t (1/K) sum_a exp(beta c_a)``,
-    so ``I(t) = log2 K - E[log2(1 + sum_{a != a*} exp(beta (c_a - c_a*)))]``. The expectation is summed
-    exactly: the ``m`` off-favorite draws are ``Binomial(t, (K-1) q)`` and fall uniformly on ``K-1``
-    symbols, so their counts form a partition of ``m`` into at most ``K-1`` parts. ``T`` is the first
-    depth whose Bhattacharyya residual bound is below ``1e-12`` bits, after which the curve is flat.
+    With a uniform favorite the posterior is ``P(a | D) = exp(beta c_a) / sum_a' exp(beta c_a')``, so
+    ``H(a* | D_1:k) = E[ln sum_a exp(beta c_a)] - beta k p`` with ``p`` the favorite's probability.
+    ``K`` is the first depth at which the Bhattacharyya bound on a wrong posterior mode is below
+    ``1e-12``. The curve equals ``log2(states)`` beyond it.
     """
-    off = (states - 1) / (math.exp(beta) + states - 1)
-    horizon = math.ceil(math.log(1e-12 / (states - 1)) / math.log(_channel(beta, states)[1]))
-    log_factorial = gammaln(np.arange(1, max(horizon, states) + 2))
-    # Binomial log-probability of m off-favorite draws among t = m + favored. Cells below 1e-20
-    # change no curve value by more than float64 rounding and are skipped.
-    m, favored = np.indices((horizon + 1, horizon + 1))
-    t = np.minimum(m + favored, horizon)
-    log_binomial = log_factorial[t] - log_factorial[m] - log_factorial[favored]
-    log_binomial += m * math.log(off) + favored * math.log1p(-off)
-    live = (m + favored <= horizon) & (log_binomial > -46)
-    largest = np.flatnonzero(live.any(axis=1)).max()
-    # Compact integers and per-depth blocks keep every temporary small.
-    parts = np.arange(largest + 1, dtype=np.int16)[:, None]
-    for _ in range(states - 2):
-        cap = np.minimum(parts[:, -1], largest - parts.sum(axis=1))
-        following = np.arange(cap.sum() + len(cap)) - np.repeat(np.cumsum(cap + 1) - cap - 1, cap + 1)
-        parts = np.column_stack((np.repeat(parts, cap + 1, axis=0), following.astype(np.int16)))
-    m = parts.sum(axis=1)
-    order = np.argsort(m, kind="stable")
-    parts, m = parts[order], m[order]
-    # Sequences per partition given m: arrangements of the draws times assignments of parts to symbols.
-    log_ways = log_factorial[m] + log_factorial[states - 1] - m * math.log(states - 1) - log_factorial[parts[:, 0]]
-    log_rivals = beta * parts[:, 0]
-    run = np.zeros_like(m)
-    for column in range(1, states - 1):
-        run = (run + 1) * (parts[:, column] == parts[:, column - 1])
-        log_ways -= log_factorial[parts[:, column]] + np.log(run + 1)
-        log_rivals = np.logaddexp(log_rivals, beta * parts[:, column])
-    start = np.searchsorted(m, np.arange(largest + 2))
-    residual = np.zeros(horizon + 1)
-    for off_draws in range(largest + 1):
-        rows = slice(start[off_draws], start[off_draws + 1])
-        favored = np.flatnonzero(live[off_draws])
-        weight = np.exp(log_ways[rows, None] + log_binomial[off_draws, favored])
-        residual[off_draws + favored] += (weight * np.logaddexp(0, log_rivals[rows, None] - beta * favored)).sum(axis=0)
-    info = math.log2(states) - residual / LN2
-    info[0] = 0  # exact: no draws, no information
-    return info
-
-
-@functools.lru_cache(maxsize=2)
-def _gray_code_flips(bits):
-    """Column flipped at each Gray-code step and whether the flip adds it to the subset."""
-    step = np.arange(1, 1 << bits)
-    column = np.log2(step & -step).astype(np.int64)
-    return column.tolist(), ((step ^ step >> 1) >> column & 1).astype(bool).tolist()
-
-
-def ryser_permanent(matrices):
-    """Exact permanents of square matrices ``[B, n, n]`` by Ryser's formula in Gray-code order.
-
-    The Nijenhuis-Wilf form ``perm(A) = 2 (-1)^(n-1) sum_S (-1)^|S| prod_i (x_i + sum_{j in S} a_ij)``
-    with ``x_i = a_in - sum_j a_ij / 2`` visits the ``2^(n-1)`` subsets of the first ``n-1`` columns.
-    Each step changes one column, so the row sums update in ``O(n)`` per matrix.
-    """
-    columns = np.ascontiguousarray(np.asarray(matrices, dtype=np.float64).transpose(2, 1, 0))
-    n = len(columns)
-    row_sums = columns[-1] - columns.sum(axis=0) / 2
-    total = np.multiply.reduce(row_sums, axis=0)
-    term = np.empty_like(total)
-    for step, (column, added) in enumerate(zip(*_gray_code_flips(n - 1)), start=1):
-        (np.add if added else np.subtract)(row_sums, columns[column], out=row_sums)
-        np.multiply.reduce(row_sums, axis=0, out=term)
-        (np.subtract if step & 1 else np.add)(total, term, out=total)
-    return (2 if n & 1 else -2) * total
-
-
-# Draw counts at which the bijection curves are estimated: every draw while the marginal gain is
-# material, then dyadic steps up to complete saturation.
-BIJECTION_DRAW_GRID = (*range(129), *range(136, 257, 8), *range(288, 513, 32))
-BIJECTION_PRIOR_BITS = math.log2(math.factorial(VOCAB_AA))
-
-
-def _bijection_information_chunk(task):
-    """Per-trajectory posterior terms of one deterministic block of Monte Carlo trajectories.
-
-    Returns ``log2 P(pi* | D_1:t)`` of the active pair, the choice penalty ``log2(1 + rho_t)`` with
-    ``rho_t = perm(exp(beta C^(1))) / perm(exp(beta C^(0)))`` for an independent uniform inactive pair,
-    and the favored-draw count used as a control variate, each of shape ``[size, len(grid)]``.
-    """
-    beta, grid, seed, chunk, size = task
-    grid = np.asarray(grid)
-    rng = np.random.default_rng([seed, chunk])
-    p = 1 / (1 + (VOCAB_AA - 1) * math.exp(-beta))
-    shape = (size, grid[-1])
-    left = rng.integers(VOCAB_AA, size=(2, *shape))
-    # By symmetry the true bijection is the identity. The inactive pair is uniform.
-    planted = (left[0] + np.where(rng.random(shape) < p, 0, rng.integers(1, VOCAB_AA, size=shape))) % VOCAB_AA
-    cells = left * VOCAB_AA + np.stack((planted, rng.integers(VOCAB_AA, size=shape)))
-    seen = np.zeros((2, size, grid[-1] + 1, VOCAB_AA * VOCAB_AA), dtype=np.int16)
-    np.put_along_axis(seen[:, :, 1:], cells[..., None], 1, axis=-1)
-    counts = seen.cumsum(axis=2, dtype=np.int16)[:, :, grid].reshape(2, -1, VOCAB_AA, VOCAB_AA).astype(np.float64)
-    favored = np.trace(counts[0], axis1=1, axis2=2)
-    # Scale rows by their largest entry so every Ryser term stays within float64 range.
-    peak = counts.max(axis=-1, keepdims=True)
-    scaled = np.exp(beta * (counts - peak))
-    log_scale = beta * peak.sum(axis=(-1, -2))
-    # perm(A) <= prod_i sum_j a_ij and perm(exp(beta C^(0))) >= exp(beta tr C^(0)) bound rho from above.
-    # An inactive permanent whose bound is below 2^-44 changes the penalty by under 1e-13 bits.
-    bound = log_scale[1] + np.log(scaled[1].sum(axis=-1)).sum(axis=-1) - beta * favored
-    needed = bound > -44 * LN2
-    log_perm = np.log(ryser_permanent(np.concatenate((scaled[0], scaled[1][needed]))))
-    active = log_scale[0] + log_perm[:len(favored)]
-    penalty = np.zeros_like(active)
-    penalty[needed] = np.logaddexp(0, log_scale[1][needed] + log_perm[len(favored):] - active[needed])
-    posterior = np.minimum(0, beta * favored - active)
-    return tuple(x.reshape(size, -1) / y for x, y in ((posterior, LN2), (penalty, LN2), (favored, 1)))
-
-
-def _calibrate_information_curve(draws, info, first_gain, prior_bits):
-    """Project a Monte Carlo curve onto the exact shape of ``I(theta; D_1:t)`` for i.i.d. draws.
-
-    Fix ``I(0) = 0`` and ``I(1) = first_gain``, snap an end already within ``1e-6`` bits of the prior
-    to ``prior_bits``, then make the per-draw increments non-increasing by weighted
-    pool-adjacent-violators and clip them to ``[0, first_gain]``.
-    """
-    width = np.diff(draws).astype(np.float64)
-    anchored = np.array(info, dtype=np.float64)
-    anchored[[0, 1]] = 0, first_gain
-    if prior_bits - anchored[-1] < 1e-6:
-        anchored[-1] = prior_bits
-    blocks = []
-    for slope, weight in zip(np.diff(anchored) / width, width):
-        blocks.append([slope, weight, 1])
-        while len(blocks) > 1 and blocks[-1][0] > blocks[-2][0]:
-            slope, weight, size = blocks.pop()
-            last = blocks[-1]
-            last[0] = (last[0] * last[1] + slope * weight) / (last[1] + weight)
-            last[1] += weight
-            last[2] += size
-    slopes = np.clip(np.repeat([b[0] for b in blocks], [b[2] for b in blocks]), 0, first_gain)
-    return np.concatenate(([0], np.cumsum(slopes * width)))
-
-
-def estimate_bijection_information_curves(beta, *, draws=BIJECTION_DRAW_GRID, n_mc=2048, seed=20261218,
-                                          chunk_size=16, workers=None):
-    """Bayesian information curves of a ``20 x 20`` bijection contact at the given draw counts.
-
-    For ``pi ~ Unif(S_20)`` and count matrix ``C`` after ``t`` draws,
-    ``P_fixed(D_1:t) = (q/20)^t perm(exp(beta C)) / 20!``, so the excess Bayes redundancy over the
-    oracle is ``I_fixed(t) = E[-log2 P_fixed] - t L_oracle = log2(20!) + E[log2 P(pi* | D_1:t)]``.
-    A choice slot adds one bit selecting the active pair and an inactive uniform pair:
-    ``I_choice(t) = I_fixed(t) + 1 - E[log2(1 + rho_t)]``. Permanents are exact (Ryser); the
-    expectation is a deterministic Monte Carlo mean over ``n_mc`` trajectories that does not depend
-    on ``workers``. The favored-draw count, whose mean ``t p`` is known, is a control variate for
-    the active term and is exact at ``t = 1``. ``draws`` must start ``0, 1``. Returns calibrated
-    ``(I_fixed, I_choice)`` in bits.
-    """
-    tasks = [(beta, draws, seed, chunk, chunk_size) for chunk in range(-(-n_mc // chunk_size))]
-    if workers == 1:
-        parts = [_bijection_information_chunk(task) for task in tasks]
-    else:
-        with concurrent.futures.ProcessPoolExecutor(workers) as pool:
-            parts = list(pool.map(_bijection_information_chunk, tasks))
-    posterior, penalty, favored = (np.concatenate(x) for x in zip(*parts))
-    centered = favored - favored.mean(axis=0)
-    variance = (centered**2).mean(axis=0)
-    slope = np.divide((centered * posterior).mean(axis=0), variance, out=np.zeros_like(variance), where=variance > 0)
-    p = 1 / (1 + (VOCAB_AA - 1) * math.exp(-beta))
-    fixed = BIJECTION_PRIOR_BITS + posterior.mean(axis=0) - slope * (favored.mean(axis=0) - p * np.array(draws))
-    gain = _channel(beta, VOCAB_AA)[0]
-    return (
-        _calibrate_information_curve(draws, fixed, gain, BIJECTION_PRIOR_BITS),
-        _calibrate_information_curve(draws, fixed + 1 - penalty.mean(axis=0), gain, BIJECTION_PRIOR_BITS + 1),
+    q = 1 / (math.exp(beta) + states - 1)
+    p = 1 - (states - 1) * q
+    horizon = math.ceil(math.log(_CURVE_TOLERANCE / (states - 1)) / math.log(_channel(beta, states)[1]))
+    log_partition = _expected_log_partition(
+        [(1, p, beta, 0.0), (states - 1, q, beta, 0.0)], horizon, beta * horizon + math.log(states)
     )
+    return _information_curve(log_partition - beta * p * np.arange(horizon + 1), states)
 
 
-# Calibrated ``(I_fixed, I_choice)`` in bits on ``BIJECTION_DRAW_GRID`` for the canonical contact strength.
-# Reproduce with ``estimate_bijection_information_curves(4.0, n_mc=16384)``. The Monte Carlo standard
-# error before the isotonic projection is at most 0.04 bits per contact, largest near 28 draws.
-BIJECTION_CANONICAL_BETA = 4.0
-BIJECTION_CANONICAL_CURVES = ((
-    0.0, 2.401333769911071, 4.712766960251904, 6.9526689176890715, 9.09700354725927,
-    11.168696559193348, 13.167812372364505, 15.113175480067929, 16.99089749548497, 18.78843802344083,
-    20.54207124120458, 22.23545525941764, 23.87058272725213, 25.414815938101025, 26.912507500798245,
-    28.356978462410147, 29.74567759679812, 31.083545733871624, 32.3659678076234, 33.59865307771098,
-    34.787995814251275, 35.960028666318244, 37.06401341664213, 38.1473869588443, 39.18858296076889,
-    40.16160842062194, 41.110829871131685, 42.02261497360001, 42.917964606766176, 43.764831016579876,
-    44.5785171776815, 45.33902007290797, 46.09845205836501, 46.80922700391722, 47.470562866732706,
-    48.11673868176756, 48.75737409490504, 49.3685591961054, 49.9403993585882, 50.498643212249405,
-    51.0344306115103, 51.53278063318344, 52.01528996079729, 52.47496037731185, 52.919406373552164,
-    53.31982253774005, 53.71734885584327, 54.09917191825762, 54.46867516160668, 54.81731477318465,
-    55.154826341510294, 55.45899087511903, 55.751567976882335, 56.03394289631529, 56.29957824374321,
-    56.56426582623887, 56.81115680700441, 57.0337995559227, 57.25644230484099, 57.46391923129379,
-    57.65838501241171, 57.83750835414606, 58.011461873867454, 58.183431114307744, 58.3453951262024,
-    58.49963454345088, 58.65387396069936, 58.78700946977771, 58.91809718809497, 59.031175940875954,
-    59.142863695836496, 59.25455145079704, 59.353331070785416, 59.451573603148745, 59.54290970117819,
-    59.625008143199224, 59.703207523381195, 59.781406903563166, 59.854516373287346, 59.927625843011526,
-    59.9909104517658, 60.05419506052007, 60.11440121468342, 60.17452933660648, 60.226032681657685,
-    60.27416158152577, 60.31953599050266, 60.36082788180365, 60.39793693626869, 60.43504599073374,
-    60.47215504519879, 60.50926409966384, 60.541310054157805, 60.571815782938806, 60.60232151171981,
-    60.63282724050081, 60.65836956042921, 60.68103925284651, 60.70370894526381, 60.72329386453541,
-    60.742878783807, 60.76214271024804, 60.781406636689084, 60.79725045070455, 60.81309426472002,
-    60.82893807873549, 60.84349422009821, 60.858050361460926, 60.87112184220858, 60.884193322956236,
-    60.89593070497715, 60.90766808699806, 60.91866034819386, 60.928271996471494, 60.93771642993274,
-    60.94597370302789, 60.954230976123036, 60.96248824921818, 60.97074552231333, 60.976604022016744,
-    60.98145033412653, 60.98629664623631, 60.991142958346096, 60.99598927045588, 61.000835582565664,
-    61.00509508069335, 61.00935457882104, 61.01361407694873, 61.01781461877747, 61.04013882781761,
-    61.05565310833357, 61.06537815430481, 61.069433934197214, 61.07336791683453, 61.07480285879876,
-    61.076237800762996, 61.076610265461575, 61.07681654963423, 61.077022833806886, 61.077167207944434,
-    61.07719777068151, 61.07722833341858, 61.077258896155655, 61.07728945889273, 61.0773200216298,
-    61.077383887575614, 61.077383920322625, 61.07738392089547, 61.077383920905994, 61.07738392090621,
-    61.07738392090622, 61.07738392090623, 61.077383920906236,
-), (
-    0.0, 2.401333769911071, 4.745860347045016, 7.048361623509377, 9.27615864880691,
-    11.438177111266869, 13.52879982644585, 15.570289680575604, 17.53321241139125, 19.41108994041466,
-    21.2373811832969, 22.99098696611853, 24.67978298793746, 26.268864576025738, 27.803282797120872,
-    29.273842701722142, 30.68459770013282, 32.0397482334905, 33.33484792900709, 34.57416984277336,
-    35.77100478700266, 36.94652020441781, 38.05441196996219, 39.13998674356679, 40.1839541480407,
-    41.158034657031834, 42.108415263383655, 43.020427267269575, 43.916456704514616, 44.763865445275876,
-    45.57787233666707, 46.33873136824793, 47.098208934076645, 47.80899242927205, 48.470236863203255,
-    49.11625564362936, 49.75695137049622, 50.36782263399695, 50.939781406004855, 51.4980306118645,
-    52.034069902526106, 52.53255468718756, 53.01507250418971, 53.474912308480036, 53.91939540269945,
-    54.31982187265159, 54.71734882573608, 55.09917191761907, 55.46867516157961, 55.817314773183696,
-    56.15482634150985, 56.458990875118815, 56.75156797688231, 57.033942896315274, 57.29957824374321,
-    57.56426582623887, 57.81115680700441, 58.0337995559227, 58.25644230484099, 58.46391923129379,
-    58.65838501241171, 58.83750835414606, 59.011461873867454, 59.183431114307744, 59.3453951262024,
-    59.49963454345088, 59.65387396069936, 59.78700946977771, 59.91809718809497, 60.031175940875954,
-    60.142863695836496, 60.25455145079704, 60.353331070785416, 60.451573603148745, 60.54290970117819,
-    60.625008143199224, 60.703207523381195, 60.781406903563166, 60.854516373287346, 60.927625843011526,
-    60.9909104517658, 61.05419506052007, 61.11440121468342, 61.17452933660648, 61.226032681657685,
-    61.27416158152577, 61.31953599050266, 61.36082788180365, 61.39793693626869, 61.43504599073374,
-    61.47215504519879, 61.50926409966384, 61.541310054157805, 61.571815782938806, 61.60232151171981,
-    61.63282724050081, 61.65836956042921, 61.68103925284651, 61.70370894526381, 61.72329386453541,
-    61.742878783807, 61.76214271024804, 61.781406636689084, 61.79725045070455, 61.81309426472002,
-    61.82893807873549, 61.84349422009821, 61.858050361460926, 61.87112184220858, 61.884193322956236,
-    61.89593070497715, 61.90766808699806, 61.91866034819386, 61.928271996471494, 61.93771642993274,
-    61.94597370302789, 61.954230976123036, 61.96248824921818, 61.97074552231333, 61.976604022016744,
-    61.98145033412653, 61.98629664623631, 61.991142958346096, 61.99598927045588, 62.000835582565664,
-    62.00509508069335, 62.00935457882104, 62.01361407694873, 62.01781461877747, 62.04013882781761,
-    62.05565310833357, 62.06537815430481, 62.069433934197214, 62.07336791683453, 62.07480285879876,
-    62.076237800762996, 62.076610265461575, 62.07681654963423, 62.077022833806886, 62.077167207944434,
-    62.07719777068151, 62.07722833341858, 62.077258896155655, 62.07728945889273, 62.0773200216298,
-    62.077383887575614, 62.077383920322625, 62.07738392089547, 62.077383920905994, 62.07738392090621,
-    62.07738392090622, 62.07738392090623, 62.077383920906236,
-))
+def _leaf_weights(beta_group, beta_partner):
+    """Unnormalized leaf weights of an in-group and an out-of-group partner over ``[4 in, 16 out]`` symbols."""
+    group = np.arange(VOCAB_AA) < 4
+    weights = np.where(group, math.exp(beta_group), 1.0) * np.ones((2, 1))
+    weights[0, 0] *= math.exp(beta_partner)
+    weights[1, 4] *= math.exp(beta_partner)
+    return weights
 
 
 @functools.lru_cache(maxsize=None)
-def _bijection_information_curves(beta):
-    """``(I_fixed, I_choice)`` in bits at every integer draw count up to saturation at 512 draws."""
-    curves = BIJECTION_CANONICAL_CURVES if beta == BIJECTION_CANONICAL_BETA else estimate_bijection_information_curves(beta)
-    draws = np.arange(BIJECTION_DRAW_GRID[-1] + 1)
-    return tuple(np.interp(draws, BIJECTION_DRAW_GRID, curve) for curve in curves)
+def directed_leaf_information_curve(beta_group, beta_partner):
+    """Exact ``I(b*; D_1:k)`` in bits for ``k = 0..K`` leaf draws at one visited root state.
+
+    The partner is uniform over twenty residues, four inside the universal target class and
+    sixteen outside. Its posterior is ``P(b | D) = exp(beta_partner c_b) Z_b^{-k} / sum``, where the
+    leaf normalizer ``Z_b`` takes one value per class, so each depth gets its own class shift.
+    """
+    weights = _leaf_weights(beta_group, beta_partner)
+    z_in, z_out = weights.sum(axis=1)
+    inside, outside = weights[0] / z_in, weights[1] / z_out
+    shift = math.log(z_out / z_in)  # log weight per draw of an in-group partner against an out-of-group one
+    rival = np.roll(outside, 1)
+    rival[[4, 5]] = outside[[5, 4]]
+    affinity = max(
+        np.sqrt(inside * np.r_[inside[1], inside[0], inside[2:]]).sum(),
+        np.sqrt(inside * outside).sum(),
+        np.sqrt(outside * rival).sum(),
+    )
+    horizon = math.ceil(math.log(_CURVE_TOLERANCE / (VOCAB_AA - 1)) / math.log(affinity))
+    entropy = np.zeros((2, horizon + 1))
+    entropy[:, 0] = math.log(VOCAB_AA)
+    for k in range(1, horizon + 1):
+        offset = shift * k
+        peak = (beta_partner + abs(shift)) * k + math.log(VOCAB_AA)
+        cases = (
+            ([(1, inside[0], beta_partner, offset), (3, inside[1], beta_partner, offset),
+              (16, inside[4], beta_partner, 0.0)], beta_partner * k * inside[0] + offset),
+            ([(1, outside[4], beta_partner, 0.0), (4, outside[0], beta_partner, offset),
+              (15, outside[5], beta_partner, 0.0)], beta_partner * k * outside[4]),
+        )
+        for row, (groups, own) in enumerate(cases):
+            entropy[row, k] = _expected_log_partition(groups, k, peak)[k] - own
+    return _information_curve(0.2 * entropy[0] + 0.8 * entropy[1], VOCAB_AA)
 
 
-def _saturated_sum(*curves):
-    """Add information curves of different horizons, each flat beyond its last draw."""
-    length = max(map(len, curves)) + 1
-    return sum(np.pad(curve, (0, length - len(curve)), mode="edge") for curve in curves)
+def _saturated(curve, draws):
+    draws = np.asarray(draws)
+    return np.where(draws < len(curve), curve[np.minimum(draws, len(curve) - 1)], curve[-1])
 
 
-def _domain_prequential(curve, multiplicities, n, cutoff):
-    """Integrate the piecewise constant per-draw excess, pooling each table's exposures."""
-    # A table with c families gets c observations per unit of depth.
-    mult, freq = np.unique(multiplicities, return_counts=True)
-    end = n * mult
-    if end.max() >= len(curve) and curve[-1] - curve[-2] > 1e-12:
-        raise ValueError("Unsaturated domain information curve")
-    u = np.unique(np.concatenate([np.arange(min(len(curve), k * n + 1)) / k for k in mult]))
-    info = sum(f * np.interp(u * k, np.arange(len(curve)), curve) for k, f in zip(mult, freq))
-    final = np.diff(curve, append=curve[-1])[np.minimum(end - 1, len(curve) - 1)] @ (mult * freq)
-    return float(np.maximum(0, np.diff(info) - (final + cutoff) * np.diff(u)).sum())
+def _require_directed(cfg):
+    if cfg.mode != "coherent_domains" or cfg.zero_marginal_bijective:
+        raise ValueError("Exact categorical demand covers directed conditional domains only")
 
 
-def _contact_residual_bits(cfg, n):
-    """Bound conditional entropy by counting permutations by number of changed rows."""
-    affinity = _channel(cfg.beta_contact, VOCAB_AA)[1]
-    # Choose k changed rows and derange their outputs. Include the identity.
-    total = 1.0
-    prev, current = 1, 0
-    for k in range(2, VOCAB_AA + 1):
-        prev, current = current, (k - 1) * (current + prev)
-        total += math.comb(VOCAB_AA, k) * current * (1 - k * (1 - affinity) / VOCAB_AA)**n
-    alternate = math.factorial(VOCAB_AA) * _contact_uniform_affinity(cfg)**(2 * n)
-    return DOMAIN_FIXED_CONTACTS * math.log2(total) + DOMAIN_CHOICE_CONTACTS * math.log2(total + alternate)
+def domain_information_bits(cfg, depths):
+    """Exact ``I_1(N) = 8 I_star(N) + 6 I_sig(N)`` in bits that one domain table gains from ``N`` sequences.
+
+    A star factors into one root prior and, per leaf, twenty independent partner priors. Root state
+    ``a`` is visited ``Binomial(N, P(a | a*))`` times and every visit shows all ``m`` leaves, so
+    ``I_star(N) = I_root(N) + m sum_k [Binom(k; N, p_root) + 19 Binom(k; N, q_root)] I_leaf(k)``.
+    """
+    _require_directed(cfg)
+    depths = np.atleast_1d(np.asarray(depths, dtype=np.int64))
+    leaf = directed_leaf_information_curve(cfg.beta_group, cfg.beta_partner)
+    q = 1 / (math.exp(cfg.beta_root) + VOCAB_AA - 1)
+    visits = np.arange(len(leaf))
+    star = _saturated(favored_symbol_information_curve(cfg.beta_root), depths).astype(np.float64)
+    for probability, states in ((1 - (VOCAB_AA - 1) * q, 1), (q, VOCAB_AA - 1)):
+        pmf = binom.pmf(visits[None, :], depths[:, None], probability)
+        star += DIRECTED_LEAVES_PER_ROOT * states * (
+            pmf @ leaf + binom.sf(len(leaf) - 1, depths, probability) * H0_BITS
+        )
+    signature = _saturated(favored_symbol_information_curve(cfg.beta_cons), depths)
+    return np.minimum(DIRECTED_ROOTS * star + DIRECTED_SIGNATURES * signature, cfg.domain_prior_bits)
 
 
-def _domain_demand(ham, ms, ns, eps, device):
-    """Exact Bayesian information curves per channel, plus independent entropy bounds for saturation."""
-    cfg = ham.config
-    solver = ExactBlockTreeSolver(ham, device)
-    losses = _domain_losses(ham)
-    ag, ac, aa = (_channel(beta, k)[1] for beta, k in (
-        (cfg.beta_hop1_pair, 5), (cfg.beta_cons, VOCAB_AA), (cfg.beta_anchor, VOCAB_AA)
-    ))
-    pairs = len(ham.domain_pairs)
-    grammar = _saturated_sum(pairs * _categorical_information_curve(5, cfg.beta_hop1_pair),
-                             len(DOMAIN_HEADERS) * _categorical_information_curve(VOCAB_AA, cfg.beta_anchor))
-    fixed, choice = _bijection_information_curves(cfg.beta_contact)
-    cluster = _saturated_sum(DOMAIN_FIXED_CONTACTS * fixed + DOMAIN_CHOICE_CONTACTS * choice,
-                             DOMAIN_SIGNATURE_SITES * _categorical_information_curve(VOCAB_AA, cfg.beta_cons))
-    grid, identification = {}, {}
+def half_saturation_depth(cfg, limit=4096):
+    """Smallest depth ``n_50`` with ``s(n) = I_1(n) / H_1 >= 0.5``."""
+    saturation = domain_information_bits(cfg, np.arange(limit + 1)) / cfg.domain_prior_bits
+    if saturation[-1] < 0.5:
+        raise ValueError("Domain tables do not reach half saturation")
+    return int(np.argmax(saturation >= 0.5))
+
+
+def cluster_demand_bits(cfg, table_ids, depth):
+    """Exact ``K_cluster = I(Theta_cluster; D_{M,n}) = sum_t I_1(c_t n)`` and the number of distinct tables.
+
+    ``table_ids`` is ``[M, n_domains]``. A table shared by ``c_t`` families pools their sequences.
+    The family-to-table assignment is taken as known.
+    """
+    counts = np.concatenate([np.unique(column, return_counts=True)[1] for column in np.asarray(table_ids).T])
+    multiplicity, frequency = np.unique(counts, return_counts=True)
+    return float(frequency @ domain_information_bits(cfg, multiplicity * int(depth))), len(counts)
+
+
+def _coincidence_law(length, others):
+    """Probability that a given set of ``c = 0..others`` other sites, and none of the rest, shares a masked site's pass.
+
+    A uniform permutation splits each sequence into ``MLM_EVAL_PASSES`` disjoint passes, so the law of
+    which of ``others`` named sites are masked with a target depends on the set only through its size.
+    """
+    sizes = np.bincount(np.arange(length) % MLM_EVAL_PASSES).astype(np.float64)
+
+    def falling(x, k):
+        return np.prod([x - i for i in range(k)], axis=0) if k else np.ones_like(x)
+
+    return np.array([
+        (sizes / length * falling(sizes - 1, c) * falling(length - sizes, others - c)).sum()
+        / falling(np.float64(length - 1), others)
+        for c in range(others + 1)
+    ])
+
+
+def _star_losses(root, leaf, coincide):
+    """Joint and seven-pass masked entropy in bits of stars with root laws ``[S, a]`` and leaf laws ``[S, m, a, b]``.
+
+    A masked leaf that sees its root is predicted from the root alone. With the root masked too it
+    is predicted from the visible leaves, as a masked root always is, through the leaf mixture
+    ``P(b_V) = sum_a P(a) prod_u P(b_u | a)``. Every ``H(b_V)`` is a marginal of the exact ``20^m`` leaf
+    table. ``coincide`` is the law of ``_coincidence_law`` for the ``m`` other sites of a star.
+    """
+    root, leaf = torch.as_tensor(root), torch.as_tensor(leaf)
+    m = leaf.shape[1]
+
+    def entropy(p):
+        return -torch.xlogy(p, p).flatten(1).sum(dim=1) / LN2
+
+    def product(parts):
+        table = root.new_ones((len(root), VOCAB_AA, 1))
+        for part in parts:
+            table = (table[..., :, None] * part[..., None, :]).flatten(2)
+        return table
+
+    h_root = entropy(root)
+    h_leaf = -(root[:, None, :] * torch.xlogy(leaf, leaf).sum(dim=-1)).sum(dim=-1) / LN2
+    left, right = product(leaf[:, : m // 2].unbind(1)), product(leaf[:, m // 2 :].unbind(1))
+    full = (1 << m) - 1
+    marginal = {full: torch.bmm((left * root[..., None]).transpose(1, 2), right).reshape(-1, *[VOCAB_AA] * m)}
+    subset = {0: torch.zeros_like(h_root)}
+    for mask in range(full, 0, -1):
+        if mask != full:
+            u = next(u for u in range(m) if not mask >> u & 1)
+            marginal[mask] = marginal[mask | 1 << u].sum(dim=1 + u, keepdim=True)
+        subset[mask] = entropy(marginal[mask])
+    # The root stays visible unless it is one of the sites masked with the leaf.
+    masked = sum(math.comb(m - 1, c) * coincide[c] for c in range(m)) * h_leaf.sum(dim=1)
+    for mask in range(full + 1):
+        visible = [u for u in range(m) if mask >> u & 1]
+        weight = coincide[m - len(visible)]
+        masked += weight * (h_root + h_leaf[:, visible].sum(dim=1) - subset[mask])
+        for u in set(range(m)) - set(visible):
+            masked += weight * (subset[mask | 1 << u] - subset[mask])
+    return (h_root + h_leaf.sum(dim=1)).numpy(), masked.numpy()
+
+
+def _table_losses(cfg, d, size, coincide):
+    """Joint and masked star entropy in bits, summed over the stars of each of the first ``size`` tables of domain ``d``."""
+    anchors, partners = directed_domain_tables(cfg, d, size)
+    losses = np.empty((2, size))
+    for start in range(0, size, 8):
+        rows = slice(start, start + 8)
+        root = np.exp(directed_root_log_probability(cfg, anchors[rows])).reshape(-1, VOCAB_AA)
+        leaf = np.exp(directed_leaf_log_probability(cfg, partners[rows]))
+        stars = _star_losses(root, leaf.reshape(len(root), DIRECTED_LEAVES_PER_ROOT, VOCAB_AA, VOCAB_AA), coincide)
+        losses[:, rows] = [part.reshape(-1, DIRECTED_ROOTS).sum(axis=1) for part in stars]
+    return losses
+
+
+def domain_bayes_losses(cfg, table_ids=None):
+    """Exact Bayes losses in bits per residue for joint (AR) and seven-pass MLM-15 prediction.
+
+    The unseen-family tier ``F`` averages every table uniformly, which leaves uniform roots, the
+    universal leaf law and uniform signature sites. With ``table_ids`` ``[M, n_domains]`` the
+    seen-family tier ``H`` is returned per family from its realized tables. The universal headers
+    cost both tiers the same.
+    """
+    length = cfg.seq_len
+    if cfg.zero_marginal_bijective:
+        sizes = np.bincount(np.arange(length) % MLM_EVAL_PASSES)
+        # Probability that the other endpoint belongs to a different disjoint evaluation pass.
+        visible = float(sizes @ (length - sizes)) / (length * (length - 1))
+        # Unknown favorites average to uniform for F. Known favorites help H even with no context.
+        anchor = len(cfg.header_sites) * _channel(cfg.beta_anchor, VOCAB_AA)[0]
+        class_gain = cfg.n_domains * 5 * _channel(cfg.beta_hop1_pair, 5)[0]
+        contact_gain = cfg.n_domains * cfg.domain_contacts * _channel(cfg.beta_contact, VOCAB_AA)[0]
+        site_gain = len(cfg.signature_sites) * _channel(cfg.beta_cons, VOCAB_AA)[0]
+        return dict(
+            L_F_ar_star=H0_BITS - (anchor + class_gain) / length,
+            L_H_ar_star=H0_BITS - (anchor + class_gain + site_gain + contact_gain) / length,
+            L_F_mlm15_star=H0_BITS - (anchor + 2 * visible * class_gain) / length,
+            L_H_mlm15_star=H0_BITS - (anchor + 2 * visible * (class_gain + contact_gain) + site_gain) / length,
+        )
+    coincide = _coincidence_law(length, DIRECTED_LEAVES_PER_ROOT)
+    headers = len(cfg.header_sites) * (H0_BITS - _channel(cfg.beta_anchor, VOCAB_AA)[0])
+    free = headers + len(cfg.signature_sites) * H0_BITS
+    leaf = np.exp(directed_universal_leaf_log_probability(cfg))
+    joint, masked = _star_losses(
+        np.full((DIRECTED_ROOTS, VOCAB_AA), 1 / VOCAB_AA),
+        leaf.reshape(DIRECTED_ROOTS, DIRECTED_LEAVES_PER_ROOT, VOCAB_AA, VOCAB_AA), coincide,
+    )
+    losses = dict(L_F_ar_star=(free + cfg.n_domains * joint.sum()) / length,
+                  L_F_mlm15_star=(free + cfg.n_domains * masked.sum()) / length)
+    if table_ids is None:
+        return losses
+    table_ids = np.asarray(table_ids)
+    known = headers + len(cfg.signature_sites) * (H0_BITS - _channel(cfg.beta_cons, VOCAB_AA)[0])
+    total = np.full((2, len(table_ids)), known)
+    for d, column in enumerate(table_ids.T):
+        total += _table_losses(cfg, d, int(column.max()) + 1, coincide)[:, column]
+    return dict(losses, L_H_ar_star=total[0] / length, L_H_mlm15_star=total[1] / length)
+
+
+@functools.lru_cache(maxsize=None)
+def _class_rule_information_curve(cfg):
+    """Information about one pair's universal class shift from independent families.
+
+    Under the unseen-family law the class difference of a pair is a five-state favored-symbol draw.
+    """
+    law = np.exp(directed_universal_leaf_log_probability(cfg))[0] / VOCAB_AA
+    target = float((law * directed_group_masks()[0]).sum())
+    return favored_symbol_information_curve(math.log(4 * target / (1 - target)), 5)
+
+
+def compute_domain_true_demand(cfg, m_grid, n_grid, table_ids=None):
+    """Exact categorical demand and Bayes losses of a directed conditional pool across ``(M, n)``.
+
+    ``K_cluster`` is the exact mutual information between the cluster tables and the data.
+    ``K_global`` counts the header favorites and the universal class shift of each pair from one
+    sequence per family, which is exact at depth one and a lower bound beyond it.
+    """
+    _require_directed(cfg)
+    ms, ns = sorted(set(map(int, m_grid))), sorted(set(map(int, n_grid)))
+    if table_ids is None:
+        table_ids = domain_assignments(ms[-1], cfg.motif_sharing_alpha, cfg.master_seed, cfg.n_domains)[1]
+    table_ids = np.asarray(table_ids)[: ms[-1]]
+    if len(table_ids) < ms[-1]:
+        raise ValueError("Table assignment is shorter than the widest cell")
+    losses = domain_bayes_losses(cfg, table_ids)
+    pairs, headers = cfg.n_domains * DIRECTED_PAIRS, len(cfg.header_sites)
+    class_rule = _class_rule_information_curve(cfg)
+    header = favored_symbol_information_curve(cfg.beta_anchor)
+    prior = cfg.domain_prior_bits
+    grid = {}
     for m in ms:
-        counts = np.concatenate([np.unique(col, return_counts=True)[1] for col in ham.motif_table_ids[:m].T])
-        if len(counts) > N_DOMAINS:
-            identification[f"M{m}"] = domain_identification(solver, m)
+        global_bits = pairs * float(_saturated(class_rule, m)) + headers * float(_saturated(header, m))
+        tiers = dict(
+            L_F_star_exact=losses["L_F_ar_star"], L_H_star_exact=float(losses["L_H_ar_star"][:m].mean()),
+            L_F_mlm15_star=losses["L_F_mlm15_star"], L_H_mlm15_star=float(losses["L_H_mlm15_star"][:m].mean()),
+        )
         grid[f"M{m}"] = cells = {}
         for n in ns:
-            kg = _domain_prequential(grammar, [1], m * n, eps * SEQ_LEN)
-            kc = _domain_prequential(cluster, counts, n, eps * SEQ_LEN * m)
-            contact_residual = _contact_residual_bits(cfg, n)
-            residual = contact_residual + DOMAIN_SIGNATURE_SITES * math.log2(1 + (VOCAB_AA - 1) * ac**n)
-            global_residual = pairs * math.log2(1 + 4 * ag**(m * n))
-            global_residual += len(DOMAIN_HEADERS) * math.log2(1 + 19 * aa**(m * n))
+            cluster_bits, tables = cluster_demand_bits(cfg, table_ids[:m], n)
             cells[f"n{n}"] = dict(
-                M=m, n=n, D_tokens=m * n * SEQ_LEN, distinct_motif_tables=len(counts),
-                archetype_prior_bits=DOMAIN_PRIOR_BITS,
-                demand_model="exact_bayes_marginal_likelihood",
-                eps_res_cutoff=eps, K_global_true_bits=kg, K_cluster_true_bits=kc, K_reuse_true_bits=kg + kc,
-                global_saturation_lower_bound=max(0, 1 - global_residual / grammar[-1]),
-                contact_saturation_lower_bound=max(0, 1 - contact_residual / DOMAIN_CONTACT_BITS),
-                archetype_saturation_lower_bound=max(0, 1 - residual / cluster[-1]),
-                L_F_star_exact=losses["L_F_ar_star"], L_H_star_exact=losses["L_H_ar_star"],
-                L_H_mlm15_star=losses["L_H_mlm15_star"], L_F_mlm15_star=losses["L_F_mlm15_star"],
+                M=m, n=n, D_tokens=m * n * cfg.seq_len, distinct_motif_tables=tables, archetype_prior_bits=prior,
+                demand_model="exact_categorical_posterior", K_global_true_bits=global_bits,
+                K_cluster_true_bits=cluster_bits, K_reuse_true_bits=global_bits + cluster_bits,
+                cluster_posterior_entropy_bits=tables * prior - cluster_bits,
+                cluster_saturation=cluster_bits / (tables * prior),
+                global_saturation_lower_bound=global_bits / (pairs * math.log2(5) + headers * H0_BITS), **tiers,
             )
     targets = [m for m in ms if 16 <= m <= 2048]
     fits = {}
@@ -1561,9 +1484,61 @@ def _domain_demand(ham, ms, ns, eps, device):
                 fits[f"n{n}"] = dict(
                     m_values=targets, alpha_true_fit_loglog=float(np.polyfit(np.log(targets), np.log(k), 1)[0])
                 )
+    summary = {key: float(np.mean(value)) for key, value in losses.items()}
+    return dict(alpha=cfg.motif_sharing_alpha, m_grid=ms, n_grid=ns, exact_mlm15_vs_ar_bayes=summary,
+                grid=grid, power_law_fits=fits)
+
+
+GATE_ONE_ALPHAS = (0.5, 0.7, 1.0)
+GATE_ONE_WIDTHS = tuple(2**k for k in range(3, 12))
+GATE_ONE_DEPTHS = tuple(2**k for k in range(12))
+# Families whose realized tables enter the exact Bayes gap. Its cost is one 20^4 leaf table per star.
+GATE_ONE_LOSS_FAMILIES = 256
+
+
+def evaluate_gate_one(master_seed=20261217):
+    """Check the directed conditional pool against the four Gate 1 bounds.
+
+    The saturation bounds hold for every table. The MLM-15 cluster gap is the smallest over the
+    sharing exponents. The joint (AR) gap is reported with its identity
+    ``I(S; Theta) / L = s(1) H_family / L``, which ``s(1) < 0.02`` caps.
+    """
+    reference = HamiltonianConfig.coherent_domains(1.0, master_seed=master_seed)
+    prior = reference.domain_prior_bits
+    saturation = domain_information_bits(reference, [1, 512]) / prior
+    half = half_saturation_depth(reference)
+    demand, gaps = {}, {}
+    for alpha in GATE_ONE_ALPHAS:
+        cfg = HamiltonianConfig.coherent_domains(alpha, master_seed=master_seed)
+        tables = domain_assignments(GATE_ONE_WIDTHS[-1], alpha, master_seed, cfg.n_domains)[1]
+        demand[alpha] = {m: {n: cluster_demand_bits(cfg, tables[:m], n)[0] for n in GATE_ONE_DEPTHS}
+                         for m in GATE_ONE_WIDTHS}
+        loss = {key: float(np.mean(value))
+                for key, value in domain_bayes_losses(cfg, tables[:GATE_ONE_LOSS_FAMILIES]).items()}
+        gaps[alpha] = dict(mlm15=loss["L_F_mlm15_star"] - loss["L_H_mlm15_star"],
+                           ar=loss["L_F_ar_star"] - loss["L_H_ar_star"], **loss)
+    values = [k for by_m in demand.values() for by_n in by_m.values() for k in by_n.values()]
+    mlm_gap = min(g["mlm15"] for g in gaps.values())
+    criteria = dict(
+        s_1_below_0p02=bool(saturation[0] < 0.02),
+        n_50_within_40_80=bool(40 <= half <= 80),
+        s_512_above_0p98=bool(saturation[1] > 0.98),
+        mlm15_gap_at_least_1p1=bool(mlm_gap >= 1.1),
+    )
     return dict(
-        alpha=cfg.motif_sharing_alpha, m_grid=ms, n_grid=ns, eps_res_cutoff=eps,
-        exact_mlm15_vs_ar_bayes=losses, domain_identification=identification, grid=grid, power_law_fits=fits,
+        betas=dict(beta_anchor=reference.beta_anchor, beta_cons=reference.beta_cons, beta_root=reference.beta_root,
+                   beta_group=reference.beta_group, beta_partner=reference.beta_partner),
+        seq_len=reference.seq_len, n_domains=reference.n_domains, contact_mode=reference.contact_mode,
+        domain_prior_bits=prior, family_prior_bits=prior * reference.n_domains,
+        s_1=float(saturation[0]), n_50=half, s_512=float(saturation[1]),
+        K_cluster_min_bits=min(values), K_cluster_max_bits=max(values),
+        mlm15_gap_bits_per_res=mlm_gap, ar_gap_bits_per_res=min(g["ar"] for g in gaps.values()),
+        ar_gap_cap_when_s_1_below_0p02=0.02 * prior * reference.n_domains / reference.seq_len,
+        bayes_loss_families=GATE_ONE_LOSS_FAMILIES, bayes_losses={str(a): g for a, g in gaps.items()},
+        K_cluster_bits={str(a): {f"M{m}": {f"n{n}": k for n, k in by_n.items()} for m, by_n in by_m.items()}
+                        for a, by_m in demand.items()},
+        criteria=criteria, unmet=[name for name, met in criteria.items() if not met],
+        passed=all(criteria.values()),
     )
 
 
@@ -1589,7 +1564,7 @@ def compute_synthetic_true_demand(
     eps_res = max(0.0, float(eps_res_cutoff))
 
     if ham.domain_pairs is not None:
-        return _domain_demand(ham, valid_m, valid_n, eps_res, dev)
+        return compute_domain_true_demand(ham.config, valid_m, valid_n, ham.motif_table_ids)
 
     # 1) Precompute exact prior structures once (cached across alpha pools)
     factors_3mer = _build_3mer_woodbury_factors(ham.config.beta_3mer)

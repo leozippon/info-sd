@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
-import json
 from pathlib import Path
 import sys
 
@@ -29,23 +28,25 @@ from src.infosd.capacity_scaling.study import (
     WAVES,
     cell_directory,
     load_config,
+    select_cells,
     staged_cells,
     study_cells,
+    synthetic_pool_config,
+    wave_seed_indices,
 )
 from src.infosd.capacity_scaling.trainer import valid_receipt
-from src.infosd.core.io import write_json, write_json_with_sha256
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.synthetic_pool.hamiltonian import (
-    DOMAIN_CONTACTS,
     ExactBlockTreeSolver,
-    HamiltonianConfig,
     build_synthetic_hamiltonian,
+    domain_assignments,
 )
-from src.infosd.synthetic_pool.true_demand import compute_synthetic_true_demand
+from src.infosd.synthetic_pool.true_demand import compute_domain_true_demand, evaluate_gate_one
 
 
 def fresh(solver, ids, used, seed):
     """Redraw exact collisions against heldout sequences or within the draw."""
-    rows = np.empty((len(ids), 256), dtype=np.uint8)
+    rows = np.empty((len(ids), solver.seq_len), dtype=np.uint8)
     pending = np.arange(len(ids))
     for attempt in range(32):
         if not len(pending):
@@ -66,26 +67,40 @@ def fresh(solver, ids, used, seed):
 def synthetic_archive(path, solver, ids, used, seed):
     if valid_receipt(path):
         with np.load(path) as data:
-            used.update(row.tobytes() for row in data["tokens_flat"].reshape(-1, 256))
+            used.update(row.tobytes() for row in data["tokens_flat"].reshape(-1, solver.seq_len))
         return
     rows = fresh(solver, ids, used, seed)
-    write_archive(path, rows.reshape(-1), np.full(len(ids), 256, dtype=np.int32), ids)
+    write_archive(path, rows.reshape(-1), np.full(len(ids), solver.seq_len, dtype=np.int32), ids)
 
 
-def build_truth(ham, cells, device):
-    grid = compute_synthetic_true_demand(
-        ham, m_grid=sorted({c["M"] for c in cells}), n_grid=sorted({c["n"] for c in cells}), device=device,
-    )
+def build_truth(config, cells, seed_indices=SEED_INDICES):
+    """Exact analytical demand of every cell and seed. It follows from the table draws, not from sequences."""
+    seen = max(c["M"] for c in study_cells(config))
     records = []
-    for cell in cells:
-        m, n = cell["M"], cell["n"]
-        point = grid["grid"][f"M{m}"][f"n{n}"]
-        records.append(dict(
-            alpha=grid["alpha"], source="synthetic_domain",
-            delta_h_reuse_star=H_0 - point["L_H_mlm15_star"],
-            **point, **grid["domain_identification"][f"M{m}"],
-        ))
+    for i in seed_indices:
+        for alpha in sorted({c["alpha"] for c in cells}):
+            cfg = synthetic_pool_config(config, alpha, i)
+            selected = [c for c in cells if c["alpha"] == alpha]
+            # Staged pools assign tables across all seen families, so narrower cells read a prefix.
+            tables = domain_assignments(seen, alpha, cfg.master_seed, cfg.n_domains)[1]
+            grid = compute_domain_true_demand(
+                cfg, sorted({c["M"] for c in selected}), sorted({c["n"] for c in selected}), tables,
+            )["grid"]
+            for cell in selected:
+                point = grid[f"M{cell['M']}"][f"n{cell['n']}"]
+                records.append(dict(
+                    alpha=alpha, source="synthetic_domain", seed_idx=i, contact_mode=cfg.contact_mode,
+                    delta_h_reuse_star=H_0 - point["L_H_mlm15_star"], **point,
+                ))
     return records
+
+
+def write_truth(config, path):
+    """Seal the analytical demand of the whole grid together with the Gate 1 audit of its pool."""
+    cells = [c for c in study_cells(config) if "alpha" in c]
+    write_json_with_sha256(path, dict(
+        cells=build_truth(config, cells), master_seed=config["seed"], gate_one=evaluate_gate_one(config["seed"]),
+    ))
 
 
 def stage_alpha(config, ham, cells, folder, seed_idx, inventory, device):
@@ -109,47 +124,37 @@ def stage_alpha(config, ham, cells, folder, seed_idx, inventory, device):
         ids = np.repeat(np.arange(m), n)
         draw_seed = int(np.random.SeedSequence([config["seed"], seed_idx, m, n]).generate_state(1)[0])
         synthetic_archive(folder / "train.npz", solver, ids, set(used), draw_seed)
-        publish_cell(config, cell, seed_idx, inventory, m * n * 256)
+        publish_cell(config, cell, seed_idx, inventory, m * n * solver.seq_len)
 
 
-def stage_synthetic(config, *, wave=None, device="cpu", truth=False):
+def stage_synthetic(config, *, wave=None, cells=None, device="cpu", truth=False):
     root = Path(config["data_root"])
     all_cells = list(study_cells(config))
-    cells = [c for c in all_cells if wave is None or wave in c["waves"]]
-    if not cells:
+    selected = select_cells(all_cells, wave, cells)
+    if not selected:
         raise ValueError("No synthetic cells in the selected wave")
     by_alpha = defaultdict(list)
-    for cell in all_cells:
+    for cell in selected:
         by_alpha[cell["alpha"]].append(cell)
     seen = max(c["M"] for c in all_cells)
-    # An inventory from the old five-class pool must never satisfy this study.
-    with staging_lock(root, dict(config, amino_acid_contacts_per_domain=DOMAIN_CONTACTS)):
+    pool = synthetic_pool_config(config, config["alphas"][0])
+    # An inventory staged from another pool geometry or contact law must never satisfy this study.
+    geometry = dict(seq_len=pool.seq_len, contact_mode=pool.contact_mode, contact_betas=[
+        pool.beta_anchor, pool.beta_cons, pool.beta_root, pool.beta_group, pool.beta_partner,
+    ])
+    with staging_lock(root, dict(config, **geometry)):
         inventory = staged_cells(config)
-        for i in SEED_INDICES:
+        for i in wave_seed_indices(config, wave):
             for alpha, alpha_cells in by_alpha.items():
-                selected = [c for c in cells if c["alpha"] == alpha]
-                folder = root / f"seed_{i}" / f"alpha_{alpha:g}".replace(".", "p")
-                truth_path = folder / TRUTH
-                if (all(cell_ready(config, c, i, inventory) for c in selected)
-                        and (not truth or truth_path.is_file())):
+                if all(cell_ready(config, c, i, inventory) for c in alpha_cells):
                     continue
-                cfg = HamiltonianConfig.coherent_domains(alpha, master_seed=config["seed"] + i)
-                ham = build_synthetic_hamiltonian(cfg, n_families=seen + 3 * 128, n_seen_families=seen,
-                                                  device=device)
-                stage_alpha(config, ham, selected, folder, i, inventory, device)
-                if truth and not truth_path.is_file():
-                    write_json(truth_path, dict(cells=build_truth(ham, alpha_cells, device),
-                                                seed_idx=i, master_seed=cfg.master_seed))
+                # Every wave draws from the full pool, so a pilot cell is the same dataset as its grid cell.
+                ham = build_synthetic_hamiltonian(synthetic_pool_config(config, alpha, i),
+                                                  n_families=seen + 3 * 128, n_seen_families=seen, device=device)
+                folder = root / f"seed_{i}" / f"alpha_{alpha:g}".replace(".", "p")
+                stage_alpha(config, ham, alpha_cells, folder, i, inventory, device)
         if truth:
-            write_json_with_sha256(
-                root / TRUTH,
-                dict(cells=[dict(row, seed_idx=i)
-                            for i in SEED_INDICES for alpha in by_alpha
-                            for row in json.loads(
-                                (root / f"seed_{i}" / f"alpha_{alpha:g}".replace(".", "p") / TRUTH).read_text()
-                            )["cells"]],
-                     master_seed=config["seed"]),
-            )
+            write_truth(config, root / TRUTH)
     return inventory
 
 
@@ -158,15 +163,22 @@ def main():
     parser.add_argument("--study", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--data-root", type=Path)
     parser.add_argument("--wave", choices=WAVES)
+    parser.add_argument("--cells", nargs="+", help="Synthetic cell names or suffixes such as M64_n128")
     add_natural_arguments(parser)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--truth", action="store_true", help="Also stage per-seed analytical demand")
+    parser.add_argument("--truth", action="store_true", help="Also seal the analytical demand in the data root")
+    parser.add_argument("--truth-output", type=Path,
+                        help="Seal the analytical demand and the Gate 1 audit here without staging sequences")
     args = parser.parse_args()
     config = load_config(args.study)
     if args.data_root:
         config["data_root"] = str(args.data_root)
-    if config["benchmark"] == "synthetic_benchmark":
-        stage_synthetic(config, wave=args.wave, device=args.device, truth=args.truth)
+    if (args.cells or args.truth_output) and config["benchmark"] != "synthetic_benchmark":
+        parser.error("--cells and --truth-output apply to the synthetic study")
+    if args.truth_output:
+        write_truth(config, args.truth_output)
+    elif config["benchmark"] == "synthetic_benchmark":
+        stage_synthetic(config, wave=args.wave, cells=args.cells, device=args.device, truth=args.truth)
     elif config["benchmark"] == "cath_pfam_benchmark":
         stage_natural(natural_options(config, args), wave=args.wave, chunk_source=args.chunk_source,
                       curated=True, proxy=args.proxy)
