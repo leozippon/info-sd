@@ -56,12 +56,45 @@ def test_stalled_tiers_fall_back_and_scale_beyond_64():
     tasks = [dict(P_total=7_000_000, D=4_000_000)] * 207
     plan = fleet.scale_plan(tasks, active, blocked, 3)
     assert max(plan) == 2 and sum(plan) == 66
-    active, blocked = fleet.fleet_capacity(jobs, 3000)
+    active, blocked = fleet.fleet_capacity(jobs, 2000 + fleet.BACKOFF)
     assert 4 not in blocked and 2 not in blocked
     assert fleet.scale_plan([dict(P_total=450_000_000, D=30_000_000)], [], {8, 4}, 3) == []
     assert fleet.scale_plan([dict(P_total=450_000_000, D=30_000_000)], [], {8}, 3) == [4]
     small = dict(P_total=7_000_000, D=4_000_000)
     assert fleet.scale_plan([small] * 12, [], {4}, 3) == [2, 2]
+
+
+def test_reconcile_keeps_fallbacks_across_long_ticks(tmp_path, monkeypatch):
+    args = SimpleNamespace(
+        local_receipts=tmp_path, slots_per_gpu=3, repo=tmp_path, python=tmp_path / "python",
+        remote_manifest=tmp_path / "manifest.json", remote_receipts=tmp_path,
+    )
+    tasks = [(f"{size}.json", dict(gpus_per_task=size, priority="P0")) for size in (4, 2, 1)]
+    stopped, blocked_until = [], {}
+
+    def tick(now, jobs):
+        submitted = []
+        client = SimpleNamespace(jobs=lambda _: jobs, stop=stopped.append,
+                                 submit=lambda name, size, command: submitted.append(size))
+        monkeypatch.setattr(fleet, "time", SimpleNamespace(time=lambda: now, time_ns=lambda: int(now * 1e9)))
+        fleet.reconcile(client, tasks, fleet.FLEET_PREFIX, args, threading.Event(), blocked_until)
+        return submitted
+
+    failed = [job(8, fleet.UNSCHEDULABLE, age) for age in (20, 40)]
+    assert tick(2000, failed) == [4, 4]
+    failed += [job(4, fleet.UNSCHEDULABLE, age, now=2544) for age in (20, 40)]
+    assert tick(2544, failed) == [2, 1]
+    assert tick(3088, failed) == [2, 1]
+    assert tick(3632, []) == [2, 1]
+    assert tick(4176, failed) == [2, 1]
+    assert blocked_until == {8: 1980 + 2400, 4: 2524 + 2400}
+    assert tick(4380, failed) == [8]
+
+    # Cancelling stalled jobs frees the pending budget on the same tick.
+    queued = [dict(job(8 if i % 2 else 4, fleet.QUEUED, 200 + i, now=5000), job_name=f"{fleet.FLEET_PREFIX}{i}")
+              for i in range(fleet.MAX_PENDING_JOBS)]
+    assert tick(5000, queued) == [2, 1]
+    assert stopped == queued
 
 
 def test_list_filters_pool_and_pages(monkeypatch):

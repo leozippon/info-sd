@@ -9,6 +9,8 @@
   "fold_size": 1024,
   "early_spine": {
     "from_rung": "p13p3m",
+    "censoring_rung": "p184m",
+    "right_edge_min_M": 512,
     "full_cells": ["M1024_n128"]
   },
   "grid": {

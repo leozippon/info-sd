@@ -30,6 +30,7 @@ from src.infosd.capacity_scaling.study import (
     cell_directory,
     completes_right_edge,
     gpu_allocation,
+    is_priority_task,
     load_config,
     moe_sweep_variants,
     read_sealed_json,
@@ -83,12 +84,14 @@ def make_task(config, cell, seed_idx, rung, p, d, slots_per_gpu, model=None):
     )
 
 
-def completed_ladder(root, config, cell, indices, rungs, measured):
+def ladder_receipts(root, config, cell, indices, rungs, measured, *, partial=False):
     rows = []
     for i in indices:
         for rung in rungs:
             path = receipt_path(root, config, cell["name"], i, rung)
             if not valid_receipt(path):
+                if partial:
+                    continue
                 return []
             row = read_sealed_json(path)
             if (row["dataset"], row["arch"], row["objective"], row["rung"], row["seed_idx"]) != (
@@ -120,7 +123,7 @@ def saturation_cutoffs(config, cells, inventory, receipts, spine):
         if not measured or key in cutoffs:
             continue
         k = seed_count(cell, max(measured.values()))
-        rows = completed_ladder(receipts, config, cell, range(k), spine, measured)
+        rows = ladder_receipts(receipts, config, cell, range(k), spine, measured)
         if not rows:
             continue
         fit = estimate_saturation_scale(rows, bootstrap_draws=0)
@@ -138,7 +141,7 @@ def turning_tasks(config, cell, measured, root, spine):
     d = max(measured.values())
     base_seeds = seed_count(cell, d)
     turn_seeds = seed_count(cell, d, turning=True)
-    rows = completed_ladder(root, config, cell, range(base_seeds), spine, measured)
+    rows = ladder_receipts(root, config, cell, range(base_seeds), spine, measured)
     if not rows:
         return None
     fit = estimate_saturation_scale(rows, bootstrap_draws=0)
@@ -168,6 +171,45 @@ def turning_tasks(config, cell, measured, root, spine):
         if rung in turning:
             for i in range(base_seeds, turn_seeds):
                 yield rung, spine[rung], i
+
+
+def prioritize_early_spine(config, cells, tasks, inventory, root, spine):
+    """Finish CATH right-edge and censored ladders before other promoted work."""
+    policy = config["early_spine"]
+    upper = spine[policy["from_rung"]]
+    threshold = spine[policy["censoring_rung"]]
+    full = {c["name"] for c in select_cells(cells, names=policy["full_cells"])}
+    pending = {t["dataset"] for t in tasks if t["P_total"] > threshold}
+    front = set()
+    for cell in cells:
+        name = cell["name"]
+        if name not in pending:
+            continue
+        if cell["M"] >= policy["right_edge_min_M"]:
+            front.add(name)
+            continue
+        measured = inventory[name]
+        indices = range(seed_count(cell, max(measured.values())))
+        rows = ladder_receipts(root, config, cell, indices, spine, measured, partial=True)
+        # Preserve the promotion when the first extension arrives, even if it resolves the knee.
+        for top in sorted({r["P_total"] for r in rows if r["P_total"] >= threshold}):
+            fit = estimate_saturation_scale([r for r in rows if r["P_total"] <= top], bootstrap_draws=0)
+            if (fit["P_sat_lower_bound"] or 0) >= threshold:
+                front.add(name)
+                break
+
+    def rank(task):
+        p = task["P_total"]
+        if task["dataset"] in front and p > threshold:
+            return 0, p
+        if p >= upper or task["dataset"] in full:
+            return 1, p
+        return 2, 0
+
+    tasks.sort(key=rank)
+    for task in tasks:
+        if rank(task)[0] < 2:
+            task["priority"] = "P0"
 
 
 def build_moe_sweep_manifest(config, *, receipts=None, slots_per_gpu=3, inventory=None):
@@ -248,9 +290,10 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
             task = make_task(config, cell, i, rung, p, measured[str(i)], slots_per_gpu)
             if not valid_receipt(receipt_path(root, config, name, i, rung)):
                 tasks.append(task)
-    edge = {c["name"] for c in cells if completes_right_edge(c)}
-    # Finish the right edge first: its cells and top rungs fix the large-M asymptote of the surface.
-    tasks.sort(key=lambda task: 2 - (task["dataset"] in edge) - (bool(edge) and task["rung"] in TOP_RUNGS))
+    if stage == "base" and "early_spine" in config:
+        prioritize_early_spine(config, cells, tasks, inventory, root, spine)
+    elif edge := {c["name"] for c in cells if completes_right_edge(c)}:
+        tasks.sort(key=lambda task: 2 - (task["dataset"] in edge) - (task["rung"] in TOP_RUNGS))
     return dict(benchmark=config["benchmark"], wave=wave or "all", stage=stage,
                 tasks=tasks, saturated_depth_cells=skipped, unrefined_cells=waiting, unstageable_cells=excluded)
 
@@ -267,20 +310,12 @@ def interleave(*groups):
 
 def joint_waves(config, base, refined, options):
     """Group tasks by unlocked refinements, early spine, fine fill and deferred work."""
-    cells = {cell["name"]: cell for cell in study_cells(config)}
     if config["benchmark"] not in P0_STUDIES:
-        policy = config["early_spine"]
-        upper = LADDER_RUNGS[LADDER_RUNGS.index(policy["from_rung"]):]
-        full = {c["name"] for c in select_cells(cells.values(), names=policy["full_cells"])}
-        promoted, deferred = [], list(refined)
-        for task in base:
-            if task["rung"] in upper or task["dataset"] in full:
-                promoted.append(dict(task, priority="P0"))
-            else:
-                deferred.append(task)
-        promoted.sort(key=lambda task: task["P_total"])
+        promoted = [t for t in base if is_priority_task(t)]
+        deferred = list(refined) + [t for t in base if not is_priority_task(t)]
         return [], promoted, [], deferred
 
+    cells = {cell["name"]: cell for cell in study_cells(config)}
     ignition = []
     if "ignition_gate" in config:
         ignition = build_manifest(config, "ignition_gate", **options)["tasks"]

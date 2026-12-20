@@ -23,6 +23,7 @@ from src.infosd.capacity_scaling.scaling_law import (
     fit_clustered_scaling_law,
     fit_passive_scaling_law,
     predict_blind_p_sat,
+    saturation_curve,
 )
 from src.infosd.capacity_scaling.trainer import valid_receipt
 from src.infosd.core.io import write_json_with_sha256
@@ -182,11 +183,11 @@ def test_saturation_after_precise_overcapacity_rebound():
     assert fit["regret"][-1] > 0.16
 
 
-def test_saturation_with_flat_small_models_and_mixed_seeds():
-    knee, offset, tau, b = 7e7, 2e6, 0.3, 0.14
+def test_normalized_saturation_and_analytical_crossings_with_mixed_seeds():
+    knee, w = 7e7, 0.3
 
     def loss(p):
-        return 3.5 + b * tau * np.logaddexp(0, math.log((knee + offset) / (p + offset)) / tau)
+        return saturation_curve(p, P_star=knee, w=w, P_min=5e4, L_0=4.1, L_inf=3.5)
 
     rows = []
     for p in np.geomspace(5e4, 5e8, 18):
@@ -196,10 +197,14 @@ def test_saturation_with_flat_small_models_and_mixed_seeds():
     fit = estimate_saturation_scale(rows, bootstrap_draws=25)
     assert fit["status"] == "ok"
     assert fit["P_sat"] == pytest.approx(knee, rel=1e-4)
-    assert fit["P_offset"] == pytest.approx(offset, rel=1e-4)
+    assert {"P_offset", "b"}.isdisjoint(fit)
+    assert fit["x_0"] == pytest.approx(math.log(knee))
+    assert fit["tau_s"] == pytest.approx(w)
+    assert fit["predictions"] == pytest.approx(loss(fit["P_total"]))
     assert fit["L_0"] == pytest.approx(loss(rows[0]["P_total"]))
     assert fit["turning_bracket"][0] < fit["P_iso_0.01"] < fit["turning_bracket"][1]
-    assert loss(fit["P_sat_0.01"]) == pytest.approx(3.51)
+    for eps in (0.005, 0.01, 0.015, 0.02):
+        assert loss(fit[f"P_sat_{eps}"]) == pytest.approx(3.5 + eps)
     p = fit["P_slope"]
     assert (loss(p * math.exp(-1e-4)) - loss(p * math.exp(1e-4))) / 2e-4 == pytest.approx(0.015)
 
@@ -228,7 +233,10 @@ def test_saturation_refusals():
     assert result["P_sat_lower_bound"] == rows[-1]["P_total"]
     sharp_elbow = estimate_saturation_scale(_ladder(0.04, 0), bootstrap_draws=40)
     assert sharp_elbow["status"] == "ok"
-    assert sharp_elbow["P_sat"] == pytest.approx(3e6, rel=0.01)
+    # A sub-resolution elbow is localized to within a quarter of a grid step.
+    resolution = np.median(np.diff(np.log(sharp_elbow["P_total"]))) / 4
+    assert sharp_elbow["tau_s"] >= resolution
+    assert abs(math.log(sharp_elbow["P_sat"] / 3e6)) < resolution
     wobbly = _ladder(0.5, 0.0005)
     wobbly[-3]["L_H_cal"] += 0.06
     wobbly[-1]["L_H_cal"] += 0.025

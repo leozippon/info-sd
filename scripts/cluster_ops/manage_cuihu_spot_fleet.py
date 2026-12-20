@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import suppress
 from datetime import datetime
 import fcntl
@@ -40,7 +40,7 @@ PENDING = {10000, 10001, 10002}
 STOPPING = {10004, 10006, 10013}
 QUEUED, UNSCHEDULABLE = 10001, 10008
 QUEUE_TIMEOUT = 180
-BACKOFF = 600
+BACKOFF = 2400
 MAX_LAUNCHES_PER_TICK = 16
 MAX_PENDING_JOBS = 16
 FLEET_PREFIX = "infosd-scaling-"
@@ -173,20 +173,29 @@ def worker_size(job):
     raise ValueError("Unrecognized Cuihu worker specification")
 
 
-def fleet_capacity(jobs, now):
-    stalled, active = Counter(), []
+def fleet_capacity(jobs, now, blocked_until=None):
+    """Remember two stalls per size until the latest stall's backoff expires."""
+    if blocked_until is None:
+        blocked_until = {}
+    stalled, active = defaultdict(list), []
     for job in jobs:
         status = job["status"]
         if status not in ACTIVE and status != UNSCHEDULABLE:
             continue
         count = worker_size(job)
-        if status == UNSCHEDULABLE and status_age(job, now) <= BACKOFF:
-            stalled[count] += 1
-        if status == QUEUED and status_age(job, now) > QUEUE_TIMEOUT:
-            stalled[count] += 1
-        elif status in ACTIVE:
+        if status == UNSCHEDULABLE:
+            # Re-reading a terminal job must never renew the block.
+            expiry = now - status_age(job, now) + BACKOFF
+            if expiry > now:
+                stalled[count].append(expiry)
+        elif status == QUEUED and status_age(job, now) > QUEUE_TIMEOUT:
+            stalled[count].append(now + BACKOFF)
+        else:
             active.append(count)
-    return active, {count for count, number in stalled.items() if number >= 2}
+    for count, expiries in stalled.items():
+        if len(expiries) >= 2:
+            blocked_until[count] = max(blocked_until.get(count, 0), max(expiries))
+    return active, {size for size, until in blocked_until.items() if until > now}
 
 
 def scale_plan(tasks, active, blocked, slots_per_gpu):
@@ -235,8 +244,6 @@ def worker_command(repo, python, manifest, count, slots_per_gpu, log_dir, name):
 
 def reconcile(client, tasks, prefix, args, stopped, blocked_until=None):
     """Size the fleet against synced receipts and drain managed workers on completion."""
-    if blocked_until is None:
-        blocked_until = {}
     pending = []
     for relative, task in tasks:
         if not valid_receipt(args.local_receipts / relative):
@@ -250,15 +257,14 @@ def reconcile(client, tasks, prefix, args, stopped, blocked_until=None):
         return not active and not any(job["status"] in STOPPING for job in owned)
     pending = [task for task in pending if is_priority_task(task)] or pending
     now = time.time()
-    active, newly_blocked = fleet_capacity(jobs, now)
-    blocked_until.update({size: now + BACKOFF for size in newly_blocked})
-    blocked = {size for size, until in blocked_until.items() if until > now}
+    active, blocked = fleet_capacity(jobs, now, blocked_until)
+    in_flight = sum(job["status"] in PENDING for job in jobs)
     for job in owned:
         if (job["status"] == QUEUED and worker_size(job) in blocked
                 and status_age(job, now) > QUEUE_TIMEOUT):
             client.stop(job)
+            in_flight -= 1
     launches = scale_plan(pending, active, blocked, args.slots_per_gpu)
-    in_flight = sum(job["status"] in PENDING for job in jobs)
     budget = min(MAX_LAUNCHES_PER_TICK, max(0, MAX_PENDING_JOBS - in_flight))
     launches = launches[:budget]
     LOG.info("remaining=%d workers=%d in_flight=%d blocked_specs=%s launches=%s",

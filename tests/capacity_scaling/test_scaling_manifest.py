@@ -71,9 +71,11 @@ def staged_config(tmp_path, study=MMSEQS_CONFIG, *, inventory_dir=None):
     return config, cells, inventory
 
 
-def publish_ladder(config, cell, d, indices, *, knee=13e6, level=3.0):
+def publish_ladder(config, cell, d, indices, *, knee=13e6, level=3.0, rungs=LADDER_RUNGS):
     for i in indices:
         for rung, p in rung_counts(config).items():
+            if rung not in rungs:
+                continue
             y = level + 0.06 * np.logaddexp(0, math.log(knee / p) / 0.5)
             path = receipt_path(Path(config["output_root"]), config, cell["name"], i, rung)
             write_json_with_sha256(path, dict(
@@ -213,7 +215,7 @@ def test_adaptive_rungs_use_turning_seeds_even_outside_three_nearest(tmp_path, m
     cell = dict(role="calibration", M=256)
     spine = {"near_below": 95, "near_above": 105, "nearest": 100}
     adaptive = {"outside_below": 48, "inside_below": 51, "inside_above": 195}
-    monkeypatch.setattr(build_scaling_manifest, "completed_ladder", lambda *args: [object()])
+    monkeypatch.setattr(build_scaling_manifest, "ladder_receipts", lambda *args: [object()])
     monkeypatch.setattr(build_scaling_manifest, "estimate_saturation_scale",
                         lambda *a, **k: dict(status="ok", P_sat=100, turning_bracket=(45, 220)))
     monkeypatch.setattr(build_scaling_manifest, "build_adaptive_rungs_in_bracket",
@@ -223,6 +225,33 @@ def test_adaptive_rungs_use_turning_seeds_even_outside_three_nearest(tmp_path, m
     assert {i for r, _, i in tasks if r == "outside_below"} == {0}
     for rung in ("inside_below", "inside_above"):
         assert {i for r, _, i in tasks if r == rung} == {0, 1, 2}
+
+
+def test_cath_censored_and_right_edge_extensions_lead_promoted_wave(tmp_path):
+    config, cells, inventory = staged_config(tmp_path, CONFIGS / "cath_pfam_benchmark_study.json")
+    censored, edge, small, singleton = (
+        f"cath_pfam_benchmark_{suffix}" for suffix in ("M256_n256", "M1024_n128", "M8_n32", "M64_n1")
+    )
+    prefix = LADDER_RUNGS[:LADDER_RUNGS.index("p184m") + 1]
+    publish_ladder(config, cells[censored], inventory[censored], [0], knee=250e6, rungs=prefix)
+    for name in (small, singleton):
+        publish_ladder(config, cells[name], inventory[name], range(3), knee=1e6, rungs=prefix)
+
+    def promoted_tasks():
+        base = build_manifest(config, names=[small, singleton, censored, edge])
+        return build_scaling_manifest.joint_waves(config, base["tasks"], [], {})[1]
+
+    promoted = promoted_tasks()
+    assert {(t["dataset"], t["rung"]) for t in promoted[:4]} == {
+        (name, rung) for name in (censored, edge) for rung in ("p292m", "p436m")
+    }
+    assert all(t["priority"] == "P0" for t in promoted[:4])
+    assert {small, singleton} <= {t["dataset"] for t in promoted[4:]}
+    assert run_queue(promoted, range(4), dry_run=True, max_tasks=4) == [t["output_path"] for t in promoted[:4]]
+    publish_ladder(config, cells[censored], inventory[censored], [0], knee=250e6, rungs=["p292m"])
+    remaining = promoted_tasks()
+    assert [t["rung"] for t in remaining if t["dataset"] == censored] == ["p436m"]
+    assert any(t["dataset"] == censored for t in remaining[:3])
 
 
 def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path):

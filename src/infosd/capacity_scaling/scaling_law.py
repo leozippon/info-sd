@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from scipy.optimize import brentq, least_squares
+from scipy.optimize import least_squares
 from scipy.special import expit
 from scipy.stats import norm, spearmanr
 
@@ -13,7 +13,6 @@ from .data import H_0
 
 EPSILONS = (0.005, 0.01, 0.015, 0.02)
 ALPHA_BOUNDS = (0.02, 1.0)
-KNEE_WIDTH_MAX = 4.0
 
 
 def aggregate_multiseed_rungs(rung_records):
@@ -124,44 +123,35 @@ def _pav(y, weights):
 
 
 def _curve(x, params, excess=None):
-    """Eq. (10) with a soft onset of log-linear improvement.
-
-    Use log(P + offset) for both P and the knee. The fitted offset flattens
-    the low end at L_0 <= H_0 without moving the right-hand knee. At zero
-    offset this is the canonical log-linear soft knee on the measured grid.
-    """
-    level, b, center, tau, offset = params[:5]
-    distance = np.log((math.exp(center) + offset) / (np.exp(x) + offset))
-    loss = np.minimum(H_0, level + b * tau * np.logaddexp(0, distance / tau))
-    return loss if excess is None else loss - params[5] * excess
+    """Eq. (9) on a ladder anchored at its first rung, optionally with post-parity drift."""
+    level, top, center, w = params[:4]
+    loss = level + (top - level) * _phi(x, math.exp(center), w, x[0])
+    return loss if excess is None else loss - params[4] * excess
 
 
-def _scale_at_regret(params, eps):
-    _, b, center, tau, offset = params[:5]
-    t = eps / (b * tau)
-    distance = tau * (t + math.log(-math.expm1(-t)))
-    # If the whole curve is within tolerance the crossing is at P = 0.
-    return max(0.0, (math.exp(center) + offset) * math.exp(-distance) - offset)
+def _linear_slope(params, x_min):
+    """Magnitude of the log-linear slope before the undrifted transition."""
+    level, top, center, w = params[:4]
+    return (top - level) / (w * np.logaddexp(0, (center - x_min) / w))
 
 
-def _slope_scale(params):
-    """Last crossing of -dL/d ln P = 0.015 for the undrifted knee."""
-    _, b, center, tau, offset = params[:5]
-    s = 0.015
-    if b <= s:
+def _scale_at_regret(params, x_min, eps):
+    """Invert the normalized soft hinge, restricting the crossing to P >= P_min."""
+    level, top, center, w = params[:4]
+    if eps >= top - level:
+        return math.exp(x_min)
+    t = eps / (_linear_slope(params, x_min) * w)
+    return math.exp(center - w * (t + math.log(-math.expm1(-t))))
+
+
+def _slope_scale(params, x_min):
+    """Crossing of -dL/d ln P = 0.015 on the undrifted ladder."""
+    center, w = params[2:4]
+    ratio = _linear_slope(params, x_min) / 0.015
+    if ratio <= 1:
         return None
-    # At the crossing, z = (P + offset)/(P_sat + offset) satisfies
-    # (b - s) z - s z**(1 + 1/tau) = b offset/(P_sat + offset).
-    total = math.exp(center) + offset
-    end = (b / s - 1) ** tau
-    peak = end / (1 + 1 / tau) ** tau
-
-    def residual(z):
-        return z * (b - s - s * z ** (1 / tau)) - b * offset / total
-
-    if residual(peak) < 0:
-        return None
-    return float(total * brentq(residual, peak, 2 * end) - offset)
+    crossing = center + w * math.log(ratio - 1)
+    return math.exp(crossing) if crossing >= x_min else None
 
 
 def _tail_gate(x, y, weights, parity=None):
@@ -187,94 +177,89 @@ def _tail_gate(x, y, weights, parity=None):
 
 
 def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None):
-    """Fit a bounded knee and optionally a slower post-parity drift."""
-    plateau = float(np.min(y_env[-3:]))
-    p = np.exp(x)
-    # Fit offset / P_sat in [0, 1]. The onset of improvement precedes
-    # saturation, and zero recovers the unshifted curve exactly.
-    lower = [max(0.0, plateau - 0.15), 1e-5, x[0] - 3.0, 0.02, 0]
-    upper = [min(H_0, float(y_env[-1]) + 0.15), 5.0, x[-1] + 3.0, KNEE_WIDTH_MAX, 1.0]
-    if excess is not None:
-        lower[0], upper[0] = 0, H_0
-        lower[2], upper[2] = x[1], x[-2]
-        lower.append(0)
-        upper.append(5)
-    if lower[0] >= upper[0] or np.ptp(y_env) > H_0:
+    """Fit Eq. (9) with ordered endpoints and a grid-resolved transition."""
+    if np.ptp(y_env) > H_0:
         return "refused_bound_pinned", None
+    # Allow 5% relative shape error in the remaining drop. Otherwise precise
+    # low-P rungs can dominate the knee when the initial slope is shallow.
+    sigma = np.hypot(sigma_env, 0.05 * (y_env - y_env.min()))
+    floor = _transition_floor(x)
+    # The midpoint tangent spans 4w in log P. Penalize spans beyond one
+    # decade, allowing for a coarser grid's own resolution.
+    broad = max(math.log(10) / 4, math.sqrt(2) * floor)
+    lower = [0, 0, x[0], 0]
+    upper = [H_0, 1, x[-1] + 3, np.inf]
+    if excess is not None:
+        lower.append(0)
+        upper.append(np.inf)
     bounds = lower, upper
 
     def unpack(theta):
-        params = theta.copy()
-        params[4] *= math.exp(params[2])
-        return params
+        level, fraction, center, width = theta[:4]
+        top = level + (H_0 - level) * fraction
+        return np.array([level, top, center, math.hypot(floor, width), *theta[4:]])
 
     def residual(theta):
-        return (_curve(x, unpack(theta), excess) - y_env) / sigma_env
+        params = unpack(theta)
+        errors = (_curve(x, params, excess) - y_env) / sigma
+        penalties = [max(0, (floor / theta[3]) ** 2 - 1), max(0, (params[3] / broad) ** 2 - 1)]
+        return np.concatenate((errors, penalties))
 
     def jacobian(theta):
-        level, b, center, tau, offset = unpack(theta)[:5]
-        knee = math.exp(center)
-        u = np.log((knee + offset) / (p + offset)) / tau
-        slope, sp = b * expit(u), np.logaddexp(0, u)
-        onset = knee * (1 / (knee + offset) - 1 / (p + offset))
-        jac = np.column_stack((np.ones_like(x), tau * sp, slope * p / (p + offset),
-                               b * sp - slope * u, slope * onset))
-        jac[level + b * tau * sp > H_0] = 0
+        params = unpack(theta)
+        level, _, center, w = params[:4]
+        phi = _phi(x, math.exp(center), w, x[0])
+        u = (center - x) / w
+        slope = _linear_slope(params, x[0]) * expit(u)
+        width = theta[3]
+        jac = np.zeros((len(x) + 2, len(theta)))
+        jac[:-2, 0] = 1 - theta[1] * phi
+        jac[:-2, 1] = (H_0 - level) * phi
+        jac[:-2, 2] = slope - slope[0] * phi
+        jac[:-2, 3] = (u[0] * slope[0] * phi - u * slope) * width / w
         if excess is not None:
-            jac = np.column_stack((jac, -excess))
-        return jac / sigma_env[:, None]
-
-    def identified(fit):
-        # A sharp knee can be resolved even if its width falls between rungs.
-        jac = fit.jac
-        if fit.x[3] <= 0.10 and x[0] < fit.x[2] < x[-1]:
-            jac = np.delete(jac, 3, axis=1)
-        return np.linalg.matrix_rank(jac) == jac.shape[1]
+            jac[:-2, 4] = -excess
+        jac[:-2] /= sigma[:, None]
+        if width < floor:
+            jac[-2, 3] = -2 * floor**2 / width**3
+        if w > broad:
+            jac[-1, 3] = 2 * width / broad**2
+        return jac
 
     def solve(start):
-        return least_squares(residual, np.clip(start, *bounds), jac=jacobian, bounds=bounds)
+        level, top, center, w = start[:4]
+        level = np.clip(level, 0, H_0)
+        fraction = (top - level) / (H_0 - level) if level < H_0 else 0
+        width = math.sqrt(max(w**2 - floor**2, floor**2 / 4))
+        theta = [level, fraction, center, width, *start[4:]]
+        return least_squares(residual, np.clip(theta, *bounds), jac=jacobian, bounds=bounds)
 
     if initial is not None:
-        start = np.array(initial, float)
-        if len(start) == 4:
-            start = np.append(start, 0)
-        start[4] /= math.exp(start[2])
-        first = solve(start)
-        if first.success and not _pinned(first, bounds, indices=(1, 2)) and identified(first):
-            return "ok", unpack(first.x)
-
-    starts = []
-    for center in np.quantile(x, [0.3, 0.6, 0.85]):
-        level = plateau if excess is None else np.interp(center, x, y_env)
-        for tau, offset in ((0.35, 0), (1.5, 10)):
-            span = math.log((math.exp(center - x[0]) + offset) / (1 + offset))
-            start = [level, (y_env[0] - level) / span, center, tau, offset * math.exp(x[0] - center)]
+        best = solve(initial)
+    else:
+        starts = []
+        for center in np.quantile(x, [0.3, 0.6, 0.85]):
+            level = y_env.min() if excess is None else np.interp(center, x, y_env)
+            start = [level, y_env[0], center, broad]
             if excess is not None:
                 start.append(0.01)
             starts.append(start)
-    fits = (solve(start) for start in starts)
-    best = min((f for f in fits if f.success), key=lambda f: f.cost, default=None)
-    if best is None:
+        fits = (solve(start) for start in starts)
+        best = min((f for f in fits if f.success), key=lambda f: f.cost, default=None)
+    if best is None or not best.success:
         return "refused_fit_failed", None
-    if _pinned(best, bounds, indices=(1, 2)):
-        return "refused_bound_pinned", None
-    if not identified(best):
-        if best.x[2] > x[-1]:
-            return "refused_unsaturated", None
-        return "refused_unidentified", None
-    return "ok", unpack(best.x)
-
-
-def _fit_drift_knee(x, y, sigma, excess, initial=None):
-    """Separate the same bounded knee from post-parity interpolation drift."""
-    status, params = _fit_curve(x, y, sigma, initial, excess=excess)
-    if status != "ok":
-        return status, None
-    level, b, center, _, _, drift = params
-    if drift >= b or center >= x[-2] - 1e-5:
-        return "refused_unsaturated", None
-    if _curve(x[0], params) - level < 0.02:
+    params = unpack(best.x)
+    level, top, center, _ = params[:4]
+    if center <= x[0] + 1e-5 or top - level < 0.02:
         return "saturated_below_grid", None
+    if center >= upper[2] - 1e-5:
+        return "refused_unsaturated", None
+    # Width penalties supply no observational information.
+    jac = best.jac[:len(x)]
+    if np.linalg.matrix_rank(jac) < jac.shape[1]:
+        return ("refused_unsaturated" if center > x[-1] else "refused_unidentified"), None
+    if excess is not None and (params[4] >= _linear_slope(params, x[0]) or center >= x[-2]):
+        return "refused_unsaturated", None
     return "ok", params
 
 
@@ -318,8 +303,6 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         delta_h_cluster_at_max=None,
         L_0=None,
         L_inf=None,
-        P_offset=None,
-        b=None,
         x_0=None,
         tau_s=None,
         P_slope=None,
@@ -372,25 +355,18 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
     # A single replicated rung cannot establish typical variance across scales.
     if sum(r.get("SEM") is not None for r in rows) > 1:
         sigma_env = _seed_adjusted_sigma(rows, sigma_env, _seed_variance([rows]))
-    status, params = (gate, None) if gate else _fit_curve(x, y_env, sigma_env)
-    excess = None
-    # A soft hinge at maximum width can absorb a whole second slope.
-    width_pinned = status == "ok" and params[3] >= KNEE_WIDTH_MAX - 1e-5
-    if parity is not None and x[-3] > parity and (width_pinned or status in ("check_drift", "refused_bound_pinned")):
-        drift_excess = np.maximum(x, parity) - parity
-        drift_status, drift_params = _fit_drift_knee(x, y_env, sigma_env, drift_excess)
-        if status != "ok" or drift_status == "ok":
-            excess, status, params = drift_excess, drift_status, drift_params
-        if status == "saturated_below_grid":
-            return dict(result, status=status, P_sat_upper_bound=rows[0]["P_total"])
+    excess = np.maximum(x - parity, 0) if gate == "check_drift" else None
+    status, params = _fit_curve(x, y_env, sigma_env, excess=excess)
+    if status == "saturated_below_grid":
+        return dict(result, status=status, P_sat_upper_bound=rows[0]["P_total"])
     if status == "refused_unsaturated" or (status == "ok" and params[2] > x[-1]):
         return dict(result, status="refused_unsaturated", P_sat_lower_bound=top)
     if status != "ok":
         return dict(result, status=status)
-    level, b, center, tau, offset = params[:5].tolist()
+    level, top_loss, center, w = params[:4].tolist()
     fitted = _curve(x, params, excess)
     if excess is not None:
-        result["overcapacity_drift"] = float(params[5])
+        result["overcapacity_drift"] = float(params[4])
     if bootstrap_draws:
         rng = np.random.default_rng(seed)
         logs = []
@@ -403,13 +379,8 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
                 if draw_gate and draw_gate != "check_drift":
                     above_ladder += int(draw_gate == "refused_unsaturated")
                     continue
-                status, draw = _fit_curve(x, sample, draw_sigma, initial=params)
-                above_ladder += int(status == "refused_unsaturated")
-            else:
-                # Re-estimate both slopes. A noisy last difference alone cannot
-                # censor a draw with a resolved break and a slower residual slope.
-                status, draw = _fit_drift_knee(x, sample, draw_sigma, excess, initial=params)
-                above_ladder += int(status == "refused_unsaturated")
+            status, draw = _fit_curve(x, sample, draw_sigma, initial=params, excess=excess)
+            above_ladder += int(status == "refused_unsaturated")
             if status == "ok":
                 value = draw[2]
                 # Retain fitted values beyond the ladder in the uncertainty
@@ -427,7 +398,7 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
     knee = math.exp(center)
     regret = y_raw - level
     for eps in EPSILONS:
-        result[f"P_sat_{eps}"] = _scale_at_regret(params, eps)
+        result[f"P_sat_{eps}"] = _scale_at_regret(params, x[0], eps)
     ratio = result["P_sat_0.01"] / result["P_iso_0.01"]
     return dict(
         result,
@@ -435,13 +406,11 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         P_knee=knee,
         P_sat=knee,
         turning_bracket=[min(0.45 * knee, result["ci_lo"] or knee), max(2.2 * knee, result["ci_hi"] or knee)],
-        L_0=float(_curve(x[0], params)),
+        L_0=top_loss,
         L_inf=level,
-        P_offset=offset,
-        b=b,
         x_0=center,
-        tau_s=tau,
-        P_slope=_slope_scale(params),
+        tau_s=w,
+        P_slope=_slope_scale(params, x[0]),
         isotonic_consistent=bool(ratio > 0 and abs(math.log(ratio)) <= np.diff(x).max()),
         predictions=fitted.tolist(),
         L_H_cal_hat=fitted.tolist(),

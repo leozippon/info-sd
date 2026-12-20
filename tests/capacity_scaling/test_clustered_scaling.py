@@ -75,39 +75,59 @@ def test_sharp_ignition_gate_knees_recover_planted_scales():
         rows[-1]["L_H_cal"] += 0.006
         fit = law.estimate_saturation_scale(rows, bootstrap_draws=40)
         assert fit["status"] == "ok", (cell["name"], fit)
-        assert fit["P_sat"] == pytest.approx(knee, rel=0.08)
+        assert abs(math.log(fit["P_sat"] / knee)) < law._transition_floor(np.log(counts))
 
 
-def test_sharp_hinge_accepts_rank_three_and_noisy_plateau():
-    x = np.arange(11.0, 35.0, 3.0)
-    center = 21.5
-    y = 2.7 + 0.2 * np.maximum(0, center - x)
-    y[-1] += 0.08
-    sigma = np.full_like(x, 0.002)
-    sigma[-1] = 0.1
-    status, params = law._fit_curve(x, y, sigma)
-    assert status == "ok"
-    assert params[0] == pytest.approx(2.7, abs=0.001)
-    assert params[2] == pytest.approx(center, abs=0.001)
-    initial = [2.7, 0.2, center, 0.02]
-    status, params = law._fit_curve(x, y, sigma, initial=initial)
-    assert status == "ok"
-    assert params[2] == pytest.approx(center, abs=0.001)
+def test_width_regularization_for_gradual_and_right_skewed_ladders():
+    p = np.geomspace(5e4, 6e8, 19)
+    gradual = law.saturation_curve(p, P_min=p[0], P_star=2e5, w=2, L_0=4.1, L_inf=3.8)
+    steep = 4.04 - 0.42 * np.minimum(1, np.log(p / p[0]) / math.log(1.3e8 / p[0])) ** 1.3
+    for losses, low, high in ((gradual, p[0], p[-1]), (steep, 1e8, 2e8)):
+        rows = [dict(P_total=t, L_H_cal=y, SE_3=0.004 if t < 1e7 else 0.009) for t, y in zip(p, losses)]
+        fit = law.estimate_saturation_scale(rows, bootstrap_draws=0)
+        assert fit["status"] == "ok"
+        assert 0 <= fit["L_inf"] <= fit["L_0"] <= H_0
+        assert law._transition_floor(np.log(p)) <= fit["tau_s"] < 2
+        assert low < fit["P_sat"] < high
+        expected = law.saturation_curve(p, P_min=p[0], P_star=fit["P_sat"], w=fit["tau_s"],
+                                        L_0=fit["L_0"], L_inf=fit["L_inf"])
+        assert fit["rmse"] == pytest.approx(np.mean((expected - losses) ** 2) ** 0.5)
+
+
+def test_width_penalty_cannot_identify_a_five_parameter_drift_on_four_rungs():
+    x = np.arange(11.0, 15.0)
+    excess = np.maximum(0, x - 13)
+    y = law._curve(x, [3.5, 4.1, 12.5, 0.8, 0.01], excess)
+    status, params = law._fit_curve(x, y, np.full_like(x, 0.001), excess=excess)
+    assert status == "refused_unidentified" and params is None
+
+
+@pytest.mark.parametrize("knee", [2e4, 5e4])
+def test_subgrid_saturation_has_only_an_upper_bound(knee):
+    p = np.geomspace(5e4, 2e8, 16)
+    losses = law.saturation_curve(p, P_min=p[0], P_star=knee, w=0.4, L_0=4.06, L_inf=3.9)
+    rows = [dict(P_total=t, L_H_cal=y, SE_3=0.01) for t, y in zip(p, losses)]
+    fit = law.estimate_saturation_scale(rows)
+    assert fit["status"] == "saturated_below_grid"
+    assert fit["P_sat"] is None and fit["P_sat_upper_bound"] == p[0]
 
 
 def test_knee_with_interpolation_drift_and_genuine_unsaturation():
     # The first drop ends before parity. A second, weaker trend starts above it.
+    def undrifted(p):
+        return law.saturation_curve(p, P_star=3e5, w=0.25, P_min=5e4, L_0=4.06, L_inf=3.9)
+
     rows = [dict(P_total=p, D=6e5, seed=seed, SE_3=0.018, L_F_cal=4.25,
-                 L_H_cal=3.9 + 0.09 * max(0, math.log(3e5 / p)) - 0.02 * max(0, math.log(p / 6e5)))
+                 L_H_cal=undrifted(p) - 0.02 * max(0, math.log(p / 6e5)))
             for p in np.geomspace(5e4, 2e8, 16) for seed in (0, 1)]
     rungs = law.aggregate_multiseed_rungs(rows)
     fit = law.estimate_saturation_scale(rungs, bootstrap_draws=40)
     assert fit["status"] == "ok"
     assert fit["P_sat"] == pytest.approx(3e5, rel=0.01)
     assert fit["L_inf"] == pytest.approx(3.9, abs=1e-3)
-    assert fit["P_star_low"] == pytest.approx(3e5 * math.exp(-0.02 / 0.09), rel=0.02)
-    assert fit["P_star_high"] == pytest.approx(3e5 * math.exp(-0.005 / 0.09), rel=0.02)
-    assert fit["P_star_low"] < fit["P_star_high"] < fit["P_sat"]
+    assert undrifted(fit["P_star_low"]) == pytest.approx(3.92)
+    assert undrifted(fit["P_star_high"]) == pytest.approx(3.905)
+    assert fit["P_star_low"] < fit["P_sat"] < fit["P_star_high"]
     assert fit["overcapacity_drift"] == pytest.approx(0.02)
     assert fit["r2"] == pytest.approx(1)
     for ladder_rows in ([dict(r, D=2e8) for r in rungs],
