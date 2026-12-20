@@ -104,6 +104,9 @@ def completed_ladder(root, config, cell, indices, rungs, measured):
 
 def saturation_cutoffs(config, cells, inventory, receipts, spine):
     """Cut depth-only schedules after two consecutive completed anchor depths agree."""
+    # Keep all synthetic replicates and the CATH upper spine, even past a flat depth slice.
+    if "alphas" in config or "early_spine" in config:
+        return {}
     cutoffs = {}
     previous = {}
     for cell in cells:
@@ -252,14 +255,52 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
                 tasks=tasks, saturated_depth_cells=skipped, unrefined_cells=waiting, unstageable_cells=excluded)
 
 
-def interleave(first, second):
+def interleave(*groups):
     """Distribute each study's tasks across the wave in proportion to its remaining ladder."""
     ranked = [
         ((i + 0.5) / len(tasks), task)
-        for tasks in (first, second)
+        for tasks in groups
         for i, task in enumerate(tasks)
     ]
     return [task for _, task in sorted(ranked, key=lambda entry: entry[0])]
+
+
+def joint_waves(config, base, refined, options):
+    """Group tasks by unlocked refinements, early spine, fine fill and deferred work."""
+    cells = {cell["name"]: cell for cell in study_cells(config)}
+    if config["benchmark"] not in P0_STUDIES:
+        policy = config["early_spine"]
+        upper = LADDER_RUNGS[LADDER_RUNGS.index(policy["from_rung"]):]
+        full = {c["name"] for c in select_cells(cells.values(), names=policy["full_cells"])}
+        promoted, deferred = [], list(refined)
+        for task in base:
+            if task["rung"] in upper or task["dataset"] in full:
+                promoted.append(dict(task, priority="P0"))
+            else:
+                deferred.append(task)
+        promoted.sort(key=lambda task: task["P_total"])
+        return [], promoted, [], deferred
+
+    ignition = []
+    if "ignition_gate" in config:
+        ignition = build_manifest(config, "ignition_gate", **options)["tasks"]
+    covered = {task["output_path"] for task in ignition}
+    early, late = [], []
+    for task in base:
+        if task["output_path"] in covered:
+            continue
+        cell = cells[task["dataset"]]
+        finish_edge = completes_right_edge(cell) or (
+            config["benchmark"] == "mmseqs_natural" and task["rung"] in TOP_RUNGS
+        )
+        if finish_edge or "coarse_anchor" in cell["waves"] or cell["role"] == "blind":
+            early.append(task)
+        else:
+            late.append(task)
+    early.sort(key=lambda task: task["role"] != "blind")
+    if MOE_SWEEP in config:
+        early.extend(build_moe_sweep_manifest(config, **options)["tasks"])
+    return refined, ignition + early, late, []
 
 
 def build_joint_manifest(
@@ -269,7 +310,7 @@ def build_joint_manifest(
         raise ValueError("Unknown joint manifest stage")
     output_root, checkpoint_root = Path(output_root), Path(checkpoint_root)
     receipts = Path(receipts) if receipts is not None else output_root
-    waves = {}
+    waves = []
     milestones = {}
     for benchmark in JOINT_STUDIES:
         config = load_config(CONFIGS / f"{benchmark}_study.json")
@@ -281,29 +322,13 @@ def build_joint_manifest(
         options = dict(receipts=receipts / benchmark, slots_per_gpu=slots_per_gpu, inventory=inventory)
         base = build_manifest(config, **options)
         refined = build_manifest(config, stage="refine", **options) if stage == "refine" else {"tasks": []}
-        cells = {cell["name"]: cell["waves"] for cell in study_cells(config)}
-        ignition = []
-        if "ignition_gate" in config:
-            ignition = build_manifest(config, "ignition_gate", **options)["tasks"]
-        covered = {task["output_path"] for task in ignition}
-        early, late = [], []
-        for task in base["tasks"]:
-            if task["output_path"] in covered:
-                continue
-            membership = cells[task["dataset"]]
-            (early if "coarse_anchor" in membership or "blind" in membership else late).append(task)
-        early.sort(key=lambda task: task["role"] != "blind")
-        if MOE_SWEEP in config:
-            early.extend(build_moe_sweep_manifest(config, **options)["tasks"])
-        waves[benchmark] = (refined["tasks"], ignition + early, late)
+        waves.append(joint_waves(config, base["tasks"], refined["tasks"], options))
         milestones[benchmark] = {
             "saturated_depth_cells": base["saturated_depth_cells"],
             "unrefined_cells": refined.get("unrefined_cells", []),
             "unstageable_cells": base["unstageable_cells"],
         }
-    left, right = (waves[benchmark] for benchmark in P0_STUDIES)
-    tasks = list(chain.from_iterable(interleave(a, b) for a, b in zip(left, right, strict=True)))
-    tasks.extend(chain.from_iterable(waves[JOINT_STUDIES[-1]]))
+    tasks = list(chain.from_iterable(interleave(*wave) for wave in zip(*waves, strict=True)))
     return dict(benchmark="joint", wave="all", stage=stage, studies=milestones, tasks=tasks)
 
 

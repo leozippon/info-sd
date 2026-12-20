@@ -23,9 +23,9 @@ from src.infosd.capacity_scaling.backbones import LADDER_RUNGS
 from src.infosd.capacity_scaling.data import H_0
 from src.infosd.capacity_scaling.scaling_law import (
     _hill_share,
+    _seed_histogram,
     _surface_rows,
-    cluster_histogram,
-    predict_capacity_surface,
+    saturation_curve,
 )
 from src.infosd.synthetic_pool.true_demand import domain_information_bits
 
@@ -59,6 +59,9 @@ P_LABEL = r"Parameters $P$"
 LOSS_LABEL = r"Calibrated loss $L_H^{\mathrm{cal}}$ (bits/res)"
 STAR_LABEL = r"$P^*$ (parameters)"
 RIGHT_CENSORED = {"refused_unsaturated", "refused_bootstrap_censored"}
+NOTE_CHARACTERS = 22
+NOTE_LEADING = 7.4
+SCORE_DROP = 31
 STATUS_LABELS = {
     "refused_bound_pinned": "Bound pinned",
     "refused_unidentified": "Unidentified",
@@ -121,7 +124,7 @@ def completion_badge(cell, item, staged_sizes):
 
 
 def compact(value):
-    for unit, scale in (("B", 1e9), ("M", 1e6), ("k", 1e3)):
+    for unit, scale in (("T", 1e12), ("B", 1e9), ("M", 1e6), ("k", 1e3)):
         if value >= scale:
             return f"{value / scale:.3g}{unit}"
     return f"{value:g}"
@@ -217,9 +220,17 @@ def plot_loss(ax, item, *, blind=False):
     return plot_status(ax, item, p, envelope, blind=blind)
 
 
-def panel_note(ax, label, x=0.0, *, align="left", color=MUTED, bold=False):
-    ax.text(x, 1.025, label, transform=ax.transAxes, va="bottom", ha=align,
-            color=color, fontsize=5.8, fontweight="bold" if bold else "normal")
+def panel_note(ax, label, x=0.0, *, align="left", color=MUTED, bold=False, row=0):
+    ax.annotate(label, (x, 1), xycoords="axes fraction", xytext=(0, 1.6 + NOTE_LEADING * row),
+                textcoords="offset points", va="bottom", ha=align, color=color, fontsize=5.8,
+                fontweight="bold" if bold else "normal")
+
+
+def cell_notes(ax, status, badge, complete):
+    """Write the scale status at the left and the ladder badge at the right, stacking them when both are long."""
+    stacked = len(status) + len(badge) > NOTE_CHARACTERS
+    panel_note(ax, status, row=int(stacked))
+    panel_note(ax, badge, 1, align="right", bold=complete, color=TEAL if complete else MUTED)
 
 
 def marginal_axes(ax, xlim, x_ticks, label):
@@ -280,35 +291,55 @@ def plot_slice(ax, items, coordinates, field, fit):
     panel_note(ax, label)
 
 
-def plot_collapse(ax, items, fit):
+COLLAPSE_X = (1.0, 2500.0)
+SCALE_LAW = (r"$P^*=(K_{\mathrm{global}}+A\,M_{\mathrm{eff}}^{\alpha})/c"
+             r"\approx(A/c)\,M_{\mathrm{eff}}^{\alpha}$")
+
+
+def r2_label(value):
+    return f"{value:.3f}" if value is not None else r"\mathrm{n/a}"
+
+
+def plot_collapse(ax, items, surface, note=None):
+    """Place every resolved or censored cell on the calibrated effective-cluster axis.
+
+    The transform and the line come from the canonical whole-curve collapse. Cells keep their own
+    measured scales whatever the slice or surface fits report. The fitted law is written on ``note``
+    when the caller has a free axis beside the panel, and inside the panel otherwise.
+    """
     ax.set_title(r"Effective-cluster collapse", loc="left", fontsize=8, fontweight="bold", pad=9)
     ax.set_ylabel(STAR_LABEL, fontsize=7)
-    params = fit.get("parameters")
-    # Without an identified Hill transform, show the measurements against
+    fit = surface.get("collapse", {})
+    status = fit.get("status", surface.get("status", "refused_insufficient_data"))
+    params = fit.get("params") if status in ("ok", "refused_bound_pinned") else None
+    if note is not None:
+        note.set_axis_off()
+    # Without a calibrated Hill transform, show the measurements against
     # actual cluster count and label the alternative coordinate explicitly.
     points, baseline_items = [], []
     for item in items:
         if item["status"] not in RIGHT_CENSORED | {"ok", "saturated_below_grid"}:
             continue
-        depths, freq = cluster_histogram(item["cluster_counts"])
-        count = freq @ _hill_share(depths, params["n_half"], params["gamma"]) if params else freq.sum()
+        depths, freq = _seed_histogram(item)
+        count = freq @ _hill_share(depths, params["n_50"], params["k"]) if params else freq.sum()
         if count >= 1:
             points.append((item, count))
         else:
             baseline_items.append(item)
     rows, counts = zip(*points) if points else ([], [])
     label = r"$M_{\mathrm{eff}}=\sum_m s(n_m)$" if params or not points else r"Clusters $M$ (unscaled)"
-    xlim = (1.0, max(2500.0, max(counts) * 1.25)) if counts else (1.0, 2500.0)
-    marginal_axes(ax, xlim, [v for v in (1, 10, 100, 1000, 10000) if xlim[0] <= v <= xlim[1]], label)
-    ax.set_ylim(scale_limits(items, params["P_global"] if params else None))
+    marginal_axes(ax, COLLAPSE_X, (1, 10, 100, 1000), label)
+    ax.set_ylim(scale_limits(items, params["K_global_over_c"] if params else None))
     plot_scales(ax, rows, counts)
     if not params:
         if points:
-            panel_note(ax, STATUS_LABELS[fit["status"]], 1, align="right")
+            panel_note(ax, STATUS_LABELS[status], 1, align="right")
         else:
             ax.text(0.5, 0.5, "No measured scales", transform=ax.transAxes, ha="center", color=MUTED)
         return
-    base = params["P_global"]
+    base = params["K_global_over_c"]
+    x = np.geomspace(*COLLAPSE_X, 200)
+    law = base + params["A_over_c"] * x ** params["alpha"]
     if baseline_items:
         strip_fraction, gap_fraction = 0.10, 0.01
         shift = strip_fraction + gap_fraction
@@ -321,23 +352,34 @@ def plot_collapse(ax, items, fit):
         strip.set(xlim=(0, 1), xticks=[], facecolor=PALE)
         strip.set_ylabel(STAR_LABEL, fontsize=7)
         style_axes(strip)
-        strip_label = r"$n{=}1$" if all(item["n"] == 1 for item in baseline_items) else r"${<}1$"
-        strip.set_title(strip_label, x=1, ha="right", fontsize=5.5, color=MUTED, pad=2)
+        # The wider singleton label needs clearance from the main axis's first tick.
+        singleton = all(item["n"] == 1 for item in baseline_items)
+        strip.set_xlabel(r"$n{=}1$" if singleton else r"${<}1$", x=0.8 if singleton else 0.5,
+                         ha="right" if singleton else "center", fontsize=5.5, color=MUTED, labelpad=4)
         plot_scales(strip, baseline_items, (np.arange(len(baseline_items)) + 0.5) / len(baseline_items))
         strip.axhline(base, color=MUTED, ls="--", lw=0.8, label="global-baseline")
-    alpha, half, gamma = (params[key] for key in ("alpha", "n_half", "gamma"))
-    x = np.geomspace(*xlim, 200)
-    ax.plot(x, base + params["A_coeff"] * x**alpha, color=TEAL, lw=1.2)
+    at_bound = set(fit.get("at_bound", ()))
+    ax.plot(x, law, color=TEAL, lw=1.2, label="scale-law")
     ax.axhline(base, color=MUTED, ls="--", lw=0.8, label="global-baseline")
-    ax.annotate(rf"$P_0={compact(base)}$", (0.98, base), xycoords=ax.get_yaxis_transform(),
-                xytext=(0, 2), textcoords="offset points", ha="right", fontsize=6, color=MUTED)
-    r2 = fit.get("r2_log")
-    log_fit = f"{r2:.3f}" if r2 is not None else r"\mathrm{n/a}"
-    note = " (bound)" if fit["status"] == "refused_bound_pinned" else ""
-    ax.text(0.035, 0.96,
-            r"$P^*=P_0+\tilde{A}\,M_{\mathrm{eff}}^{\alpha}$" + note + "\n"
-            + rf"$\alpha={alpha:.2f},\ n_{{50}}={half:.1f},\ k={gamma:.2f}$" + "\n"
-            + rf"$R^2_{{\log}}={log_fit}$", transform=ax.transAxes, va="top", fontsize=6.4)
+    mark = r"^{\dagger}" if "K_global_over_c" in at_bound else ""
+    ax.annotate(rf"$K_{{\mathrm{{global}}}}/c={compact(base)}{mark}$", (0.98, base),
+                xycoords=ax.get_yaxis_transform(), xytext=(0, 3), textcoords="offset points",
+                ha="right", va="bottom", fontsize=6, color=MUTED)
+
+    def value(key, digits):
+        return rf"{params[key]:.{digits}f}" + (r"^{\dagger}" if key in at_bound else "")
+
+    lines = [SCALE_LAW + ("" if status == "ok" else f" ({STATUS_LABELS[status].lower()})"),
+             rf"$A/c={compact(params['A_over_c'])},\ \alpha={value('alpha', 2)},\ w={value('w', 2)}$",
+             rf"$n_{{50}}={value('n_50', 1)},\ k={value('k', 2)},\ R^2_{{\mathrm{{cal}}}}={r2_label(fit['r2'])}$"]
+    if at_bound:
+        lines.append(r"$^{\dagger}$ at bound")
+    if note is None:
+        ax.text(0.035, 0.97, "\n".join(lines), transform=ax.transAxes, va="top", fontsize=6.2, linespacing=1.3)
+    else:
+        note.text(0, 0.87, "Calibrated scale law", transform=note.transAxes, weight="bold")
+        note.text(0, 0.72, "\n".join(lines), transform=note.transAxes, va="top", fontsize=7, color=MUTED,
+                  linespacing=1.55)
 
 
 def heading(ax, title, detail=""):
@@ -370,7 +412,7 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title):
 
     ax = fig.add_subplot(facet[1, -1])
     ax.set_axis_off()
-    ax.text(0, 0.85, r"Inter-cluster $P^*(M)$" + "\n" + r"$P_0+\tilde{A}\,[M\,s(n)]^{\alpha}$",
+    ax.text(0, 0.85, r"Inter-cluster $P^*(M)$" + "\n" + r"$(K_{\mathrm{global}}+A\,[M\,s(n)]^{\alpha})/c$",
             transform=ax.transAxes, weight="bold", va="top", linespacing=1.25)
 
     for i, n in enumerate(depths, start=2):
@@ -388,8 +430,7 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title):
             if item is not None:
                 status = plot_loss(ax, item)
                 badge, complete = completion_badge(cell, item, inventory.get(name))
-                panel_note(ax, status)
-                panel_note(ax, badge, 1, align="right", bold=complete, color=TEAL if complete else MUTED)
+                cell_notes(ax, status, badge, complete)
             else:
                 ax.set_facecolor(PALE)
                 label = ("Insufficient clusters" if name in inventory.get(study.UNSTAGEABLE, {})
@@ -423,11 +464,13 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title):
     ax = fig.add_subplot(facet[-1, 0])
     ax.set_axis_off()
     ax.text(0, 0.87, "Intra-cluster Hill", transform=ax.transAxes, weight="bold")
-    ax.text(0, 0.68, r"$P^*(n)=P_0+\tilde{A}_M\,s(n)$", transform=ax.transAxes, fontsize=7, color=MUTED)
-    ax.text(0, 0.49, r"$s(n)=\frac{(n-1)^k}{(n-1)^k+(n_{50}-1)^k}$", transform=ax.transAxes, fontsize=8, color=MUTED)
-    ax.text(0, 0.29, STAR_LABEL, transform=ax.transAxes, fontsize=7, color=MUTED)
+    ax.text(0, 0.61, r"$s(n)=\frac{(n-1)^k}{(n-1)^k+(n_{50}-1)^k}$", transform=ax.transAxes, fontsize=8, color=MUTED)
+    ax.text(0, 0.37, STAR_LABEL, transform=ax.transAxes, fontsize=7, color=MUTED)
+    # The two columns beside the collapse hold its fitted law when no depth slice uses them.
+    free = n_cols > 3 and not set(widths[-2:]) & set(config["grid"]["depth_widths"])
     plot_collapse(fig.add_subplot(facet[-1, -1]), list(items.values()),
-                  fits.get("joint", {"status": "refused_insufficient_data"}))
+                  fits.get("continuous", {}).get("clustered_hill", {}),
+                  fig.add_subplot(facet[-1, n_cols - 2:n_cols]) if free else None)
 
 
 def legend(ax, handles, *, ncol, location="lower left"):
@@ -454,19 +497,57 @@ def loss_legend(ax):
     legend(ax, handles, ncol=7)
 
 
+def blind_scores(target):
+    """Show both scales, giving a bound or an unresolved status when no log-error is defined."""
+    predicted = target["P_star_pred"]
+    if target["P_star_emp"] is not None:
+        empirical = rf"$P^*_{{\mathrm{{emp}}}}={compact(target['P_star_emp'])}$"
+        error = (rf"$\ln r={target['P_star_log_error']:+.2f},\ "
+                 rf"\log_{{10}} r={target['P_star_log10_error']:+.2f}$")
+    elif target["P_star_emp_lower_bound"] is not None:
+        empirical = rf"$P^*_{{\mathrm{{emp}}}}>{compact(target['P_star_emp_lower_bound'])}$"
+        error = "Right-censored"
+    elif target["P_star_emp_upper_bound"] is not None:
+        empirical = rf"$P^*_{{\mathrm{{emp}}}}\leq {compact(target['P_star_emp_upper_bound'])}$"
+        error = "Left-censored"
+    else:
+        empirical = r"$P^*_{\mathrm{emp}}$ unresolved"
+        error = "Log-error unavailable"
+    lines = [rf"$\hat P^*={compact(predicted)}$, {empirical}", error,
+             rf"$R^2_{{\mathrm{{shape}}}}={r2_label(target['shape_r2'])}$, RMSE ${target['shape_rmse']:.3f}$"]
+    regret = target["regret_bits_per_res"]
+    if regret is None:
+        edge = r">P_{\max}" if predicted > target["P_total"][-1] else r"<P_{\min}"
+        lines.append(rf"Regret n/a, $\hat P^*{edge}$")
+    else:
+        bound = r"\geq " if target["regret_status"] == "unresolved_plateau" else "="
+        lines.append(rf"Regret ${bound}{regret:.4f}$")
+    return "\n".join(lines)
+
+
 def plot_blind(fig, slot, cells, inventory, items, summary):
     cards = slot.subgridspec(2, len(cells), height_ratios=[0.35, 1], hspace=0.6, wspace=0.32)
     ax = fig.add_subplot(cards[0, :])
+    surfaces = summary["fits"]["continuous"]
+    metrics = surfaces.get("clustered_hill", {}).get("metrics")
+    detail = ""
+    if metrics and metrics["blind_targets"]:
+        parts = [rf"pooled $R^2_{{\mathrm{{shape}}}}={r2_label(metrics['shape_r2'])}$"]
+        if metrics["n_P_star_log_error"]:
+            parts.append(rf"mean $|\ln r|={metrics['mean_abs_P_star_log_error']:.2f}$"
+                         rf" ($n={metrics['n_P_star_log_error']}$)")
+        detail = (r"Calibration fixes $\hat P^*$ and $w$. Each blind ladder supplies $L_0$ and $L_\infty$."
+                  r"   ·   $r=\hat P^*/P^*_{\mathrm{emp}}$   ·   " + "   ·   ".join(parts))
     heading(ax, "b   Blind extrapolation and pruning")
+    ax.text(0, -0.05, detail, transform=ax.transAxes, fontsize=7.5, color=MUTED, va="top")
     legend(ax, [
-        Line2D([], [], color=HILL, marker="D", ms=4, label=r"Clustered Hill $\hat P^*$"),
+        Line2D([], [], color=HILL, marker="D", ms=4, label=r"Clustered Hill $\hat P^*$, calibrated $w$"),
         Line2D([], [], color=TOKEN, ls="--", marker="s", mfc="white", ms=4, label=r"Token-only $\hat P^*$"),
-        Line2D([], [], color=KNEE, marker="o", ms=4, label=r"Observed $P^*_{\mathrm{obs}}$"),
+        Line2D([], [], color=KNEE, marker="o", ms=4, label=r"Empirical $P^*_{\mathrm{emp}}$"),
         Line2D([], [], color=PARENT, ls="-.", label="Unpruned parent"),
-        Line2D([], [], color=MUTED, marker=r"$\downarrow$", ls="none", label="Predicted loss below range"),
+        Line2D([], [], ls="none", label=r"RMSE and selection regret at $\hat P^*$ in bits/res"),
     ], ncol=5, location="lower right")
     predictions = {(r["dataset"], r["form"]): r for r in summary["blind_predictions"]}
-    surfaces = summary["fits"]["continuous"]
     for j, cell in enumerate(sorted(cells, key=lambda c: (c["multiplier"], -c.get("cap", float("inf")),
                                                           "prune_cap" in c))):
         name = cell["name"]
@@ -479,16 +560,15 @@ def plot_blind(fig, slot, cells, inventory, items, summary):
             control = f" prn{cell['prune_cap']}"
         size = item["D"] if item else cell.get("budget")
         subtitle = f" · {compact(size)} res" if size else ""
-        ax.set_title(f"{cell['multiplier']}x{control}{subtitle}", loc="left", fontsize=8.2, pad=15, fontweight="bold")
+        ax.set_title(f"{cell['multiplier']}x{control}{subtitle}", loc="left", fontsize=8.2, pad=19, fontweight="bold")
         if j == 0:
             ax.set_ylabel(LOSS_LABEL, fontsize=7.5)
         if item is None:
             ax.text(0.5, 0.5, "No receipts", transform=ax.transAxes, ha="center", color=MUTED)
             continue
         status = plot_loss(ax, item, blind=True)
-        panel_note(ax, status)
         badge, complete = completion_badge(cell, item, inventory.get(name))
-        panel_note(ax, badge, 1, align="right", bold=complete, color=TEAL if complete else MUTED)
+        cell_notes(ax, status, badge, complete)
         if "cap" in cell or "pruned_from" in cell:
             source = cell.get("pruned_from", f"blind_natural_{cell['multiplier']}x")
             if (parent := items.get(source)) and parent["rungs"]:
@@ -499,22 +579,18 @@ def plot_blind(fig, slot, cells, inventory, items, summary):
         ):
             if (target := predictions.get((name, form))) is None:
                 continue
+            # The calibrated (P*, w) fix the shape. Only the two loss levels come from this ladder.
+            curve = {key: target[key] for key in ("w", "P_min", "L_0", "L_inf")}
             scale = target["P_star_pred"]
-            p = np.geomspace(min(target["P_total"][0], scale), BLIND_X[1] / 1.04, 200)
-            features = dict(cluster_counts=item["cluster_counts"],
-                            cluster_counts_by_seed=item["cluster_counts_by_seed"], D=item["D"])
-            pred = predict_capacity_surface(surfaces[form], P_total=np.r_[p, scale], **features)
-            ax.plot(p, pred["L_H_cal_hat"][:-1], ls=ls, color=color, lw=1.25, zorder=5, label=form)
-            y = pred["L_H_cal_hat"][-1]
-            if not BLIND_Y[0] <= y <= BLIND_Y[1]:
-                below = y < BLIND_Y[0]
-                edge = BLIND_Y[0] + 0.035 if below else BLIND_Y[1] - 0.035
-                direction = r"$\downarrow$" if below else r"$\uparrow$"
-                ax.plot(scale, edge, marker=direction, ls="none", color=color, ms=6.5, zorder=8,
-                        label=f"{form}-scale-outside-loss-range")
-                y = edge + 0.055 if below else edge - 0.055
-            ax.plot(scale, y, marker=marker, ls="none", color=color,
-                    mfc=fill, ms=3.7, mew=0.9, clip_on=False, zorder=8, label=f"{form}-predicted-scale")
+            p = np.geomspace(target["P_min"], BLIND_X[1] / 1.04, 200)
+            ax.plot(p, saturation_curve(p, P_star=scale, **curve), ls=ls, color=color, lw=1.25, zorder=5, label=form)
+            if scale <= p[-1]:
+                ax.plot(scale, saturation_curve(scale, P_star=scale, **curve), marker=marker, ls="none", color=color,
+                        mfc=fill, ms=3.7, mew=0.9, zorder=8, label=f"{form}-predicted-scale")
+            if form == "clustered_hill":
+                ax.annotate(blind_scores(target), (0, 0), xycoords="axes fraction", xytext=(0, -SCORE_DROP),
+                            textcoords="offset points", va="top", fontsize=6.2, color=HILL, linespacing=1.35,
+                            label="blind-scores")
     box = cards[1, :].get_position(fig)
     fig.text((box.x0 + box.x1) / 2, box.y0 - 0.019, P_LABEL, ha="center")
 
@@ -575,14 +651,10 @@ def plot_demand(fig, slot, config, summary, truth_doc, truth):
         measured = [r["K_cluster_true_bits"] for r in empirical.values()]
         k = np.geomspace(min(measured), max(measured), 200)
         for key, ls, label in (("free", "-", "Free capacity exponent"), ("linear", "--", "Linear capacity")):
-            model = demand.get(key, {})
-            fit = model.get("joint", {})
-            if fit.get("status") != "ok":
-                fit = model.get("collapse", {})
-                label += " (profiled floors)"
+            fit = demand.get(key, {}).get("collapse", {})
             if fit.get("status") == "ok":
                 p = fit["params"]
-                ax.plot(k, p["P_0"] + (k / p["c"])**(1 / p["eta"]), color=INK, ls=ls, label=label)
+                ax.plot(k, p["K_global_over_c"] + (k / p["c"])**(1 / p["eta"]), color=INK, ls=ls, label=label)
         truth_axis(ax, demand_label, STAR_LABEL)
         if not ax.has_data():
             ax.set(xlim=(k[0] / 1.25, k[-1] * 1.25), ylim=GRID_X)
@@ -602,13 +674,15 @@ def build_figure(config, inventory, summary, title, *, truth_doc=None, truth=Non
     row_heights = [0.73, *([10.5] * (len(alphas) or 1))]
     if strip_height:
         row_heights.append(strip_height)
-    height = sum(row_heights) + 0.75
+    # Blind cards carry four score lines below their tick labels.
+    footer = 0.46 + (0.8 if blind else 0)
+    height = sum(row_heights) + 0.29 + footer
     fig = Figure(figsize=(17, height), facecolor="white")
     layout = fig.add_gridspec(len(row_heights), 1, height_ratios=row_heights, hspace=0.10,
-                             left=0.062, right=0.986, bottom=0.46 / height, top=1 - 0.24 / height)
+                             left=0.062, right=0.986, bottom=footer / height, top=1 - 0.24 / height)
     ax = fig.add_subplot(layout[0])
     ax.set_axis_off()
-    ax.text(0, 0.83, title, transform=ax.transAxes, fontsize=19, weight="bold", va="center")
+    ax.text(0, 0.9, title, transform=ax.transAxes, fontsize=19, weight="bold", va="center")
     ax.text(1, 0.80, f"{summary['n_receipts']:,} run receipts", transform=ax.transAxes,
             fontsize=9, ha="right", color=MUTED)
     loss_legend(ax)
@@ -655,7 +729,7 @@ def main():
             config, inventory, summary = load_study(name, synthetic_root=args.synthetic_root, truth=truth)
             fig = build_figure(config, inventory, summary, title, truth_doc=truth_doc, truth=truth)
             outputs = export_figure(fig, stem, args.out_dir)
-            fig.clear()
+            del fig
             print(f"{stem} · {summary['n_receipts']:,} run receipts · {', '.join(p.suffix for p in outputs)}", flush=True)
 
 

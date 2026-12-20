@@ -314,7 +314,7 @@ def test_checkpoint_reuses_snapshot_files_and_preserves_legacy_batch_groups(tmp_
     saved["rng"] *= 2
     saved["progress"] = dict(step=2001, cursor=7, snapshots=snapshots)
     torch.save(saved, path)
-    restored = trainer.load_checkpoint(path, model, optimizer, dict(task, gpus_per_task=1))
+    restored = trainer.load_checkpoint(path, model, optimizer, dict(task, gpus_per_task=1, priority="P0"))
     assert restored["batch_world"] == 2
     assert restored["cursor"] == 7 and restored["snapshots"].keys() == snapshots.keys()
     for key, tensor in snapshots[1].items():

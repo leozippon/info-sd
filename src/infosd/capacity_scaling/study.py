@@ -138,11 +138,16 @@ def completes_right_edge(cell):
     return cell["M"] >= 512 and cell["name"].startswith("mmseqs_natural")
 
 
+def is_priority_task(task):
+    """Include promoted CATH spine tasks in the same worker and fleet budget as P0."""
+    return task.get("benchmark") in P0_STUDIES or task.get("priority") == "P0"
+
+
 def seed_count(cell, d, *, turning=False):
     if cell["role"] == "blind":
         return {8: 3, 16: 3 if turning else 2, 32: 3, 64: 3, 128: 3}[cell["multiplier"]]
-    # Right-edge cells carry three seeds on every rung, top rungs included.
-    if cell["M"] <= 128 or completes_right_edge(cell) or d <= 5_000_000:
+    # Synthetic and MMseqs right-edge cells carry three seeds on every rung.
+    if "alpha" in cell or cell["M"] <= 128 or completes_right_edge(cell) or d <= 5_000_000:
         return 3
     return 3 if turning else 1
 

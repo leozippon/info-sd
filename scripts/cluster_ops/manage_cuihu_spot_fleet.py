@@ -24,7 +24,9 @@ from scripts.capacity_scaling import analyze_capacity_scaling
 from scripts.capacity_scaling.build_scaling_manifest import build_joint_manifest, rung_stem
 from scripts.capacity_scaling.run_capacity_scaling import read_manifest
 from scripts.capacity_scaling.run_spot_queue import find_slots, task_resources
-from src.infosd.capacity_scaling.study import CONFIGS, INDEX, JOINT_STUDIES, P0_STUDIES, ROOT, TRUTH, load_config
+from src.infosd.capacity_scaling.study import (
+    CONFIGS, INDEX, JOINT_STUDIES, ROOT, TRUTH, is_priority_task, load_config,
+)
 from src.infosd.capacity_scaling.trainer import valid_receipt
 from src.infosd.core.io import write_json_with_sha256
 
@@ -246,7 +248,7 @@ def reconcile(client, tasks, prefix, args, stopped, blocked_until=None):
         for job in active:
             client.stop(job)
         return not active and not any(job["status"] in STOPPING for job in owned)
-    pending = [task for task in pending if task.get("benchmark") in P0_STUDIES] or pending
+    pending = [task for task in pending if is_priority_task(task)] or pending
     now = time.time()
     active, newly_blocked = fleet_capacity(jobs, now)
     blocked_until.update({size: now + BACKOFF for size in newly_blocked})
@@ -371,7 +373,7 @@ def run_fleet(client, args, stopped):
         except RETRYABLE:
             LOG.exception("Cuihu fleet tick failed. Retrying after the polling interval.")
         else:
-            for benchmark in P0_STUDIES:
+            for benchmark in JOINT_STUDIES:
                 if stopped.is_set():
                     break
                 root = args.local_receipts / benchmark

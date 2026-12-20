@@ -4,7 +4,6 @@ import os
 
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
-from matplotlib.text import Text
 import numpy as np
 import pytest
 
@@ -108,18 +107,20 @@ def test_boundary_fits_preserve_measurements_and_positive_log_axis():
         dict(status="ok", M=8, n=2, cluster_counts={"2": 8}, P_sat=2e5, ci_lo=1e5, ci_hi=3e5),
         dict(status="ok", M=32, n=8, cluster_counts={"8": 32}, P_sat=1e6, ci_lo=9e5, ci_hi=2e6),
         dict(status="saturated_below_grid", M=8, n=8, cluster_counts={"8": 8}, P_sat_upper_bound=56256),
-        dict(status="refused_unsaturated", M=128, n=64, cluster_counts={"64": 128}, P_sat_lower_bound=4e8),
+        dict(status="refused_unsaturated", M=2048, n=512, cluster_counts={"512": 2048}, P_sat_lower_bound=4e8),
     ]
-    params = dict(P_global=1e5, A_coeff=4e4, alpha=1, n_half=8, gamma=2)
+    params = dict(K_global_over_c=1e5, A_over_c=4e4, alpha=1, n_50=8, k=2, w=0.4)
     pinned = "refused_bound_pinned"
+    surface = dict(status=pinned, collapse=dict(params=params, r2=0.9))
     fig = Figure()
     canvas = FigureCanvasAgg(fig)
     ax = fig.subplots()
     original = ax.get_position()
-    plot.plot_collapse(ax, items, dict(status=pinned, parameters=params, r2_log=0.9))
+    plot.plot_collapse(ax, items, surface)
     canvas.draw()
     assert ax.get_xscale() == "log" and ax.get_xlim() == (1.0, 2500.0)
     assert tuple(ax.get_xticks()) == (1, 10, 100, 1000)
+    assert [tick.get_text() for tick in ax.get_xticklabels()] == ["1", "10", "100", "1k"]
     assert {line.get_marker() for line in ax.lines} >= {"o", "^", "v"}
     strip, = ax.child_axes
     strip_box, main_box = strip.get_position(), ax.get_position()
@@ -133,37 +134,74 @@ def test_boundary_fits_preserve_measurements_and_positive_log_axis():
     assert tuple(strip.get_yticks()) == plot.DECADES
     assert strip.get_ylabel() == plot.STAR_LABEL and ax.get_ylabel() == ""
     assert not ax.get_yticklabels()
-    assert strip.get_title() == r"${<}1$"
+    assert strip.get_xlabel() == r"${<}1$"
+    assert strip.xaxis.label.get_position()[0] == 0.5 and strip.xaxis.label.get_ha() == "center"
     for axis in (ax, strip):
         baseline, = [line for line in axis.lines if line.get_label() == "global-baseline"]
         assert baseline.get_linestyle() == "--" and np.all(np.asarray(baseline.get_ydata()) == 1e5)
-    assert any(len(line.get_xdata()) > 2 for line in ax.lines)
+    law, = [line for line in ax.lines if line.get_label() == "scale-law"]
+    np.testing.assert_allclose(law.get_ydata(), 1e5 + 4e4 * law.get_xdata())
+    resolved, = [line for line in ax.lines if line.get_marker() == "o"]
+    assert resolved.get_xdata()[0] == 16 and resolved.get_ydata()[0] == 1e6
     label = " ".join(text.get_text() for text in ax.texts)
-    assert r"\tilde{A}" in label and "n_{50}" in label and "k=" in label
-    assert "Bound pinned" not in label
+    assert all(token in label for token in (r"K_{\mathrm{global}}/c=100k", r"\approx(A/c)", "n_{50}", "k=", "w="))
+    assert all(token not in label for token in (r"\tilde{A}", r"\gamma", "P_0", "n_{1/2}"))
     fig = Figure(figsize=(1.8, 2))
     canvas = FigureCanvasAgg(fig)
     ax = fig.subplots()
-    plot.plot_collapse(ax, items[:1], dict(status=pinned, parameters=params, r2_log=0.9))
+    plot.plot_collapse(ax, items[:1], surface)
     assert ax.get_xlim() == (1.0, 2500.0)
-    strip_title = ax.child_axes[0].title
-    assert strip_title.get_text() == r"$n{=}1$"
+    strip_label = ax.child_axes[0].xaxis.label
+    assert strip_label.get_text() == r"$n{=}1$"
     canvas.draw()
     renderer = canvas.get_renderer()
-    main_title = next(child for child in ax.get_children()
-                      if isinstance(child, Text) and child.get_text() == ax.get_title(loc="left"))
-    assert not main_title.get_window_extent(renderer).overlaps(strip_title.get_window_extent(renderer))
+    assert not ax.get_xticklabels()[0].get_window_extent(renderer).overlaps(strip_label.get_window_extent(renderer))
     for field, fit in [
         ("M", dict(status="ok", alpha_hat=1.0, P_0=1e5, B=4e4, alpha_at_upper_bound=True)),
         ("n", dict(status=pinned, P_base=1e5, C=5e6, n_half=64, gamma=16)),
     ]:
         ax = Figure().subplots()
-        plot.plot_slice(ax, items, [1, 128], field, fit)
+        plot.plot_slice(ax, items, [1, 2048], field, fit)
         assert {line.get_marker() for line in ax.lines} >= {"o", "^", "v"}
         assert len(ax.collections) == 3 and any(len(line.get_xdata()) > 2 for line in ax.lines)
     ax = Figure().subplots()
-    plot.plot_collapse(ax, items, dict(status=pinned, parameters=None))
+    plot.plot_collapse(ax, items, dict(status=pinned))
     assert "unscaled" in ax.get_xlabel() and len(ax.collections) == 3
+
+
+def test_unidentified_collapse_shows_raw_counts_without_extrapolating():
+    items = [dict(status="ok", n=8, cluster_counts={"8": 32}, P_sat=1e6, ci_lo=None, ci_hi=None)]
+    surface = dict(status="refused_unidentified", collapse=dict(params=dict(K_global_over_c=1e10, A_over_c=1e10)))
+    ax, note = Figure().subplots(1, 2)
+    plot.plot_collapse(ax, items, surface, note)
+    assert "unscaled" in ax.get_xlabel() and ax.get_ylim() == plot.scale_limits(items)
+    assert any(t.get_text() == "Unidentified" for t in ax.texts)
+    assert not note.axison and not ax.child_axes
+    point, = ax.lines
+    assert point.get_xdata()[0] == 32
+
+
+def test_blind_panel_uses_calibrated_scale_and_width_and_marks_bounds():
+    cell = dict(name="blind_natural_8x", multiplier=8, role="blind")
+    rungs = [dict(rung=LADDER_RUNGS[i], n_seeds=3, P_total=p, L_H_cal=y, SE_3=0.003, L_F_cal=4.15)
+             for i, (p, y) in enumerate([(1e5, 4.1), (5e6, 3.8), (1e8, 3.7)])]
+    item = dict(D=32000000, rungs=rungs, status="ok", P_sat=5e6, ci_lo=None)
+    target = dict(dataset=cell["name"], form="clustered_hill", P_min=1e5, w=0.5, L_0=4.1, L_inf=3.7,
+                  P_star_pred=1e7, P_star_emp=5e6, P_star_log_error=np.log(2), P_star_log10_error=np.log10(2),
+                  shape_r2=0.937, shape_rmse=0.026, regret_bits_per_res=0.015, regret_status="ok")
+    fig = Figure()
+    summary = dict(fits={"continuous": {}}, blind_predictions=[target])
+    plot.plot_blind(fig, fig.add_gridspec(1, 1)[0], [cell], {}, {cell["name"]: item}, summary)
+    ax = fig.axes[-1]
+    curve, = [line for line in ax.lines if line.get_label() == "clustered_hill"]
+    p, y = curve.get_data()
+    np.testing.assert_allclose(y, 3.7 + 0.4 * np.log1p((1e7 / p)**2) / np.log1p(100**2))
+    scores, = [t.get_text() for t in ax.texts if t.get_label() == "blind-scores"]
+    assert all(v in scores for v in ("0.937", "0.026", "+0.69", "+0.30", "0.015"))
+    censored = dict(target, P_star_emp=None, P_star_emp_lower_bound=1e8, P_star_log_error=None,
+                    P_star_log10_error=None, regret_status="unresolved_plateau")
+    scores = plot.blind_scores(censored)
+    assert "Right-censored" in scores and r"\geq 0.015" in scores and r"\ln r" not in scores
 
 
 def test_atomic_figure_export(tmp_path, monkeypatch):

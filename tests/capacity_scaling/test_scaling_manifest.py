@@ -11,6 +11,7 @@ from scripts.capacity_scaling.analyze_capacity_scaling import analyze, load_rece
 from scripts.capacity_scaling import build_scaling_manifest
 from scripts.capacity_scaling.build_scaling_manifest import build_joint_manifest, build_manifest, receipt_path, rung_counts
 from scripts.capacity_scaling.run_capacity_scaling import read_manifest
+from scripts.capacity_scaling.run_spot_queue import run_queue
 from src.infosd.capacity_scaling.backbones import LADDER_RUNGS, backbone_parameter_count, ladder_config
 from src.infosd.capacity_scaling.study import (
     CONFIGS,
@@ -237,7 +238,13 @@ def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path)
     before = build_joint_manifest(**opts)
     natural, synthetic = P0_STUDIES
     p1 = JOINT_STUDIES[-1]
-    assert len({t["dataset"] for t in before["tasks"] if t["benchmark"] == synthetic}) == 153
+    dense = [t for t in before["tasks"] if t["benchmark"] == synthetic and t["arch"] == "dense_transformer"]
+    synthetic_cells = studies[synthetic][1]
+    assert len(synthetic_cells) == 153 and {c["alpha"] for c in synthetic_cells.values()} == {0.5, 0.7, 1.0}
+    assert {(t["dataset"], t["seed_idx"], t["rung"]) for t in dense} == {
+        (name, seed, rung) for name in synthetic_cells for seed in range(3) for rung in LADDER_RUNGS
+    }
+    assert all(t["D"] == 384 * synthetic_cells[t["dataset"]]["M"] * synthetic_cells[t["dataset"]]["n"] for t in dense)
     assert len({t["dataset"] for t in before["tasks"] if t["role"] == "blind"}) == 8
 
     for benchmark, name in ((natural, f"{natural}_M8_n32"), (synthetic, f"{synthetic}_alpha_0p5_M16_n8")):
@@ -252,21 +259,36 @@ def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path)
     refinement = [i for i, t in enumerate(tasks) if t["benchmark"] in P0_STUDIES and t["rung"] not in LADDER_RUNGS]
     assert refinement == list(range(len(refinement)))
     assert {tasks[i]["benchmark"] for i in refinement} == set(P0_STUDIES)
-    assert f"{synthetic}_alpha_0p5_M16_n256" in after["studies"][synthetic]["saturated_depth_cells"]
-    assert all(t["dataset"] != f"{synthetic}_alpha_0p5_M16_n256" for t in tasks)
+    # Even when consecutive depth anchors agree, all synthetic replicates stay in the queue.
+    assert not after["studies"][synthetic]["saturated_depth_cells"]
+    assert sum(t["dataset"] == f"{synthetic}_alpha_0p5_M16_n256" for t in tasks) == 3 * len(LADDER_RUNGS)
     waves = [[], [], []]
     rungs = rung_counts(config)
     ignition_limit = rungs[config["ignition_gate"]["max_rung"]]
     for t in tasks[len(refinement):]:
         name = t["benchmark"]
-        membership = studies[name][1][t["dataset"]]["waves"]
+        cell = studies[name][1][t["dataset"]]
+        if name == p1:
+            promoted = t["P_total"] >= 13_333_440 or t["dataset"] == f"{p1}_M1024_n128"
+            assert (t.get("priority") == "P0") == promoted
+            waves[0 if promoted else 2].append(t)
+            continue
+        membership = cell["waves"]
         early = t["arch"] == "sparse_moe" or any(w in membership for w in ("blind", "coarse_anchor")) or (
             "ignition_gate" in membership and t["P_total"] <= ignition_limit
+        ) or (
+            name == natural and (cell["M"] >= 512 or t["rung"] in LADDER_RUNGS[-3:])
         )
-        waves[2 if name == p1 else 0 if early else 1].append(t)
+        waves[0 if early else 1].append(t)
     assert tasks[len(refinement):] == sum(waves, [])
-    for wave in waves[:2]:
-        assert {t["benchmark"] for t in wave[:12]} == {t["benchmark"] for t in wave[-12:]} == set(P0_STUDIES)
+    for wave, studies_in_wave in zip(waves[:2], (JOINT_STUDIES, P0_STUDIES), strict=True):
+        assert {t["benchmark"] for t in wave[:12]} == {t["benchmark"] for t in wave[-12:]} == set(studies_in_wave)
+    # The worker must admit the promoted task while P0 is pending and still gate the deferred one.
+    promoted = next(t for t in waves[0] if t["dataset"] == f"{p1}_M64_n64")
+    pending = waves[1][0]
+    assert run_queue([waves[2][0], promoted, pending], range(4), dry_run=True) == [
+        promoted["output_path"], pending["output_path"],
+    ]
     assert len({t["output_path"] for t in tasks}) == len(tasks)
     for t in tasks:
         tail = Path(t["benchmark"]) / f"seed_{t['seed_idx']}" / t["dataset"] / t["arch"] / t["objective"]

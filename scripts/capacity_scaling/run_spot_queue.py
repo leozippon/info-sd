@@ -21,7 +21,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.capacity_scaling.run_capacity_scaling import read_manifest, run_task
-from src.infosd.capacity_scaling.study import JOINT_STUDIES, P0_STUDIES, gpu_allocation
+from src.infosd.capacity_scaling.study import JOINT_STUDIES, gpu_allocation, is_priority_task
 from src.infosd.capacity_scaling.trainer import valid_receipt
 
 STALE_LEASE_SEC = 900.0
@@ -233,7 +233,7 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
     def replace_tasks(updated):
         nonlocal tasks, resources, priority_paths, refine_deadline
         resources = {task["output_path"]: task_resources(task, slots_per_gpu) for task in updated}
-        priority_paths = {t["output_path"] for t in updated if t.get("benchmark") in P0_STUDIES}
+        priority_paths = {t["output_path"] for t in updated if is_priority_task(t)}
         refine_deadline = None
         tasks = updated
 
@@ -288,7 +288,7 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
             path = task["output_path"]
             if path in active or path in complete or failures.get(path, 0) >= 2:
                 continue
-            if task.get("benchmark") == JOINT_STUDIES[-1] and priority_paths:
+            if task.get("benchmark") == JOINT_STUDIES[-1] and priority_paths and path not in priority_paths:
                 if priority_done is None:
                     for p in priority_paths - complete - active:
                         if valid_receipt(p):
@@ -363,7 +363,7 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
                 in_grace = refine_deadline is not None and now < refine_deadline
                 if not (has_pending or in_grace or (
                     not failures and manifest_path is not None
-                    and any(t.get("benchmark") == JOINT_STUDIES[-1] for t in tasks)
+                    and any(t.get("benchmark") == JOINT_STUDIES[-1] and not is_priority_task(t) for t in tasks)
                     and any(resources[path][0] <= len(devices) for path in priority_paths - complete)
                 )):
                     break

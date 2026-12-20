@@ -7,6 +7,10 @@
   "checkpoint_root": "checkpoints/capacity_scaling/cath_pfam_benchmark",
   "seed": 20261217,
   "fold_size": 1024,
+  "early_spine": {
+    "from_rung": "p13p3m",
+    "full_cells": ["M1024_n128"]
+  },
   "grid": {
     "breadth_depths": [
       32,

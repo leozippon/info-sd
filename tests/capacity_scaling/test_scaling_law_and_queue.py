@@ -182,6 +182,42 @@ def test_saturation_after_precise_overcapacity_rebound():
     assert fit["regret"][-1] > 0.16
 
 
+def test_saturation_with_flat_small_models_and_mixed_seeds():
+    knee, offset, tau, b = 7e7, 2e6, 0.3, 0.14
+
+    def loss(p):
+        return 3.5 + b * tau * np.logaddexp(0, math.log((knee + offset) / (p + offset)) / tau)
+
+    rows = []
+    for p in np.geomspace(5e4, 5e8, 18):
+        small = p < 1e6
+        for seed in range(3 if small or p > 1e8 else 1):
+            rows.append(dict(P_total=p, seed=seed, L_H_cal=loss(p), SE_3=0.001 if small else 0.01))
+    fit = estimate_saturation_scale(rows, bootstrap_draws=25)
+    assert fit["status"] == "ok"
+    assert fit["P_sat"] == pytest.approx(knee, rel=1e-4)
+    assert fit["P_offset"] == pytest.approx(offset, rel=1e-4)
+    assert fit["L_0"] == pytest.approx(loss(rows[0]["P_total"]))
+    assert fit["turning_bracket"][0] < fit["P_iso_0.01"] < fit["turning_bracket"][1]
+    assert loss(fit["P_sat_0.01"]) == pytest.approx(3.51)
+    p = fit["P_slope"]
+    assert (loss(p * math.exp(-1e-4)) - loss(p * math.exp(1e-4))) / 2e-4 == pytest.approx(0.015)
+
+
+@pytest.mark.parametrize("counts", ([1] * 16, {"1": 16}))
+def test_singleton_drift_does_not_imply_unresolved_cluster_demand(counts):
+    rows = [dict(P_total=p, cluster_counts=counts, seed=seed, SE_3=0.002,
+                 L_H_cal=math.log2(20) - 0.005 - 0.006 * math.log(p / 5e4),
+                 L_F_cal=math.log2(20) - 0.02)
+            for p in np.geomspace(5e4, 4e8, 16) for seed in (0, 1)]
+    fit = estimate_saturation_scale(rows, bootstrap_draws=0)
+    assert fit["status"] == "refused_no_signal"
+    assert fit["P_sat_lower_bound"] is None
+    # An independently resolved global loss improvement can still locate P_0.
+    global_rows = [dict(r, cluster_counts=counts, L_F_cal=r["L_H_cal"]) for r in _ladder()]
+    assert estimate_saturation_scale(global_rows, bootstrap_draws=0)["status"] == "ok"
+
+
 def test_saturation_refusals():
     rows = _ladder()
     flat = [dict(r, L_H_cal=math.log2(20)) for r in rows]

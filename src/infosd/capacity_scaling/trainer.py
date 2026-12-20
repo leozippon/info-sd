@@ -158,7 +158,7 @@ def _prune_snapshots(directory, keep):
 
 
 def _training_config(config):
-    return {key: value for key, value in config.items() if key not in {"gpus_per_task", "gpu_slots"}}
+    return {key: value for key, value in config.items() if key not in {"gpus_per_task", "gpu_slots", "priority"}}
 
 
 def save_checkpoint(path, model, optimizer, config, **progress):
