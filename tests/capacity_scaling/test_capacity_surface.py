@@ -92,8 +92,30 @@ def test_canonical_collapse_recovers_scale_law_and_scores_blind_ladders(unseen_d
     few_widths = [item for item in no_tokens if len(item["cluster_counts"]) > 32]
     assert "global_loss_anchor" not in law.fit_continuous_capacity_surface(few_widths)
     metrics = fit["metrics"]
-    assert metrics["shape_r2"] == pytest.approx(1) and metrics["shape_mae"] < 1e-7
-    assert metrics["shape_rmse"] < 1e-7 < fits["token_1d"]["metrics"]["shape_rmse"]
+    assert set(fits) == {"clustered_hill", "token_1d", "constant_p_star"}
+    assert collapse["n_resolved_p_star"] == collapse["n_norm_cells"] == len(train)
+    assert collapse["n_norm_rungs"] == fit["n_rungs"]
+    for key in ("log_p_star", "norm"):
+        assert collapse[f"r2_{key}"] == pytest.approx(1)
+        assert collapse[f"mae_{key}"] <= collapse[f"rmse_{key}"] < 1e-6
+    assert metrics["blind_r2_norm"] == pytest.approx(1) and metrics["mean_shape_r2"] == pytest.approx(1)
+    assert metrics["blind_rmse_norm"] < 1e-7 < fits["token_1d"]["metrics"]["blind_rmse_norm"]
+    constant = fits["constant_p_star"]
+    assert set(constant["collapse"]["params"]) == {"P_star", "w"}
+    fixed = law.predict_saturation_scale(constant)
+    assert all(t["P_star_pred"] == fixed for t in constant["blind"])
+    log_p = np.log([item["P_sat"] for item in train])
+    assert constant["collapse"]["r2_log_p_star"] == pytest.approx(1 - np.mean((math.log(fixed) - log_p)**2) / log_p.var())
+    from scripts.capacity_scaling.analyze_capacity_scaling import surface_tables
+    surfaces, predictions = surface_tables({"continuous": fits}, None)
+    for table in (predictions, [s for s in surfaces if s["fit"] == "collapse"]):
+        assert {s["form"] for s in table} == set(fits)
+        for row in table:
+            model = fits[row["form"]]
+            for metric in ("r2_norm", "r2_log_p_star", "n_norm_rungs"):
+                assert row[metric] == model["collapse"][metric]
+            for metric in ("blind_r2_norm", "mean_shape_r2", "mean_abs_P_star_log_error", "mean_regret_bits_per_res"):
+                assert row[metric] == model["metrics"][metric]
     assert metrics["n_P_star_log_error"] == 3 and metrics["mean_abs_P_star_log_error"] < 1e-6
     assert metrics["n_regret_bits_per_res"] == 3
     for t in fit["blind"]:
@@ -154,22 +176,91 @@ def test_blind_scores_use_only_endpoint_anchors_and_export_signed_errors(tmp_pat
         assert float(row[key]) == score[key] == target[key]
 
 
-def test_baseline_below_the_smallest_rung_can_reach_the_search_bound():
+def test_surface_forms_share_normalized_cells_and_score_knees_on_grid():
     def dataset(m, n):
         share = (n - 1) ** 2 / ((n - 1) ** 2 + 15**2)
         scale = 2000 + 6e4 * (m * share) ** 0.8
-        rungs = [dict(P_total=p, SE=0.002, L_H_cal=canonical_loss(p, scale, 0.4, 4.1, 3.9 - 0.6 * share, 5.6e4))
+        # The n=4 ladders drop by just 0.025, below the observed signal threshold.
+        floor = 4.075 if n == 4 else 3.9 - 0.6 * share
+        rungs = [dict(P_total=p, SE=0.002, L_H_cal=canonical_loss(p, scale, 0.4, 4.1, floor, 5.6e4))
                  for p in np.geomspace(5.6e4, 4.4e8, 14)]
-        return dict(dataset=f"M{m}_n{n}", cluster_counts=[n] * m, rungs=rungs)
+        return dict(dataset=f"M{m}_n{n}", D=180 * m * n, cluster_counts=[n] * m, rungs=rungs,
+                    status="refused_no_signal" if n == 4 else "ok", P_sat=None if n == 4 else max(5.6e4, scale))
 
-    fit = law.fit_continuous_capacity_surface([dataset(m, n) for m in (8, 64, 512) for n in (1, 4, 16, 64, 256)])
+    cells = [dataset(m, n) for m in (8, 64, 512) for n in (1, 4, 16, 64, 256)]
+    fits = law.compare_capacity_surfaces(cells, [])
+    for form in ("clustered_hill", "token_1d", "constant_p_star"):
+        report = fits[form]["collapse"]
+        assert report["r2_norm"] is not None
+        assert (report["n_norm_cells"], report["n_norm_rungs"]) == (12, 12 * 14)
+    fit = fits["clustered_hill"]
     collapse = fit["collapse"]
     # P_min anchors the loss and does not set the lower bound of the global scale.
-    assert collapse["status"] == "ok" and collapse["at_bound"] == ["K_global_over_c"] and collapse["pinned"]
-    assert collapse["params"]["K_global_over_c"] == pytest.approx(1e4)
+    assert collapse["status"] == "ok" and not collapse["pinned"]
+    assert collapse["params"]["K_global_over_c"] == pytest.approx(2000, rel=1e-4)
     assert fit["P_min"] == pytest.approx(5.6e4)
-    # Constraining the baseline biases the other parameters, even for noise-free data.
-    assert collapse["rmse"] < 0.002 and collapse["r2"] > 0.9999
+    assert collapse["rmse"] < 1e-7
+    assert collapse["r2_log_p_star"] == pytest.approx(1)
+    assert collapse["mae_log_p_star"] <= collapse["rmse_log_p_star"] < 1e-6
+
+
+def test_balanced_profile_and_normalized_scores_ignore_unresolved_amplitudes():
+    cells = []
+    for i, drop in enumerate((0.0, 0.01, 0.15, 1.5)):
+        rows = [dict(P_total=p, SE=0.001 * (1 + j),
+                     L_H_cal=canonical_loss(p, 1e6, 0.5, 4.2, 4.2 - drop) + drop * 0.01 * (j % 3))
+                for j, p in enumerate(np.geomspace(P_MIN, 1e9, 15))]
+        rows[-1]["L_H_cal"] += 0.1
+        cells.append(dict(dataset=str(i), rungs=rows, status="ok" if i >= 2 else "refused_no_signal", P_sat=1e6))
+    fit = law.fit_continuous_capacity_surface(cells, form="constant_p_star")["collapse"]
+    assert fit["status"] == "ok" and fit["n_norm_cells"] == fit["n_resolved_p_star"] == 2
+    assert fit["n_norm_rungs"] == 30 and fit["r2_log_p_star"] is None
+    actual, expected = [], []
+    for item in cells[2:]:
+        rows, name = item["rungs"], item["dataset"]
+        losses = np.array([r["L_H_cal"] for r in rows])
+        losses[-1] = losses.min()  # Suppress the final rebound before fitting and scoring.
+        sigma = np.hypot([r["SE"] for r in rows], 0.001)
+        weights = 1 / (sigma**2 + (0.05 * (losses[0] - losses.min()))**2)
+        phi = law.saturation_curve([r["P_total"] for r in rows], P_min=P_MIN, L_0=1, L_inf=0, **fit["params"])
+        floor, top = fit["L_inf"][name], fit["L_0"][name]
+        residual = losses - floor - (top - floor) * phi
+        assert weights @ residual == pytest.approx(0, abs=1e-8)
+        assert (weights * phi) @ residual == pytest.approx(0, abs=1e-8)
+        actual.extend((losses - losses.min()) / (losses[0] - losses.min()))
+        expected.extend(phi)
+    error = np.subtract(actual, expected)
+    assert fit["r2_norm"] == pytest.approx(1 - np.mean(error**2) / np.var(actual))
+    assert fit["rmse_norm"] == pytest.approx(np.sqrt(np.mean(error**2)))
+    assert fit["mae_norm"] == pytest.approx(np.mean(np.abs(error)))
+
+
+def test_surface_guard_keeps_resolved_short_ladders_and_full_unsaturated_spines():
+    rows = [dict(P_total=p, SE=0.002, L_H_cal=canonical_loss(p, 1e6, 0.5, 4.2, 3.4))
+            for p in np.geomspace(P_MIN, 4.36e8, 16)]
+    cells = [dict(dataset=name, status=status, rungs=rows[:size], K_cluster_true_bits=i * 100, saturation_true=0.2)
+             for i, (name, status, size) in enumerate((
+                 ("full", "refused_unsaturated", 16), ("gate", "ok", 10), ("flat", "saturated_below_grid", 10),
+                 ("short", "refused_unsaturated", 8), ("pending", "refused_insufficient_rungs", 3),
+             ))]
+    for fit in (law.fit_continuous_capacity_surface(cells, form="constant_p_star"),
+                law.fit_demand_capacity_surface(cells, linear=True)):
+        assert fit["datasets"] == ["full", "gate", "flat"]
+
+
+def test_token_exponent_and_global_scale_bounds():
+    cells = []
+    for d in np.geomspace(1e3, 1e6, 10):
+        scale = 2000 + 0.2 * d**1.1
+        rows = [dict(P_total=p, SE=0.001, L_H_cal=canonical_loss(p, scale, 0.5, 4.2, 3.4))
+                for p in np.geomspace(P_MIN, 1e8, 16)]
+        cells.append(dict(dataset=str(d), D=d, rungs=rows, K_cluster_true_bits=scale - 2000, saturation_true=0.5))
+    token = law.fit_continuous_capacity_surface(cells, form="token_1d")["collapse"]
+    assert token["status"] == "ok" and token["beta_at_upper_bound"]
+    assert token["params"]["beta"] <= 1 and "beta" not in token["at_bound"]
+    demand = law.fit_demand_capacity_surface(cells, linear=True)["collapse"]
+    assert demand["params"]["K_global_over_c"] == pytest.approx(2000, rel=1e-5)
+    assert law.MIN_GLOBAL_SCALE == 1000
 
 
 def test_underresolved_transitions_do_not_force_step_functions():
@@ -256,7 +347,7 @@ def test_right_censored_blind_ladder_keeps_shape_score_and_bounds_regret():
     mse = np.mean((expected - measured)**2)
     assert censored["L_H_cal_hat"] == pytest.approx(expected)
     assert censored["shape_r2"] == pytest.approx(1 - mse / measured.var())
-    assert censored["shape_rmse"] == pytest.approx(math.sqrt(mse))
+    assert censored["shape_rmse"] == pytest.approx(math.sqrt(mse) / np.ptp(measured))
     assert censored["P_star_pred"] == pytest.approx(deep["scale"], rel=1e-4)
     assert censored["P_star_emp"] is None and censored["P_star_emp_lower_bound"] == top
     assert censored["censored_consistent"] is True
@@ -275,7 +366,15 @@ def test_right_censored_blind_ladder_keeps_shape_score_and_bounds_regret():
     assert metrics["n_P_star_log_error"] == 0 and metrics["mean_abs_P_star_log_error"] is None
     assert metrics["n_regret_bits_per_res"] == 1 and metrics["censored_consistent_fraction"] == 1
     assert metrics["blind_rungs"] == len(deep["rungs"]) + 15
-    assert metrics["shape_rmse"] == pytest.approx(math.sqrt(mse * len(measured) / metrics["blind_rungs"]))
+    assert metrics["blind_rmse_norm"] == pytest.approx(censored["shape_rmse"] * math.sqrt(len(measured) / metrics["blind_rungs"]))
+    assert metrics["mean_shape_r2"] == pytest.approx(np.mean([censored["shape_r2"], unresolved["shape_r2"]]))
+    actual, predicted = [], []
+    for item, target in zip(blind, fit["blind"]):
+        for row, pred in zip(item["rungs"], target["L_H_cal_hat"]):
+            gain = target["L_0"] - target["L_inf"]
+            actual.append((row["L_H_cal"] - target["L_inf"]) / gain)
+            predicted.append((pred - target["L_inf"]) / gain)
+    assert metrics["blind_r2_norm"] == pytest.approx(1 - np.mean(np.subtract(predicted, actual)**2) / np.var(actual))
     # Blind scales read the canonical collapse only, never the auxiliary floor model.
     tampered = dict(fit, joint=dict(status="refused_unidentified"))
     features = dict(cluster_counts=deep["cluster_counts"])
@@ -305,25 +404,26 @@ def _demand_cells(eta, noise=0.0):
     return cells
 
 
-def test_demand_surface_recovers_capacity_exponent_with_unsaturated_cells():
+def test_demand_surface_recovers_capacity_exponent_excluding_unfinished_cells():
     planted = dict(K_global_over_c=6e4, c=0.35, eta=0.8, w=0.45)
     cells = _demand_cells(0.8)
     unsaturated = [c for c in cells if c["scale"] > c["rungs"][-1]["P_total"]]
     assert len(unsaturated) >= 3
     result = law.compare_demand_capacity_surfaces(cells)
     free, linear = result["free"], result["linear"]
-    assert free["status"] == "ok" and free["datasets"] == [c["dataset"] for c in cells]
+    complete = [c for c in cells if c not in unsaturated]
+    assert free["status"] == "ok" and free["datasets"] == [c["dataset"] for c in complete]
     assert free["collapse"]["params"] == pytest.approx(planted, rel=1e-4)
     assert free["joint"]["params"] == pytest.approx(dict(planted, L_unsaturated=3.9, g_cluster=1.1), rel=1e-4)
     for kind in ("collapse", "joint"):
         report = free[kind]
         assert not report["pinned"] and report["r2"] == pytest.approx(1) and report["mae"] <= report["rmse"] < 1e-7
-        assert report["P_star"] == pytest.approx({c["dataset"]: c["scale"] for c in cells}, rel=1e-4)
+        assert report["P_star"] == pytest.approx({c["dataset"]: c["scale"] for c in complete}, rel=1e-4)
         assert set(report["uncertainty"]) == set(law.DEMAND_SURFACE_SCALES)
         for name, stats in report["uncertainty"].items():
             assert stats["se"] > 0 and stats["ci95"][0] < planted[name] < stats["ci95"][1]
         test = result["eta_test"][kind]
-        assert not test["linear_within_ci95"] and test["p_linear"] < 1e-6 and test["z_linear"] < 0
+        assert not test["linear_within_ci95"] and test["p_linear"] < 0.05 and test["z_linear"] < 0
         assert test["rmse_linear"] > 1e-3 > test["rmse_free"]
         assert linear[kind]["params"]["eta"] == 1 and "eta" not in linear[kind]["uncertainty"]
     assert law.fit_demand_capacity_surface(cells[:2])["status"] == "refused_insufficient_data"

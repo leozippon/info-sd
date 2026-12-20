@@ -198,7 +198,11 @@ def demand_surfaces(items, truth, alphas):
     })
 
 
-SURFACE_FIELDS = ("r2", "rmse", "mae", "pinned", "at_bound", "params", "uncertainty")
+CALIBRATION_METRICS = (
+    "r2_log_p_star", "rmse_log_p_star", "mae_log_p_star", "n_resolved_p_star",
+    "r2_norm", "rmse_norm", "mae_norm", "n_norm_cells", "n_norm_rungs",
+)
+SURFACE_FIELDS = (*CALIBRATION_METRICS, "r2", "rmse", "mae", "pinned", "at_bound", "params", "uncertainty")
 
 
 def surface_tables(fits, demand):
@@ -217,17 +221,19 @@ def surface_tables(fits, demand):
                 report = fit[kind]
                 row = dict(common, fit=kind, status=report["status"], **{k: report.get(k) for k in SURFACE_FIELDS})
                 if kind == "collapse":
-                    row.update({"blind_" + k.removeprefix("blind_"): v for k, v in fit.get("metrics", {}).items()})
+                    row.update(fit.get("metrics", {}))
                     if fit.get("blind"):
                         row["blind_scores"] = [{key: target[key] for key in (
                             "dataset", "P_star_pred", "P_star_emp", "P_star_emp_lower_bound", "P_star_emp_upper_bound",
                             "P_star_log_error", "P_star_log10_error", "regret_bits_per_res", "regret_status",
-                            "shape_r2", "shape_rmse",
+                            "shape_r2", "shape_rmse", "censored_consistent",
                         )} for target in fit["blind"]]
                 surfaces.append(row)
             if not kinds:
                 surfaces.append(dict(common, fit=None, status=fit["status"]))
-            predictions.extend(dict(scope=scope, form=form, **target) for target in fit.get("blind", ()))
+            scores = {k: fit.get("collapse", {}).get(k) for k in CALIBRATION_METRICS}
+            scores.update(fit.get("metrics", {}))
+            predictions.extend(dict(scope=scope, form=form, **target, **scores) for target in fit.get("blind", ()))
     demand_scopes = {"all": demand, **demand["by_alpha"]} if demand else {}
     for scope, group in demand_scopes.items():
         for form in ("free", "linear"):

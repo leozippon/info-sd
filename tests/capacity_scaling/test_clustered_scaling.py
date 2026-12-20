@@ -54,6 +54,9 @@ def test_isotonic_crossings_and_bootstrap_gates(monkeypatch):
         fit = law.estimate_saturation_scale(rows, bootstrap_draws=40)
         assert fit["status"] == status
         assert fit["censored_fraction"] == right / 40
+        if status == "refused_bootstrap_censored":
+            assert fit["P_sat_lower_bound"] == fit["ci_lo"] == pytest.approx(1e6)
+            assert fit["ci_lo"] < rows[-1]["P_total"] and fit["ci_hi"] is None
         assert fit["P_iso_0.02"] < fit["P_iso_0.01"]
         assert fit["delta_h_reuse_max"] == pytest.approx(H_0 - rows[-1]["L_H_cal"])
         assert fit["delta_h_cluster_at_max"] == pytest.approx(4 - rows[-1]["L_H_cal"])
@@ -103,13 +106,25 @@ def test_width_penalty_cannot_identify_a_five_parameter_drift_on_four_rungs():
 
 
 @pytest.mark.parametrize("knee", [2e4, 5e4])
-def test_subgrid_saturation_has_only_an_upper_bound(knee):
+@pytest.mark.parametrize("drop", [0.08, 0.16])
+def test_subgrid_saturation_requires_a_small_drop(knee, drop):
     p = np.geomspace(5e4, 2e8, 16)
-    losses = law.saturation_curve(p, P_min=p[0], P_star=knee, w=0.4, L_0=4.06, L_inf=3.9)
+    losses = law.saturation_curve(p, P_min=p[0], P_star=knee, w=0.4, L_0=3.9 + drop, L_inf=3.9)
     rows = [dict(P_total=t, L_H_cal=y, SE_3=0.01) for t, y in zip(p, losses)]
     fit = law.estimate_saturation_scale(rows)
-    assert fit["status"] == "saturated_below_grid"
-    assert fit["P_sat"] is None and fit["P_sat_upper_bound"] == p[0]
+    assert fit["P_sat"] is None
+    if drop < 0.10:
+        assert fit["status"] == "saturated_below_grid" and fit["P_sat_upper_bound"] == p[0]
+    else:
+        assert fit["status"] == "refused_unidentified" and fit["P_sat_upper_bound"] is None
+
+
+def test_drift_cannot_absorb_the_whole_drop_at_the_lower_bound():
+    x = np.log(np.geomspace(5e4, 4e8, 16))
+    excess = np.maximum(x - math.log(8e4), 0)
+    y = law._curve(x, [3.9, 3.92, x[0], 0.5, 0.20], excess)
+    status, params = law._fit_curve(x, y, np.full_like(x, 0.01), excess=excess)
+    assert status == "refused_unsaturated" and params is None
 
 
 def test_knee_with_interpolation_drift_and_genuine_unsaturation():
@@ -136,6 +151,14 @@ def test_knee_with_interpolation_drift_and_genuine_unsaturation():
         censored = law.estimate_saturation_scale(ladder_rows, bootstrap_draws=0)
         assert censored["status"] == "refused_unsaturated"
         assert censored["P_sat_lower_bound"] == rows[-1]["P_total"]
+
+
+def test_hill_slice_allows_zero_intercept():
+    rows = [dict(M=64, n=n, se_ln_p_sat=0.01, P_sat=2e6 / (1 + (15 / (n - 1)) ** 1.3))
+            for n in (4, 8, 16, 32, 64, 128, 256, 512)]
+    fit = law.fit_intra_cluster_slice_hill(rows)
+    assert fit["status"] == "ok" and fit["P_base"] < 1
+    assert fit["n_half"] == pytest.approx(16)
 
 
 def test_weighted_slices_and_joint_uncertainty():

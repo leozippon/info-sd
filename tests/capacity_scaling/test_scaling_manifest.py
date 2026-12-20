@@ -41,10 +41,12 @@ def test_aligned_studies_and_rounding():
             assert sorted(c["M"] for c in a if c["n"] == n and c["breadth"]) == [
                 8, 16, 32, 64, 128, 256, 512, 1024, 2048,
             ]
+        depths = [1, 4, 8, 16, 32, 64, 128, 256, 512]
+        if path != MMSEQS_CONFIG:
+            depths.extend([1024, 2048])
+            assert all(c["role"] == "calibration" for c in cells)
         for m in cfg["grid"]["depth_widths"]:
-            assert sorted(c["n"] for c in a if c["M"] == m and c["depth"]) == [
-                1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048,
-            ]
+            assert sorted(c["n"] for c in a if c["M"] == m and c["depth"]) == depths
         assert len([c for c in cells if "ignition_gate" in c["waves"]]) == (12 if "alphas" in cfg else 0)
     counts = rung_counts(load_config())
     assert list(counts.values()) == [
@@ -196,18 +198,19 @@ def test_gate_two_pilot_and_expert_sweep_manifests(tmp_path):
         build_manifest(config, "gate2_pilot", stage=MOE_SWEEP)
 
 
-def test_saturation_gate_preserves_breadth(tmp_path):
+def test_mmseqs_full_spine_survives_agreeing_anchors(tmp_path):
     config, cells, inventory = staged_config(tmp_path)
     for n in (8, 32):
         name = f"mmseqs_natural_M64_n{n}"
         publish_ladder(config, cells[name], inventory[name], range(3))
-    fine = build_manifest(config, "fine_fill")
-    assert "mmseqs_natural_M64_n64" in fine["saturated_depth_cells"]
-    assert "mmseqs_natural_M64_n128" not in fine["saturated_depth_cells"]
-    assert any(t["dataset"] == "mmseqs_natural_M64_n128" for t in fine["tasks"])
-    coarse = build_manifest(config, "coarse_anchor")
-    assert "mmseqs_natural_M64_n2048" in coarse["saturated_depth_cells"]
-    assert any(t["dataset"] == "mmseqs_natural_M2048_n512" for t in coarse["tasks"])
+    assert build_scaling_manifest.saturation_cutoffs(
+        config, list(cells.values()), inventory, Path(config["output_root"]), rung_counts(config)
+    ) == {}
+    manifest = build_manifest(config)
+    assert not manifest["saturated_depth_cells"]
+    assert {t["dataset"] for t in manifest["tasks"]} == cells.keys() - {
+        "mmseqs_natural_M64_n8", "mmseqs_natural_M64_n32"
+    }
 
 
 def test_adaptive_rungs_use_turning_seeds_even_outside_three_nearest(tmp_path, monkeypatch):
@@ -274,7 +277,8 @@ def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path)
         (name, seed, rung) for name in synthetic_cells for seed in range(3) for rung in LADDER_RUNGS
     }
     assert all(t["D"] == 384 * synthetic_cells[t["dataset"]]["M"] * synthetic_cells[t["dataset"]]["n"] for t in dense)
-    assert len({t["dataset"] for t in before["tasks"] if t["role"] == "blind"}) == 8
+    assert len({t["dataset"] for t in before["tasks"] if t["role"] == "blind"}) == 11
+    assert {t["arch"] for t in before["tasks"]} == {"dense_transformer"}
 
     for benchmark, name in ((natural, f"{natural}_M8_n32"), (synthetic, f"{synthetic}_alpha_0p5_M16_n8")):
         config, cells, inventory = studies[benchmark]
@@ -303,7 +307,7 @@ def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path)
             waves[0 if promoted else 2].append(t)
             continue
         membership = cell["waves"]
-        early = t["arch"] == "sparse_moe" or any(w in membership for w in ("blind", "coarse_anchor")) or (
+        early = any(w in membership for w in ("blind", "coarse_anchor")) or (
             "ignition_gate" in membership and t["P_total"] <= ignition_limit
         ) or (
             name == natural and (cell["M"] >= 512 or t["rung"] in LADDER_RUNGS[-3:])
@@ -321,17 +325,22 @@ def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path)
     assert len({t["output_path"] for t in tasks}) == len(tasks)
     for t in tasks:
         tail = Path(t["benchmark"]) / f"seed_{t['seed_idx']}" / t["dataset"] / t["arch"] / t["objective"]
-        stem = f"{t['rung']}_experts{t['model']['n_experts']}" if t["arch"] == "sparse_moe" else t["rung"]
+        assert t["arch"] == "dense_transformer" and t["model"] == {}
+        stem = t["rung"]
         assert Path(t["output_path"]) == remote / tail / f"{stem}.json"
         assert Path(t["checkpoint_path"]) == checkpoints / tail / f"{stem}.pt"
 
-    moe_tasks = [t for t in tasks if t["arch"] == "sparse_moe"]
-    assert len(moe_tasks) == 18 and {t["benchmark"] for t in moe_tasks} == {synthetic}
-    assert [t for t in before["tasks"] if t["arch"] == "sparse_moe"] == moe_tasks
-    for t in moe_tasks:
-        write_json_with_sha256(local / Path(t["output_path"]).relative_to(remote), {})
-    remaining = build_joint_manifest(**opts)["tasks"]
-    assert {t["output_path"] for t in remaining} == {t["output_path"] for t in tasks if t["arch"] != "sparse_moe"}
+    # An older staged inventory can still drive the joint fleet during expansion.
+    inventory = studies[natural][2]
+    missing = ["blind_natural_seq_16m", "mmseqs_natural_M8_n1"]
+    del inventory[missing[0]]
+    del inventory[missing[1]]["2"]
+    inventory["unstageable_cells"] = {"mmseqs_natural_M64_n2048": {}}
+    write_json_with_sha256(local / natural / INDEX, inventory)
+    partial = build_joint_manifest(**opts, stage="base")
+    assert partial["studies"][natural]["pending_staging"] == missing
+    assert not partial["studies"][natural]["unstageable_cells"]
+    assert all(t["arch"] == "dense_transformer" and t["dataset"] not in missing for t in partial["tasks"])
 
 
 def test_analysis_discovers_flat_and_seeded_receipts(tmp_path):
@@ -382,7 +391,7 @@ def test_analysis_pairs_pruned_depth_counts_and_caps(tmp_path):
 def test_unstageable_breadth_and_depth_are_reported_and_skipped(tmp_path):
     config, cells, inventory = staged_config(tmp_path)
     excluded = {
-        "mmseqs_natural_M256_n2048": {"available_families": 42, "required": 256},
+        "mmseqs_natural_M256_n512": {"available_families": 238, "required": 256},
         "mmseqs_natural_M2048_n512": {"available_families": 450, "required": 2048},
     }
     available = "mmseqs_natural_M64_n512"
@@ -390,7 +399,7 @@ def test_unstageable_breadth_and_depth_are_reported_and_skipped(tmp_path):
         publish_ladder(config, cells[name], inventory[name], [0])
     for name in excluded:
         del inventory[name]
-    inventory["unstageable_cells"] = excluded
+    inventory["unstageable_cells"] = dict(excluded, mmseqs_natural_M256_n2048={"required": 256})
     write_json_with_sha256(Path(config["data_root"]) / INDEX, inventory)
     manifest = build_manifest(config, "coarse_anchor")
     assert manifest["unstageable_cells"] == excluded

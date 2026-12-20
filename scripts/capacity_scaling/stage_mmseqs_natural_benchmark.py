@@ -651,7 +651,7 @@ def sequence_splits(config, db, root, pool, seed_idx):
 
 
 def closing_subset(keys, weights, budget):
-    """Find an exact subset of whole clusters using a bounded residue bitset."""
+    """Find an exact subset of clusters or sequences using a bounded residue bitset."""
     reachable = 1
     mask = (1 << (budget + 1)) - 1
     history = []
@@ -670,12 +670,35 @@ def closing_subset(keys, weights, budget):
                     selected.append(key)
                     budget -= weight
             return selected
-    raise ValueError("No exact whole-cluster residue total exists in the blind draw tail")
+    raise ValueError("No exact residue total exists in the blind draw tail")
 
 
 def blind_draws(config, cells, families, lengths, seed_idx, *, skip=()):
-    if not cells:
+    """Keep nested cluster draws independent of sequence sampling and publication order."""
+    clusters = [c for c in cells if c.get("mode") != "sequence_random"]
+    if any(c["name"] not in skip for c in clusters):
+        yield from _cluster_draws(config, clusters, families, lengths, seed_idx, skip=skip)
+
+    sequences = [c for c in cells if c.get("mode") == "sequence_random" and c["name"] not in skip]
+    if not sequences:
         return
+    order = np.sort(np.concatenate(list(families.values())))
+    max_budget = max(c["budget"] for c in sequences)
+    if int(lengths[order].sum()) < max_budget:
+        raise ValueError(f"Insufficient sequence residues for budget {max_budget}")
+    min_len = max(1, int(lengths[order].min()))
+    np.random.default_rng([config["seed"], seed_idx, 59]).shuffle(order)
+    prefix = order[:max_budget // min_len + 1]
+    totals = np.r_[0, lengths[prefix].cumsum(dtype=np.int64)]
+    for cell in sequences:
+        budget = cell["budget"]
+        stop = totals.searchsorted(budget - min(8192, budget), side="right") - 1
+        remaining = order[stop:]
+        tail = closing_subset(remaining, (int(lengths[i]) for i in remaining), budget - int(totals[stop]))
+        yield cell, np.concatenate((order[:stop], tail))
+
+
+def _cluster_draws(config, cells, families, lengths, seed_idx, *, skip):
     rng = np.random.default_rng([config["seed"], seed_idx, 53])
     order = rng.permutation(sorted(families)).tolist()
     keys = order.copy()
@@ -746,7 +769,8 @@ def materialize(config, db, root, lengths, pool, cells):
     unstageable = inventory.get(UNSTAGEABLE, {})
     for seed_idx in SEED_INDICES:
         selected = [c for c in cells if seed_idx < required_seeds(c) and c["name"] not in unstageable]
-        if all(cell_ready(config, cell, seed_idx, inventory) for cell in selected):
+        done = {c["name"] for c in selected if cell_ready(config, c, seed_idx, inventory)}
+        if len(done) == len(selected):
             continue
         train, held, folds = sequence_splits(config, db, root, pool, seed_idx)
         seed_root = root / f"seed_{seed_idx}"
@@ -756,11 +780,8 @@ def materialize(config, db, root, lengths, pool, cells):
         paired_families = {k: rows for k, rows in families.items() if k in paired}
         for i, ids in enumerate(folds):
             archive(seed_root / f"holdout_F_set{i}.npz", db, ids, labels, lengths, names)
-        done = {c["name"] for c in selected if cell_ready(config, c, seed_idx, inventory)}
         grid = [c for c in selected if "M" in c and c["name"] not in done]
-        blind = [c for c in selected if c["role"] == "blind"] if any(
-            c["role"] == "blind" and c["name"] not in done for c in selected
-        ) else []
+        blind = [c for c in selected if c["role"] == "blind"]
         missing = {}
         for cell, ids in chain(sampled_grid(config, grid, paired_families, seed_idx, unstageable_cells=missing),
                                blind_draws(config, blind, families, lengths, seed_idx, skip=done)):

@@ -48,7 +48,13 @@ UNCERTAINTY = "#b5c3cb"
 KNEE = "#a45715"
 HILL = "#8f3973"
 TOKEN = "#627b9b"
+CONSTANT = "#595f2e"
 PARENT = "#909ba7"
+SURFACE_STYLES = {
+    "clustered_hill": ("Clustered Hill", HILL, "-", "D"),
+    "token_1d": (r"Tokens ($\beta \leq 1$)", TOKEN, "--", "s"),
+    "constant_p_star": (r"Constant $P^*$", CONSTANT, ":", "^"),
+}
 ALPHA_COLORS = (TOKEN, HILL, TEAL)
 
 GRID_X = (3.5e4, 6.5e8)
@@ -89,14 +95,18 @@ def load_study(name, *, synthetic_root=None, truth=None):
     inventory = study.staged_cells(config)
     path = root / "summary.json"
     since = path.stat().st_mtime_ns if path.is_file() else -1
-    if analyzer.has_new_receipts(root, since):
-        summary = analyzer.analyze(analyzer.load_receipts([root]), config=config, truth=truth)
-    elif since >= 0:
+    refresh = analyzer.has_new_receipts(root, since)
+    if not refresh and path.is_file():
         summary = study.read_sealed_json(path)
-    elif name == SYNTHETIC and root.is_dir():
+        groups = summary["fits"].values() if "alphas" in config else [summary["fits"]]
+        # Older summaries used unnormalized blind errors and lack the constant baseline.
+        refresh = any("constant_p_star" not in g["continuous"] for g in groups)
+    elif not refresh:
+        if name != SYNTHETIC or not root.is_dir():
+            raise FileNotFoundError(f"No summary or run receipts in {root}")
         summary = dict(benchmark=name, saturation=[], fits={}, n_receipts=0)
-    else:
-        raise FileNotFoundError(f"No summary or run receipts in {root}")
+    if refresh:
+        summary = analyzer.analyze(analyzer.load_receipts([root]), config=config, truth=truth)
     if summary["benchmark"] != name:
         raise ValueError(f"Summary benchmark does not match {name}")
     return config, inventory, summary
@@ -233,6 +243,17 @@ def cell_notes(ax, status, badge, complete):
     panel_note(ax, badge, 1, align="right", bold=complete, color=TEAL if complete else MUTED)
 
 
+def dim_cell(ax):
+    """Keep inactive cells legible while de-emphasizing their curves and badges."""
+    ax.set_facecolor(PALE)
+    for artist in [*ax.lines, *ax.collections]:
+        artist.set_alpha(0.30)
+    for label in ax.texts:
+        label.set_alpha(0.55)
+        if arrow := getattr(label, "arrow_patch", None):
+            arrow.set_alpha(0.30)
+
+
 def marginal_axes(ax, xlim, x_ticks, label):
     ax.set(xscale="log", yscale="log", xlim=xlim, ylim=GRID_X, xlabel=label)
     tick_labels(ax, "x", x_ticks, compact)
@@ -300,7 +321,32 @@ def r2_label(value):
     return f"{value:.3f}" if value is not None else r"\mathrm{n/a}"
 
 
-def plot_collapse(ax, items, surface, note=None):
+def score_table(ax, surfaces, *, blind=False):
+    ax.set_axis_off()
+    columns = (
+        (0.25, r"$|\ln r|$", "mean_abs_P_star_log_error", ".3f"),
+        (0.42, "Censor agreement", "censored_consistent_fraction", ".0%"),
+        (0.60, r"$R^2_{\mathrm{shape}}$", "mean_shape_r2", ".3f"),
+        (0.75, r"Pooled $R^2_{\mathrm{norm}}$", "blind_r2_norm", ".3f"),
+        (0.92, "Regret (bits/res)", "mean_regret_bits_per_res", ".4f"),
+    ) if blind else (
+        (0.59, r"$R^2_{\log}$", "r2_log_p_star", ".3f"),
+        (0.88, r"$R^2_{\mathrm{norm}}$", "r2_norm", ".3f"),
+    )
+    positions = [0, *(x for x, _, _, _ in columns)]
+    headers = ["Blind means" if blind else "Calibration", *(title for _, title, _, _ in columns)]
+    rows = [(headers, INK)]
+    for form, (name, color, _, _) in SURFACE_STYLES.items():
+        scores = surfaces.get(form, {}).get("metrics" if blind else "collapse", {})
+        values = [format(scores[key], fmt) if scores.get(key) is not None else "n/a" for _, _, key, fmt in columns]
+        rows.append(([name, *values], color))
+    for i, (row, color) in enumerate(rows):
+        for x, text in zip(positions, row, strict=True):
+            ax.text(x, 0.89 - 0.25 * i, text, transform=ax.transAxes, ha="center" if x else "left",
+                    va="center", color=color, fontsize=7.6 if blind else 6.7, weight="bold" if i == 0 else "normal")
+
+
+def plot_collapse(ax, items, surfaces, note=None):
     """Place every resolved or censored cell on the calibrated effective-cluster axis.
 
     The transform and the line come from the canonical whole-curve collapse. Cells keep their own
@@ -309,11 +355,13 @@ def plot_collapse(ax, items, surface, note=None):
     """
     ax.set_title(r"Effective-cluster collapse", loc="left", fontsize=8, fontweight="bold", pad=9)
     ax.set_ylabel(STAR_LABEL, fontsize=7)
+    surface = surfaces.get("clustered_hill", {})
     fit = surface.get("collapse", {})
     status = fit.get("status", surface.get("status", "refused_insufficient_data"))
     params = fit.get("params") if status in ("ok", "refused_bound_pinned") else None
     if note is not None:
         note.set_axis_off()
+        score_table(note.inset_axes([0, 0, 1, 0.48]), surfaces)
     # Without a calibrated Hill transform, show the measurements against
     # actual cluster count and label the alternative coordinate explicitly.
     points, baseline_items = [], []
@@ -371,15 +419,14 @@ def plot_collapse(ax, items, surface, note=None):
 
     lines = [SCALE_LAW + ("" if status == "ok" else f" ({STATUS_LABELS[status].lower()})"),
              rf"$A/c={compact(params['A_over_c'])},\ \alpha={value('alpha', 2)},\ w={value('w', 2)}$",
-             rf"$n_{{50}}={value('n_50', 1)},\ k={value('k', 2)},\ R^2_{{\mathrm{{cal}}}}={r2_label(fit['r2'])}$"]
+             rf"$n_{{50}}={value('n_50', 1)},\ k={value('k', 2)}$"]
     if at_bound:
         lines.append(r"$^{\dagger}$ at bound")
     if note is None:
         ax.text(0.035, 0.97, "\n".join(lines), transform=ax.transAxes, va="top", fontsize=6.2, linespacing=1.3)
     else:
-        note.text(0, 0.87, "Calibrated scale law", transform=note.transAxes, weight="bold")
-        note.text(0, 0.72, "\n".join(lines), transform=note.transAxes, va="top", fontsize=7, color=MUTED,
-                  linespacing=1.55)
+        note.text(0, 1, "\n".join(lines), transform=note.transAxes, va="top", fontsize=6.8, color=MUTED,
+                  linespacing=1.25)
 
 
 def heading(ax, title, detail=""):
@@ -393,8 +440,8 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title):
     widths = sorted({c["M"] for c in cells})
     depths = sorted({c["n"] for c in cells})
     n_rows, n_cols = len(depths), len(widths)
-    facet = slot.subgridspec(n_rows + 4, n_cols + 1, hspace=0.64, wspace=0.37,
-                            height_ratios=[0.43, 0.27, *([1] * n_rows), 0.07, 2.25],
+    facet = slot.subgridspec(n_rows + 4, n_cols + 1, hspace=0.77, wspace=0.37,
+                            height_ratios=[0.43, 0.27, *([1] * n_rows), 0.07, 2.70],
                             width_ratios=[1] * n_cols + [2.25])
     heading(fig.add_subplot(facet[0, :]), title)
     by_coord = {(c["M"], c["n"]): c for c in cells}
@@ -437,11 +484,18 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title):
                          else "Staged" if name in inventory else "Unstaged")
                 ax.text(0.5, 0.50, label, transform=ax.transAxes, ha="center", va="center", size=6, color=MUTED)
 
+            if name in inventory.get(study.UNSTAGEABLE, {}) or (
+                item and item["status"] in ("saturated_below_grid", "refused_no_signal")
+            ):
+                dim_cell(ax)
+
         if n in config["grid"]["breadth_depths"]:
             slab = [item for item in items.values() if item["n"] == n and item["breadth"]]
             fit = fits.get("inter_cluster", {})
-            plot_slice(fig.add_subplot(facet[i, -1]), slab, widths, "M",
-                       fit.get(str(n), fit.get(n, {"status": "refused_insufficient_data"})))
+            ax = fig.add_subplot(facet[i, -1])
+            plot_slice(ax, slab, widths, "M", fit.get(str(n), fit.get(n, {"status": "refused_insufficient_data"})))
+            if n != max(config["grid"]["breadth_depths"]):
+                ax.set_xlabel("")
 
     for j, m in enumerate(widths):
         if m in config["grid"]["depth_widths"]:
@@ -469,7 +523,7 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title):
     # The two columns beside the collapse hold its fitted law when no depth slice uses them.
     free = n_cols > 3 and not set(widths[-2:]) & set(config["grid"]["depth_widths"])
     plot_collapse(fig.add_subplot(facet[-1, -1]), list(items.values()),
-                  fits.get("continuous", {}).get("clustered_hill", {}),
+                  fits.get("continuous", {}),
                   fig.add_subplot(facet[-1, n_cols - 2:n_cols]) if free else None)
 
 
@@ -488,7 +542,7 @@ def loss_legend(ax):
         Line2D([], [], color=MUTED, marker="o", mfc="none", ls=":", label="Raw rebound"),
         Line2D([], [], color=KNEE, marker="o", label=r"$P^*$ and 95% CI"),
         Line2D([], [], color=KNEE, marker="<", ls="none", label=r"Left-censored $P^*$"),
-        Line2D([], [], color=KNEE, marker=">", ls="none", label=r"Right-censored $P^*>P_{\max}$"),
+        Line2D([], [], color=KNEE, marker=">", ls="none", label=r"Right-censored $P^*$"),
         Line2D([], [], color=INK, ls="--", label="Unresolved fit"),
         Line2D([], [], color=MUTED, marker="|", ls="none", label=r"$P=D$ tick"),
         Line2D([], [], ls="none", label=r"$\Delta h_{\mathrm{reuse}}=H_0-L_H^{\mathrm{cal}}$"),
@@ -514,7 +568,7 @@ def blind_scores(target):
         empirical = r"$P^*_{\mathrm{emp}}$ unresolved"
         error = "Log-error unavailable"
     lines = [rf"$\hat P^*={compact(predicted)}$, {empirical}", error,
-             rf"$R^2_{{\mathrm{{shape}}}}={r2_label(target['shape_r2'])}$, RMSE ${target['shape_rmse']:.3f}$"]
+             rf"$R^2_{{\mathrm{{shape}}}}={r2_label(target['shape_r2'])}$, RMSE ${r2_label(target['shape_rmse'])}$"]
     regret = target["regret_bits_per_res"]
     if regret is None:
         edge = r">P_{\max}" if predicted > target["P_total"][-1] else r"<P_{\min}"
@@ -526,43 +580,62 @@ def blind_scores(target):
 
 
 def plot_blind(fig, slot, cells, inventory, items, summary):
-    cards = slot.subgridspec(2, len(cells), height_ratios=[0.35, 1], hspace=0.6, wspace=0.32)
-    ax = fig.add_subplot(cards[0, :])
-    surfaces = summary["fits"]["continuous"]
-    metrics = surfaces.get("clustered_hill", {}).get("metrics")
-    detail = ""
-    if metrics and metrics["blind_targets"]:
-        parts = [rf"pooled $R^2_{{\mathrm{{shape}}}}={r2_label(metrics['shape_r2'])}$"]
-        if metrics["n_P_star_log_error"]:
-            parts.append(rf"mean $|\ln r|={metrics['mean_abs_P_star_log_error']:.2f}$"
-                         rf" ($n={metrics['n_P_star_log_error']}$)")
-        detail = (r"Calibration fixes $\hat P^*$ and $w$. Each blind ladder supplies $L_0$ and $L_\infty$."
-                  r"   ·   $r=\hat P^*/P^*_{\mathrm{emp}}$   ·   " + "   ·   ".join(parts))
-    heading(ax, "b   Blind extrapolation and pruning")
-    ax.text(0, -0.05, detail, transform=ax.transAxes, fontsize=7.5, color=MUTED, va="top")
+    passive, controls, sequences = [], [], []
+    for cell in cells:
+        if cell.get("mode") == "sequence_random":
+            sequences.append(cell)
+        elif "cap" in cell or "prune_cap" in cell:
+            controls.append(cell)
+        else:
+            passive.append(cell)
+    passive.sort(key=lambda c: c["multiplier"])
+    controls.sort(key=lambda c: (c["multiplier"], c.get("cap", c.get("prune_cap"))))
+    sequences.sort(key=lambda c: c["budget"])
+    rows = [row for row in (passive, controls + sequences) if row]
+    cards = slot.subgridspec(1 + len(rows), 1, height_ratios=[1.1] + [3] * len(rows), hspace=0.07)
+    header = cards[0].subgridspec(1, 2, width_ratios=[0.96, 1.04], wspace=0.05)
+    ax = fig.add_subplot(header[0])
+    ax.set_axis_off()
+    ax.text(0, 1, "b   Blind extrapolation, pruning and sequence sampling",
+            transform=ax.transAxes, fontsize=11, weight="bold", va="top")
+    ax.text(0, 0.65, r"Calibration fixes $\hat P^*$ and $w$. Each ladder supplies $L_0$ and $L_\infty$."
+            r"   $r=\hat P^*/P^*_{\mathrm{emp}}$", transform=ax.transAxes, fontsize=7.5, color=MUTED)
     legend(ax, [
-        Line2D([], [], color=HILL, marker="D", ms=4, label=r"Clustered Hill $\hat P^*$, calibrated $w$"),
-        Line2D([], [], color=TOKEN, ls="--", marker="s", mfc="white", ms=4, label=r"Token-only $\hat P^*$"),
+        *(Line2D([], [], color=color, ls=ls, marker=marker, ms=4, label=name)
+          for name, color, ls, marker in SURFACE_STYLES.values()),
         Line2D([], [], color=KNEE, marker="o", ms=4, label=r"Empirical $P^*_{\mathrm{emp}}$"),
         Line2D([], [], color=PARENT, ls="-.", label="Unpruned parent"),
-        Line2D([], [], ls="none", label=r"RMSE and selection regret at $\hat P^*$ in bits/res"),
-    ], ncol=5, location="lower right")
+        Line2D([], [], ls="none", label="Hill scores · normalized RMSE"),
+    ], ncol=3)
+    score_table(fig.add_subplot(header[1]), summary["fits"]["continuous"], blind=True)
     predictions = {(r["dataset"], r["form"]): r for r in summary["blind_predictions"]}
-    for j, cell in enumerate(sorted(cells, key=lambda c: (c["multiplier"], -c.get("cap", float("inf")),
-                                                          "prune_cap" in c))):
+    for i, row in enumerate(rows, 1):
+        strip = cards[i].subgridspec(3, len(row), height_ratios=[0.43, 1.41, 1.16], hspace=0, wspace=0.29)
+        plot_blind_row(fig, strip, row, inventory, items, predictions)
+
+
+def plot_blind_row(fig, strip, cells, inventory, items, predictions):
+    for j, cell in enumerate(cells):
         name = cell["name"]
         item = items.get(name)
-        ax = fig.add_subplot(cards[1, j])
+        ax = fig.add_subplot(strip[1, j])
         loss_axes(ax, BLIND_X, BLIND_Y, (1e5, 1e7, 1e9), (3.4, 3.8, 4.2))
         ax.tick_params(labelleft=j == 0)
-        control = f" cap{cell['cap']}" if "cap" in cell else ""
-        if "prune_cap" in cell:
-            control = f" prn{cell['prune_cap']}"
-        size = item["D"] if item else cell.get("budget")
-        subtitle = f" · {compact(size)} res" if size else ""
-        ax.set_title(f"{cell['multiplier']}x{control}{subtitle}", loc="left", fontsize=8.2, pad=19, fontweight="bold")
+        if cell.get("mode") == "sequence_random":
+            title = f"seq {compact(cell['budget'])}"
+        else:
+            title = f"{cell['multiplier']}×"
+            if "cap" in cell:
+                title += f" cap {cell['cap']}"
+            if "prune_cap" in cell:
+                title += f" pruned {cell['prune_cap']}"
+            size = item["D"] if item else cell.get("budget")
+            if size:
+                title += f" · {compact(size)} res"
+        ax.set_title(title, loc="left", fontsize=8.2, pad=19, fontweight="bold")
         if j == 0:
             ax.set_ylabel(LOSS_LABEL, fontsize=7.5)
+        ax.set_xlabel(P_LABEL, fontsize=7.5)
         if item is None:
             ax.text(0.5, 0.5, "No receipts", transform=ax.transAxes, ha="center", color=MUTED)
             continue
@@ -574,9 +647,7 @@ def plot_blind(fig, slot, cells, inventory, items, summary):
             if (parent := items.get(source)) and parent["rungs"]:
                 _, x, y, _ = _surface_rows(parent["rungs"])
                 ax.plot(np.exp(x), y, color=PARENT, ls="-.", lw=1.15, zorder=3, label="unpruned-parent")
-        for form, color, ls, marker, fill in (
-            ("clustered_hill", HILL, "-", "D", HILL), ("token_1d", TOKEN, "--", "s", "white"),
-        ):
+        for form, (_, color, ls, marker) in SURFACE_STYLES.items():
             if (target := predictions.get((name, form))) is None:
                 continue
             # The calibrated (P*, w) fix the shape. Only the two loss levels come from this ladder.
@@ -586,13 +657,12 @@ def plot_blind(fig, slot, cells, inventory, items, summary):
             ax.plot(p, saturation_curve(p, P_star=scale, **curve), ls=ls, color=color, lw=1.25, zorder=5, label=form)
             if scale <= p[-1]:
                 ax.plot(scale, saturation_curve(scale, P_star=scale, **curve), marker=marker, ls="none", color=color,
-                        mfc=fill, ms=3.7, mew=0.9, zorder=8, label=f"{form}-predicted-scale")
+                        mfc=color if form == "clustered_hill" else "white", ms=3.7, mew=0.9, zorder=8,
+                        label=f"{form}-predicted-scale")
             if form == "clustered_hill":
                 ax.annotate(blind_scores(target), (0, 0), xycoords="axes fraction", xytext=(0, -SCORE_DROP),
                             textcoords="offset points", va="top", fontsize=6.2, color=HILL, linespacing=1.35,
                             label="blind-scores")
-    box = cards[1, :].get_position(fig)
-    fig.text((box.x0 + box.x1) / 2, box.y0 - 0.019, P_LABEL, ha="center")
 
 
 def truth_axis(ax, xlabel, ylabel, *, log_y=True):
@@ -618,7 +688,9 @@ def plot_demand(fig, slot, config, summary, truth_doc, truth):
     exact.axhline(0.5, color=RULE, ls=":", lw=0.9)
     exact.axvline(half, color=RULE, ls=":", lw=0.9)
     exact.plot(half, saturation[depth == half][0], "o", color=KNEE, ms=4)
-    exact.text(0.05, 0.88, rf"$n_{{50}}={half}$", transform=exact.transAxes, color=KNEE, fontsize=9)
+    exact.set_title(rf"Single table ($\alpha=1$), $n_{{50}}={half}$", loc="left", fontsize=8)
+    exact.text(0.98, 0.07, r"For $\alpha<1$, each shared table pools" + "\n" + r"$M^{1-\alpha}n$ samples.",
+               transform=exact.transAxes, ha="right", color=MUTED, fontsize=7)
     exact.set_ylim(-0.04, 1.05)
 
     width_plot, depth_plot = (fig.add_subplot(strip[1, j]) for j in (1, 2))
@@ -670,15 +742,16 @@ def build_figure(config, inventory, summary, title, *, truth_doc=None, truth=Non
     blind = [cell for cell in cells if cell["role"] == "blind"]
     items = {item["dataset"]: item for item in summary["saturation"]}
     alphas = config.get("alphas", [])
-    strip_height = 2.9 if alphas or blind else 0
-    row_heights = [0.73, *([10.5] * (len(alphas) or 1))]
-    if strip_height:
-        row_heights.append(strip_height)
-    # Blind cards carry four score lines below their tick labels.
-    footer = 0.46 + (0.8 if blind else 0)
+    grid_height = 3.0 + len({cell["n"] for cell in grid})
+    row_heights = [0.86, *([grid_height] * (len(alphas) or 1))]
+    if alphas:
+        row_heights.append(2.9)
+    if blind:
+        row_heights.append(7.4)
+    footer = 0.46
     height = sum(row_heights) + 0.29 + footer
     fig = Figure(figsize=(17, height), facecolor="white")
-    layout = fig.add_gridspec(len(row_heights), 1, height_ratios=row_heights, hspace=0.10,
+    layout = fig.add_gridspec(len(row_heights), 1, height_ratios=row_heights, hspace=0.08,
                              left=0.062, right=0.986, bottom=footer / height, top=1 - 0.24 / height)
     ax = fig.add_subplot(layout[0])
     ax.set_axis_off()

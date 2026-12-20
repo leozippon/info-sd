@@ -63,7 +63,7 @@ def study_cells(config):
                 role="calibration", **({"alpha": alpha} if alpha is not None else {}),
             )
     if blind := config.get("blind"):
-        sources = {f"blind_natural_{m}x": m for m in blind["multipliers"]}
+        sources = {f"blind_natural_{m}x": m for m in blind.get("multipliers", [])}
         common = dict(role="blind", waves=["blind"])
         for name, multiplier in sources.items():
             yield dict(name=name, multiplier=multiplier, budget=blind["D_cal"] * multiplier, **common)
@@ -81,6 +81,11 @@ def study_cells(config):
                 if source not in sources or type(cap) is not int or cap <= 0:
                     raise ValueError("Invalid blind multiplier or cap")
                 yield dict(name=f"{source}_capped{cap}", budget=blind["D_cal"] * multiplier, **control, **common)
+        for budget in blind.get("sequence_random_budgets", []):
+            if type(budget) is not int or budget <= 0:
+                raise ValueError("Expected a positive sequence-random residue budget")
+            scale = str(budget) if budget % 1_000_000 else f"{budget // 1_000_000}m"
+            yield dict(name=f"blind_natural_seq_{scale}", budget=budget, mode="sequence_random", **common)
 
 
 def select_cells(cells, wave=None, names=None):
@@ -122,7 +127,11 @@ def cell_directory(name, seed_idx):
 
 def staged_cells(config):
     path = Path(config["data_root"]) / INDEX
-    return json.loads(path.read_text()) if path.exists() else {}
+    inventory = json.loads(path.read_text()) if path.exists() else {}
+    if excluded := inventory.get(UNSTAGEABLE):
+        names = {cell["name"] for cell in study_cells(config)}
+        inventory[UNSTAGEABLE] = {k: v for k, v in excluded.items() if k in names}
+    return inventory
 
 
 def read_sealed_json(path):
@@ -134,7 +143,7 @@ def read_sealed_json(path):
 def completes_right_edge(cell):
     """The widest MMseqs2 calibration cells and the largest blind budgets fix the large-M asymptote."""
     if cell["role"] == "blind":
-        return cell["multiplier"] >= 64
+        return cell.get("multiplier", 0) >= 64
     return cell["M"] >= 512 and cell["name"].startswith("mmseqs_natural")
 
 
@@ -145,6 +154,8 @@ def is_priority_task(task):
 
 def seed_count(cell, d, *, turning=False):
     if cell["role"] == "blind":
+        if cell.get("mode") == "sequence_random":
+            return 3
         return {8: 3, 16: 3 if turning else 2, 32: 3, 64: 3, 128: 3}[cell["multiplier"]]
     # Synthetic and MMseqs right-edge cells carry three seeds on every rung.
     if "alpha" in cell or cell["M"] <= 128 or completes_right_edge(cell) or d <= 5_000_000:

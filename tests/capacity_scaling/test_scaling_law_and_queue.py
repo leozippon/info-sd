@@ -223,6 +223,17 @@ def test_singleton_drift_does_not_imply_unresolved_cluster_demand(counts):
     assert estimate_saturation_scale(global_rows, bootstrap_draws=0)["status"] == "ok"
 
 
+def test_tiny_corpus_drift_with_a_flat_last_doubling():
+    p = np.geomspace(5e4, 4e8, 16)
+    loss = saturation_curve(p, P_star=1e5, P_min=p[0], w=0.5, L_0=3.95, L_inf=3.8)
+    loss -= 0.027 * np.maximum(np.log(p / 8e4), 0)
+    loss[-2:] = loss[-3]
+    rows = [dict(P_total=t, D=80000, SE_3=0.05, L_H_cal=y) for t, y in zip(p, loss)]
+    fit = estimate_saturation_scale(rows, bootstrap_draws=40)
+    assert fit["status"] == "ok" and fit["P_sat"] == pytest.approx(1e5, rel=0.1)
+    assert fit["overcapacity_drift"] == pytest.approx(0.027, rel=0.2)
+
+
 def test_saturation_refusals():
     rows = _ladder()
     flat = [dict(r, L_H_cal=math.log2(20)) for r in rows]
@@ -302,7 +313,12 @@ def test_passive_law():
     assert fit["status"] == "ok"
     assert fit["beta"] == pytest.approx(0.5)
     superlinear = [dict(item, P_sat=1e5 + 0.01 * item["D"] ** 1.4) for item in items]
-    assert fit_passive_scaling_law(superlinear)["status"] == "refused_bound_pinned"
+    # With beta fixed at its physical ceiling these extreme data also lose the intercept.
+    assert fit_passive_scaling_law(superlinear)["status"] == "refused_unidentified"
+    extensive = [dict(item, P_sat=2e5 + 0.01 * item["D"] ** 1.1) for item in items]
+    fit = fit_passive_scaling_law(extensive)
+    assert fit["status"] == "ok" and fit["beta"] == pytest.approx(1.0)
+    assert fit["uncertainty"]["beta"]["ci95"][1] == 1
 
 
 def test_lease_replacement_and_completed_skip(tmp_path):

@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 import gzip
+from hashlib import sha256
 from io import StringIO
 from pathlib import Path
 import sqlite3
@@ -15,7 +16,7 @@ import pytest
 
 from scripts.capacity_scaling import stage_mmseqs_natural_benchmark as stage
 from src.infosd.capacity_scaling.staging import sampled_grid
-from src.infosd.capacity_scaling.study import load_config
+from src.infosd.capacity_scaling.study import MMSEQS_CONFIG, completes_right_edge, load_config, seed_count, study_cells
 
 
 def test_ingest_joins_clean_accessions_and_resumes(tmp_path):
@@ -161,6 +162,76 @@ def test_structural_folds_span_quantiles_and_homolog_cap():
     assert stage.screen([(1, 0.51, 1.0)], parent, mode="structure") == {1}
 
 
+def test_rectangular_grid_preserves_staged_draws():
+    config = load_config(MMSEQS_CONFIG)
+    config["blind"]["D_cal"] = 4096
+    config["blind"]["sequence_random_budgets"] = [16_000, 32_000, 64_000]
+    cells = list(study_cells(config))
+    grid = [c for c in cells if c["role"] == "calibration"]
+    blind = [c for c in cells if c["role"] == "blind"]
+    assert len(grid) == 81 and len(blind) == 11
+    assert config["grid"]["depth_widths"] == [64, 256]
+    assert {(c["M"], c["n"]) for c in grid} == {
+        (m, n) for m in (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
+        for n in (1, 4, 8, 16, 32, 64, 128, 256, 512)
+    }
+    # Reproduce the recorded eligibility cutoffs. Only 48 families qualify at n=1024,
+    # so deleting the two deepest levels preserves the M=64 and M=256 anchors at 512 and 256.
+    sizes = np.repeat([2048, 1024, 512, 256, 128, 32], np.diff([0, 9, 48, 238, 700, 2035, 2200]))
+    families = dict(enumerate(np.split(np.arange(sizes.sum()), sizes.cumsum()[:-1])))
+    lengths = np.full(sizes.sum(), 64)
+    # Hash the ordered names and every selected row ID against the pre-expansion sampler.
+    for seed, expected in enumerate((
+        "f3ac21c36e088e8785dda36713961477075e0e1d5c70aa8e4cfb500ef2c32b48",
+        "aee1b5ecfb69226dec2b49f157532efc4af10bddf5071713b88124b4691729dd",
+        "5336988bbca85bf8883736b4a2e19ee30d2882ae21e6bf032258e9268f3f0758",
+    )):
+        existing = [(c, rows) for c, rows in sampled_grid(config, grid, families, seed)
+                    if c["depth"] or c["n"] in (32, 128, 512)]
+        assert len(existing) == 34
+        existing.extend((c, rows) for c, rows in stage.blind_draws(config, blind, families, lengths, seed)
+                        if "multiplier" in c)
+        assert len(existing) == 42
+        digest = sha256()
+        for cell, ids in existing:
+            digest.update(cell["name"].encode())
+            digest.update(ids.astype("<i8", copy=False).tobytes())
+        assert digest.hexdigest() == expected
+
+
+def test_sequence_draws_use_individual_rows_and_close_exact_budgets():
+    config = load_config(MMSEQS_CONFIG)
+    cells = [c for c in study_cells(config) if c.get("mode") == "sequence_random"]
+    assert [(c["name"], c["budget"]) for c in cells] == [
+        (f"blind_natural_seq_{m}m", m * 1_000_000) for m in (16, 32, 64)
+    ]
+    families = {k: rows for k, rows in enumerate(np.arange(400_000).reshape(400, -1))}
+    lengths = np.random.default_rng(1).integers(50, 385, 400_000, dtype=np.int32)
+    order = np.random.default_rng([config["seed"], 0, 59]).permutation(len(lengths))
+    draws = list(stage.blind_draws(config, cells, families, lengths, 0))
+    assert [c for c, _ in draws] == cells
+    for cell, ids in draws:
+        assert cell["role"] == "blind" and cell["waves"] == ["blind"]
+        assert seed_count(cell, cell["budget"]) == 3 and not completes_right_edge(cell)
+        assert len(np.unique(ids)) == len(ids) and lengths[ids].sum() == cell["budget"]
+        stop = np.searchsorted(lengths[order].cumsum(), cell["budget"] - 8192, side="right")
+        np.testing.assert_array_equal(ids[:stop], order[:stop])
+    with pytest.raises(ValueError, match="Insufficient sequence residues"):
+        list(stage.blind_draws(config, cells, {0: families[0]}, lengths, 0))
+
+
+def test_short_sequence_draw_preserves_shuffled_prefix_across_family_orders():
+    cell = dict(name="short", mode="sequence_random", budget=16_384)
+    lengths = np.full(2048, 16)
+    families = {0: np.arange(1024), 1: np.arange(1024, 2048)}
+    _, ids = next(stage.blind_draws(dict(seed=41), [cell], families, lengths, 2))
+    _, reordered = next(stage.blind_draws(dict(seed=41), [cell], dict(reversed(families.items())), lengths, 2))
+    np.testing.assert_array_equal(ids, reordered)
+    order = np.random.default_rng([41, 2, 59]).permutation(len(lengths))
+    np.testing.assert_array_equal(ids[:512], order[:512])
+    assert lengths[ids].sum() == cell["budget"]
+
+
 def test_seeded_grid_preserves_geometry_and_nested_depth():
     cfg = load_config()
     cfg["grid"].update(depth_widths=[2], depth={"coarse_anchor": [1, 4, 16], "fine_fill": [2, 3]},
@@ -238,10 +309,9 @@ def test_pruning_preserves_parent_membership_and_resume():
 
 def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
     from src.infosd.capacity_scaling.data import load_dataset_bundle
-    from src.infosd.capacity_scaling.study import MMSEQS_CONFIG
 
     config = load_config(MMSEQS_CONFIG)
-    config.pop("blind")
+    config["blind"] = dict(D_cal=450, multipliers=[8])
     config.pop("chunk_source")
     for shield in ("strict_30", "homolog_50", "foldseek_shield"):
         config.pop(shield)
@@ -278,6 +348,21 @@ def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
     inventory = stage.stage(config)
     root = tmp_path / "staged"
     assert inventory["unstageable_cells"] == {"mmseqs_natural_M8_n8": {"available_families": 0, "required": 8}}
+    # Adding a sequence draw to an already published grid must leave all ready cells alone.
+    inventory["unstageable_cells"]["mmseqs_natural_M64_n1024"] = {"available_families": 0, "required": 64}
+    stage.write_json(root / stage.INDEX, inventory)
+    config["blind"]["sequence_random_budgets"] = [4000]
+    publish = stage.publish_cell
+    published = []
+
+    def record_publication(config, cell, seed, inventory, d):
+        published.append((cell.get("mode"), seed, d))
+        publish(config, cell, seed, inventory, d)
+
+    monkeypatch.setattr(stage, "publish_cell", record_publication)
+    inventory = stage.stage(config)
+    assert published == [("sequence_random", i, 4000) for i in range(3)]
+    assert set(inventory["unstageable_cells"]) == {"mmseqs_natural_M8_n8"}
     for name, sizes in inventory.items():
         if name == "unstageable_cells":
             continue
@@ -285,6 +370,8 @@ def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
         seen = []
         for seed in range(3):
             folder = root / f"seed_{seed}" / name
+            assert all((folder / f"holdout_F_set{i}.npz").samefile(folder.parent / f"holdout_F_set{i}.npz")
+                       for i in range(3))
             bundle = load_dataset_bundle(folder / "train.npz",
                                          [folder / f"holdout_H_set{i}.npz" for i in range(3)],
                                          [folder / f"holdout_F_set{i}.npz" for i in range(3)],

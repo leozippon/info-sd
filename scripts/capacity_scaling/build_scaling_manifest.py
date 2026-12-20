@@ -107,8 +107,8 @@ def ladder_receipts(root, config, cell, indices, rungs, measured, *, partial=Fal
 
 def saturation_cutoffs(config, cells, inventory, receipts, spine):
     """Cut depth-only schedules after two consecutive completed anchor depths agree."""
-    # Keep all synthetic replicates and the CATH upper spine, even past a flat depth slice.
-    if "alphas" in config or "early_spine" in config:
+    # All three studies require complete schedules, even past a flat depth slice.
+    if "alphas" in config or "early_spine" in config or config.get("benchmark") == "mmseqs_natural":
         return {}
     cutoffs = {}
     previous = {}
@@ -233,7 +233,7 @@ def build_moe_sweep_manifest(config, *, receipts=None, slots_per_gpu=3, inventor
 
 
 def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_gpu=3, inventory=None,
-                   names=None):
+                   names=None, defer_unstaged=False):
     if stage == MOE_SWEEP:
         if wave is not None or names:
             raise ValueError("The expert sweep runs on its configured anchor cells")
@@ -253,7 +253,7 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
     cutoffs = saturation_cutoffs(
         config, [c for c in cells if "depth" in c and c["name"] not in unstageable], inventory, root, spine
     )
-    tasks, skipped, waiting = [], [], []
+    tasks, skipped, waiting, pending = [], [], [], []
     excluded = {}
     for cell in sorted(cells, key=lambda c: min(WAVES.index(w) for w in c["waves"])):
         name = cell["name"]
@@ -266,13 +266,18 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
             if wave != "ignition_gate" and not cell["breadth"]:
                 skipped.append(name)
                 continue
-        if name not in inventory:
-            raise ValueError(f"Stage {name} before building its manifest")
-        measured = inventory[name]
-        expected = [i for i in range(seed_count(cell, max(measured.values()), turning=True)) if i in seeds]
-        if not set(map(str, expected)) <= measured.keys() or any(d < 1 for d in measured.values()):
+        measured = inventory.get(name, {})
+        d = max(measured.values(), default=0)
+        expected = {str(i) for i in range(seed_count(cell, d, turning=True)) if i in seeds}
+        if any(value < 1 for value in measured.values()):
+            raise ValueError(f"Invalid staged residue count for {name}")
+        if not expected <= measured.keys():
+            if defer_unstaged:
+                pending.append(name)
+                continue
+            if not measured:
+                raise ValueError(f"Stage {name} before building its manifest")
             raise ValueError(f"Incomplete paired data inventory for {name}")
-        d = max(measured.values())
         if stage == "refine":
             if wave == "ignition_gate":
                 raise ValueError("Refine the full ladder after the ignition gate")
@@ -295,7 +300,8 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
     elif edge := {c["name"] for c in cells if completes_right_edge(c)}:
         tasks.sort(key=lambda task: 2 - (task["dataset"] in edge) - (task["rung"] in TOP_RUNGS))
     return dict(benchmark=config["benchmark"], wave=wave or "all", stage=stage,
-                tasks=tasks, saturated_depth_cells=skipped, unrefined_cells=waiting, unstageable_cells=excluded)
+                tasks=tasks, saturated_depth_cells=skipped, unrefined_cells=waiting, unstageable_cells=excluded,
+                pending_staging=sorted(pending))
 
 
 def interleave(*groups):
@@ -333,8 +339,6 @@ def joint_waves(config, base, refined, options):
         else:
             late.append(task)
     early.sort(key=lambda task: task["role"] != "blind")
-    if MOE_SWEEP in config:
-        early.extend(build_moe_sweep_manifest(config, **options)["tasks"])
     return refined, ignition + early, late, []
 
 
@@ -355,6 +359,8 @@ def build_joint_manifest(
             if inventory_root is not None else staged_cells(config)
         )
         options = dict(receipts=receipts / benchmark, slots_per_gpu=slots_per_gpu, inventory=inventory)
+        # MMseqs2 publishes each new cell one seed at a time during grid expansion.
+        options["defer_unstaged"] = benchmark == "mmseqs_natural"
         base = build_manifest(config, **options)
         refined = build_manifest(config, stage="refine", **options) if stage == "refine" else {"tasks": []}
         waves.append(joint_waves(config, base["tasks"], refined["tasks"], options))
@@ -362,6 +368,7 @@ def build_joint_manifest(
             "saturated_depth_cells": base["saturated_depth_cells"],
             "unrefined_cells": refined.get("unrefined_cells", []),
             "unstageable_cells": base["unstageable_cells"],
+            "pending_staging": base["pending_staging"],
         }
     tasks = list(chain.from_iterable(interleave(*wave) for wave in zip(*waves, strict=True)))
     return dict(benchmark="joint", wave="all", stage=stage, studies=milestones, tasks=tasks)
@@ -384,7 +391,7 @@ def main():
     args = parser.parse_args()
     if args.joint:
         if args.wave or args.cells or args.data_root or args.stage == MOE_SWEEP:
-            parser.error("--joint uses each study's configured data root and all configured waves and sweeps")
+            parser.error("--joint uses each study's configured data root and Dense waves only")
         root = args.output_root or Path("results/capacity_scaling")
         manifest = build_joint_manifest(
             output_root=root, checkpoint_root=args.checkpoint_root or Path("checkpoints/capacity_scaling"),

@@ -4,6 +4,7 @@ import os
 
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from matplotlib.text import Text
 import numpy as np
 import pytest
 
@@ -46,6 +47,14 @@ def test_canonical_loading_and_receipt_refresh(tmp_path, monkeypatch):
     assert plot.load_study(plot.SYNTHETIC, synthetic_root=root)[2]["n_receipts"] == 0
     os.utime(receipt, ns=(stamp + 1, stamp + 1))
     assert plot.load_study(plot.SYNTHETIC, synthetic_root=root)[2]["n_receipts"] == 1
+    assert study.read_sealed_json(path)["n_receipts"] == 0
+    # A summary written before the constant baseline cannot supply normalized scores.
+    for group in refreshed["fits"].values():
+        del group["continuous"]["constant_p_star"]
+    write_json_with_sha256(path, dict(refreshed, n_receipts=0))
+    os.utime(receipt, ns=(stamp - 1, stamp - 1))
+    updated = plot.load_study(plot.SYNTHETIC, synthetic_root=root)[2]
+    assert all("constant_p_star" in g["continuous"] for g in updated["fits"].values())
     assert study.read_sealed_json(path)["n_receipts"] == 0
 
 
@@ -116,7 +125,7 @@ def test_boundary_fits_preserve_measurements_and_positive_log_axis():
     canvas = FigureCanvasAgg(fig)
     ax = fig.subplots()
     original = ax.get_position()
-    plot.plot_collapse(ax, items, surface)
+    plot.plot_collapse(ax, items, dict(clustered_hill=surface))
     canvas.draw()
     assert ax.get_xscale() == "log" and ax.get_xlim() == (1.0, 2500.0)
     assert tuple(ax.get_xticks()) == (1, 10, 100, 1000)
@@ -149,7 +158,7 @@ def test_boundary_fits_preserve_measurements_and_positive_log_axis():
     fig = Figure(figsize=(1.8, 2))
     canvas = FigureCanvasAgg(fig)
     ax = fig.subplots()
-    plot.plot_collapse(ax, items[:1], surface)
+    plot.plot_collapse(ax, items[:1], dict(clustered_hill=surface))
     assert ax.get_xlim() == (1.0, 2500.0)
     strip_label = ax.child_axes[0].xaxis.label
     assert strip_label.get_text() == r"$n{=}1$"
@@ -165,7 +174,7 @@ def test_boundary_fits_preserve_measurements_and_positive_log_axis():
         assert {line.get_marker() for line in ax.lines} >= {"o", "^", "v"}
         assert len(ax.collections) == 3 and any(len(line.get_xdata()) > 2 for line in ax.lines)
     ax = Figure().subplots()
-    plot.plot_collapse(ax, items, dict(status=pinned))
+    plot.plot_collapse(ax, items, dict(clustered_hill=dict(status=pinned)))
     assert "unscaled" in ax.get_xlabel() and len(ax.collections) == 3
 
 
@@ -173,7 +182,7 @@ def test_unidentified_collapse_shows_raw_counts_without_extrapolating():
     items = [dict(status="ok", n=8, cluster_counts={"8": 32}, P_sat=1e6, ci_lo=None, ci_hi=None)]
     surface = dict(status="refused_unidentified", collapse=dict(params=dict(K_global_over_c=1e10, A_over_c=1e10)))
     ax, note = Figure().subplots(1, 2)
-    plot.plot_collapse(ax, items, surface, note)
+    plot.plot_collapse(ax, items, dict(clustered_hill=surface), note)
     assert "unscaled" in ax.get_xlabel() and ax.get_ylim() == plot.scale_limits(items)
     assert any(t.get_text() == "Unidentified" for t in ax.texts)
     assert not note.axison and not ax.child_axes
@@ -202,6 +211,60 @@ def test_blind_panel_uses_calibrated_scale_and_width_and_marks_bounds():
                     P_star_log10_error=None, regret_status="unresolved_plateau")
     scores = plot.blind_scores(censored)
     assert "Right-censored" in scores and r"\geq 0.015" in scores and r"\ln r" not in scores
+
+
+def test_natural_matrix_and_two_blind_rows_have_separate_labels():
+    config = study.load_config(study.MMSEQS_CONFIG)
+    cells = list(study.study_cells(config))
+    rungs = [dict(rung=rung, n_seeds=2, P_total=p, L_H_cal=y, SE_3=0.003, L_F_cal=4.15)
+             for rung, p, y in zip(LADDER_RUNGS, np.geomspace(56256, 4.36e8, 16), np.linspace(4.1, 3.7, 16), strict=True)]
+    items = [dict(cell, dataset=cell["name"], D=32000000, rungs=rungs, status="ok", P_sat=5e6, ci_lo=None,
+                  cluster_counts={str(cell.get("n", 16)): cell.get("M", 32)}) for cell in cells]
+    items[0].update(status="saturated_below_grid", P_sat_upper_bound=56256)
+    items[1].update(status="refused_no_signal")
+    inventory = {study.UNSTAGEABLE: {items.pop(2)["dataset"]: "Insufficient clusters"}}
+    metrics = dict(mean_abs_P_star_log_error=0.231, mean_shape_r2=0.872, blind_r2_norm=0.912,
+                   mean_regret_bits_per_res=0.015, censored_consistent_fraction=0.75)
+    params = dict(K_global_over_c=1e4, A_over_c=4e4, alpha=1, n_50=8, k=2, w=0.4)
+    surfaces = {
+        form: dict(metrics=metrics, collapse=dict(status="ok", params=params, r2_log_p_star=score, r2_norm=0.812))
+        for form, score in zip(plot.SURFACE_STYLES, (0.592, 0.133, -0.401), strict=True)
+    }
+    predictions = [
+        dict(dataset=c["name"], form=form, P_min=56256, w=0.5, L_0=4.1, L_inf=3.7, P_star_pred=1e7,
+             P_star_emp=5e6, P_star_log_error=np.log(2), P_star_log10_error=np.log10(2), shape_r2=0.9,
+             shape_rmse=0.1, regret_bits_per_res=0.015, regret_status="ok")
+        for c in cells if c["role"] == "blind" for form in surfaces
+    ]
+    summary = dict(saturation=items, n_receipts=1, fits={"continuous": surfaces}, blind_predictions=predictions)
+    with plot.rc_context(plot.STYLE):
+        fig = plot.build_figure(config, inventory, summary, plot.STUDIES[-1][2])
+        canvas = FigureCanvasAgg(fig)
+        canvas.draw()
+    matrix = [a for a in fig.axes if a.get_xlim() == plot.GRID_X]
+    assert len(matrix) == 81
+    assert sum(a.get_xscale() == a.get_yscale() == "log" for a in fig.axes) == 9 + 2 + 1
+    assert matrix[0].get_facecolor() == matrix[9].get_facecolor() == matrix[18].get_facecolor()
+    assert matrix[0].get_facecolor() != matrix[1].get_facecolor()
+    for ax in (matrix[0], matrix[9]):
+        assert all(line.get_alpha() < 0.5 for line in ax.lines)
+    cards = [a for a in fig.axes if a.get_xlim() == plot.BLIND_X]
+    assert len(cards) == 11 and all(set(surfaces) <= {line.get_label() for line in a.lines} for a in cards)
+    assert [a.get_title(loc="left") for a in cards[-3:]] == ["seq 16M", "seq 32M", "seq 64M"]
+    assert cards[0].get_position().y0 == cards[4].get_position().y0 > cards[5].get_position().y0
+
+    # Include panel titles, score tables, per-card annotations and shared figure labels.
+    labels = list(fig.texts)
+    for ax in [*fig.axes, *(child for axis in fig.axes for child in axis.child_axes)]:
+        labels.extend(t for t in ax.get_children() if isinstance(t, Text))
+        if ax.axison:
+            labels.extend([ax.xaxis.label, ax.yaxis.label])
+    boxes = [(t.get_text(), t.get_window_extent(canvas.get_renderer())) for t in labels if t.get_text()]
+    assert {"0.592", "0.133", "-0.401", "0.812", "0.231", "75%", "0.872", "0.912", "0.0150"} <= {
+        text for text, _ in boxes
+    }
+    for i, (name, box) in enumerate(boxes):
+        assert not [other for other, extent in boxes[:i] if box.overlaps(extent)], name
 
 
 def test_atomic_figure_export(tmp_path, monkeypatch):
