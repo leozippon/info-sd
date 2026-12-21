@@ -119,6 +119,29 @@ def test_subgrid_saturation_requires_a_small_drop(knee, drop):
         assert fit["status"] == "refused_unidentified" and fit["P_sat_upper_bound"] is None
 
 
+def test_shallow_interior_knee_after_a_sharp_first_step_and_before_rebound():
+    p = np.geomspace(5e4, 2e8, 16)
+    losses = law.saturation_curve(p, P_min=p[0], P_star=1.1e6, w=0.35, L_0=4.013, L_inf=4)
+    losses[0] += 0.028
+    losses[-4:] += 0.007
+    rows = [dict(P_total=t, L_H_cal=y, SE_3=0.001) for t, y in zip(p, losses)]
+    fit = law.estimate_saturation_scale(rows, bootstrap_draws=40)
+    assert fit["status"] == "ok"
+    assert fit["P_sat"] == pytest.approx(1.1e6, rel=0.05)
+    assert fit["first_rung_excess"] == pytest.approx(0.028, abs=1e-4)
+    assert fit["predictions"][0] == pytest.approx(fit["L_0"] + fit["first_rung_excess"])
+    assert fit["ci_lo"] > p[0] and fit["ci_hi"] < p[-1]
+
+
+def test_precise_subgrid_tail_can_still_drop_significantly_after_the_second_rung():
+    p = np.geomspace(5e4, 2e8, 16)
+    losses = law.saturation_curve(p, P_min=p[0], P_star=2e4, w=0.4, L_0=3.98, L_inf=3.9)
+    rows = [dict(P_total=t, L_H_cal=y, SE_3=0.001) for t, y in zip(p, losses)]
+    assert losses[1] - losses[-1] > 2.5 * math.hypot(0.001, 0.001)
+    fit = law.estimate_saturation_scale(rows, bootstrap_draws=0)
+    assert fit["status"] == "saturated_below_grid" and fit["P_sat_upper_bound"] == p[0]
+
+
 def test_drift_cannot_absorb_the_whole_drop_at_the_lower_bound():
     x = np.log(np.geomspace(5e4, 4e8, 16))
     excess = np.maximum(x - math.log(8e4), 0)

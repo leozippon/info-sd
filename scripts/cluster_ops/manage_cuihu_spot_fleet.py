@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter
 from contextlib import suppress
 from datetime import datetime
 import fcntl
@@ -39,10 +39,11 @@ ACTIVE = {10000, 10001, 10002, 10003, 10012}
 PENDING = {10000, 10001, 10002}
 STOPPING = {10004, 10006, 10013}
 QUEUED, UNSCHEDULABLE = 10001, 10008
-QUEUE_TIMEOUT = 180
-BACKOFF = 2400
-MAX_LAUNCHES_PER_TICK = 16
-MAX_PENDING_JOBS = 16
+CLI_CALL_PACING_SECONDS = 1.8
+QUEUE_TIMEOUT = 900
+BACKOFF = 3600
+MAX_LAUNCHES_PER_TICK = 2
+MAX_PENDING_JOBS = 3
 FLEET_PREFIX = "infosd-scaling-"
 RETRYABLE = (subprocess.SubprocessError, OSError, json.JSONDecodeError, ValueError, KeyError)
 LOG = logging.getLogger(__name__)
@@ -57,9 +58,10 @@ def checked_environment(environment):
 
 
 class Cuihu:
-    def __init__(self, compute, *, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, compute, *, clock=time.monotonic, sleep=time.sleep, pacing=CLI_CALL_PACING_SECONDS):
         self.command = [str(compute), "cuihu"]
         self.clock, self.sleep = clock, sleep
+        self.pacing = pacing
         self.next_request = 0.0
 
     def request(self, *args):
@@ -69,7 +71,7 @@ class Cuihu:
         try:
             return self.invoke(*args)
         finally:
-            self.next_request = self.clock() + 0.5
+            self.next_request = self.clock() + self.pacing
 
     def invoke(self, *args):
         result = subprocess.run([*self.command, *args], check=True, capture_output=True, text=True, timeout=120)
@@ -127,28 +129,28 @@ class Cuihu:
         staged = shlex.quote(str(temporary))
         staged_seal = shlex.quote(seal)
         checksum = shlex.quote(f"{digest}  {remote.name}")
-        self.invoke("ssh", "mkdir", "-p", "--", str(remote.parent))
+        self.request("ssh", "mkdir", "-p", "--", str(remote.parent))
         try:
-            self.invoke("rsync", "--protect-args", str(local), f"cuihu-aicoder:{temporary}")
+            self.request("rsync", "--protect-args", str(local), f"cuihu-aicoder:{temporary}")
             command = (
                 f"test \"$(sha256sum -- {staged} | cut -d ' ' -f 1)\" = {digest}"
                 f" && printf '%s\\n' {checksum} > {staged_seal}"
                 f" && mv -f -- {staged_seal} {target}.sha256 && mv -f -- {staged} {target}"
             )
-            self.invoke("ssh", "sh", "-c", command)
+            self.request("ssh", "sh", "-c", command)
         except RETRYABLE:
             with suppress(subprocess.SubprocessError, OSError):
-                self.invoke("ssh", "rm", "-f", "--", str(temporary), seal)
+                self.request("ssh", "rm", "-f", "--", str(temporary), seal)
             raise
 
     def sync_receipts(self, remote, local):
         local.mkdir(parents=True, exist_ok=True)
-        self.invoke("ssh", "mkdir", "-p", "--", str(remote))
+        self.request("ssh", "mkdir", "-p", "--", str(remote))
         study_includes = [f"--include=/{benchmark}/" for benchmark in JOINT_STUDIES]
-        self.invoke("rsync", "--exclude=manifests/", "--exclude=logs/", "--exclude=summary.json*",
-                    "--exclude=staged_datasets.json", *study_includes, "--exclude=/*",
-                    "--include=*/", "--include=*.json", "--include=*.sha256", "--exclude=*", "--prune-empty-dirs",
-                    f"cuihu-aicoder:{remote}/", f"{local}/")
+        self.request("rsync", "--exclude=manifests/", "--exclude=logs/", "--exclude=summary.json*",
+                     "--exclude=staged_datasets.json", *study_includes, "--exclude=/*",
+                     "--include=*/", "--include=*.json", "--include=*.sha256", "--exclude=*", "--prune-empty-dirs",
+                     f"cuihu-aicoder:{remote}/", f"{local}/")
 
 
 def status_age(job, now):
@@ -174,10 +176,10 @@ def worker_size(job):
 
 
 def fleet_capacity(jobs, now, blocked_until=None):
-    """Remember two stalls per size until the latest stall's backoff expires."""
+    """Block a worker size on the first stall and keep the latest expiry."""
     if blocked_until is None:
         blocked_until = {}
-    stalled, active = defaultdict(list), []
+    active = []
     for job in jobs:
         status = job["status"]
         if status not in ACTIVE and status != UNSCHEDULABLE:
@@ -186,15 +188,13 @@ def fleet_capacity(jobs, now, blocked_until=None):
         if status == UNSCHEDULABLE:
             # Re-reading a terminal job must never renew the block.
             expiry = now - status_age(job, now) + BACKOFF
-            if expiry > now:
-                stalled[count].append(expiry)
         elif status == QUEUED and status_age(job, now) > QUEUE_TIMEOUT:
-            stalled[count].append(now + BACKOFF)
+            expiry = now + BACKOFF
         else:
             active.append(count)
-    for count, expiries in stalled.items():
-        if len(expiries) >= 2:
-            blocked_until[count] = max(blocked_until.get(count, 0), max(expiries))
+            continue
+        if expiry > now:
+            blocked_until[count] = max(blocked_until.get(count, 0), expiry)
     return active, {size for size, until in blocked_until.items() if until > now}
 
 
@@ -249,8 +249,9 @@ def reconcile(client, tasks, prefix, args, stopped, blocked_until=None):
         if not valid_receipt(args.local_receipts / relative):
             pending.append(task)
     jobs = list(client.jobs(FLEET_PREFIX))
-    owned = [job for job in jobs if job.get("resource_type") == 1 and (job.get("job_name") or "").startswith(prefix)]
     if not pending:
+        owned = [job for job in jobs
+                 if job.get("resource_type") == 1 and (job.get("job_name") or "").startswith(prefix)]
         active = [job for job in owned if job["status"] in ACTIVE]
         for job in active:
             client.stop(job)
@@ -258,12 +259,9 @@ def reconcile(client, tasks, prefix, args, stopped, blocked_until=None):
     pending = [task for task in pending if is_priority_task(task)] or pending
     now = time.time()
     active, blocked = fleet_capacity(jobs, now, blocked_until)
+    # A queued job can start between listing and an unconditional stop.
+    # Keep timed-out jobs in the pending budget until they leave the queue.
     in_flight = sum(job["status"] in PENDING for job in jobs)
-    for job in owned:
-        if (job["status"] == QUEUED and worker_size(job) in blocked
-                and status_age(job, now) > QUEUE_TIMEOUT):
-            client.stop(job)
-            in_flight -= 1
     launches = scale_plan(pending, active, blocked, args.slots_per_gpu)
     budget = min(MAX_LAUNCHES_PER_TICK, max(0, MAX_PENDING_JOBS - in_flight))
     launches = launches[:budget]
@@ -417,11 +415,15 @@ def main():
     parser.add_argument("--job-prefix", default=f"{FLEET_PREFIX}joint-", help="Stable prefix for jobs this daemon manages")
     parser.add_argument("--compute", type=Path, default=Path.home() / "compute/bin/compute")
     parser.add_argument("--slots-per-gpu", type=int, default=3)
-    parser.add_argument("--interval", type=float, default=30)
+    parser.add_argument("--interval", type=float, default=720)
+    parser.add_argument("--cli-pacing", type=float, default=CLI_CALL_PACING_SECONDS,
+                        help="Seconds to wait between Cuihu CLI calls")
     parser.add_argument("--log", type=Path, default=Path("/tmp/infosd_cuihu_fleet.log"))
     args = parser.parse_args()
     if args.interval <= 0 or args.slots_per_gpu < 1:
         parser.error("Interval and GPU slots must be positive")
+    if not 0 <= args.cli_pacing < float("inf"):
+        parser.error("--cli-pacing must be finite and non-negative")
     if not re.fullmatch(r"infosd-scaling-[a-z0-9-]*-", args.job_prefix):
         parser.error("--job-prefix must start with infosd-scaling- and end with a dash")
     args.inventory_root = args.inventory_root or args.local_receipts
@@ -442,7 +444,7 @@ def main():
     signal.signal(signal.SIGINT, stop)
     with Path(f"{args.log}.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run_fleet(Cuihu(args.compute), args, stopped)
+        run_fleet(Cuihu(args.compute, pacing=args.cli_pacing), args, stopped)
     if received is not None:
         LOG.info("Stopped after %s", received)
 

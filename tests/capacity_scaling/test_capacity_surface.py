@@ -221,7 +221,7 @@ def test_balanced_profile_and_normalized_scores_ignore_unresolved_amplitudes():
         losses = np.array([r["L_H_cal"] for r in rows])
         losses[-1] = losses.min()  # Suppress the final rebound before fitting and scoring.
         sigma = np.hypot([r["SE"] for r in rows], 0.001)
-        weights = 1 / (sigma**2 + (0.05 * (losses[0] - losses.min()))**2)
+        weights = 1 / (sigma**2 + (0.05 * max(0.30, losses[0] - losses.min()))**2)
         phi = law.saturation_curve([r["P_total"] for r in rows], P_min=P_MIN, L_0=1, L_inf=0, **fit["params"])
         floor, top = fit["L_inf"][name], fit["L_0"][name]
         residual = losses - floor - (top - floor) * phi
@@ -275,6 +275,10 @@ def test_underresolved_transitions_do_not_force_step_functions():
     fit = law.fit_continuous_capacity_surface(cells)["collapse"]
     assert fit["status"] == "ok" and fit["r2"] > 0.999
     assert fit["params"]["k"] < law.HILL_EXPONENT_MAX and fit["params"]["w"] > 0.1
+    # Replicating the depth grid must not dilute its resolution penalty.
+    repeats = [dict(cell, dataset=f"{cell['dataset']}_{i}") for i in range(4) for cell in cells]
+    repeated = law.fit_continuous_capacity_surface(repeats)["collapse"]
+    assert repeated["params"]["k"] == pytest.approx(fit["params"]["k"], rel=0.05)
 
 
 def test_partial_grid_cannot_identify_hill_shape_from_replicates():
@@ -431,6 +435,29 @@ def test_demand_surface_recovers_capacity_exponent_excluding_unfinished_cells():
         law.fit_demand_capacity_surface([dict(cells[0], role="blind"), *cells[1:]])
     with pytest.raises(ValueError, match="saturation"):
         law.fit_demand_capacity_surface([dict(cells[0], saturation_true=1.5), *cells[1:]])
+
+
+def test_demand_guard_distinguishes_pre_ignition_from_low_demand_and_censoring():
+    cells = _demand_cells(1.0)
+    shallow = [dict(P_total=p, SE=0.002, L_H_cal=canonical_loss(p, 1e5, 0.4, 4.2, 3.9, 5.6e4))
+               for p in np.geomspace(5.6e4, 4.36e8, 12)]
+    stalled = dict(dataset="stalled", K_cluster_true_bits=2e5, saturation_true=0.9, rungs=shallow)
+    controls = [
+        dict(stalled, dataset="singleton", n=1),
+        dict(stalled, dataset="baseline", K_cluster_true_bits=0),
+        dict(stalled, dataset="low_demand", saturation_true=0.1),
+        dict(stalled, dataset="censored", status="refused_unsaturated",
+             rungs=[dict(row, L_H_cal=4.2 - 0.02 * j) for j, row in enumerate(shallow)]),
+    ]
+    controls.append(dict(controls[-1], dataset="falling", status=None))
+    result = law.compare_demand_capacity_surfaces([*cells, stalled, *controls])
+    for fit in (result["free"], result["linear"]):
+        assert fit["excluded_pre_ignition"] == ["stalled"]
+        assert "stalled" not in fit["datasets"]
+        assert all(item["dataset"] in fit["datasets"] for item in controls)
+    shallow[0]["SE"] = -1
+    with pytest.raises(ValueError, match="Invalid surface measurements"):
+        law.fit_demand_capacity_surface([*cells, stalled])
 
 
 def test_linear_demand_surface_is_accepted_when_capacity_scales_linearly():

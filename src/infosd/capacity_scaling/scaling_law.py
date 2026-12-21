@@ -16,6 +16,7 @@ ALPHA_BOUNDS = (0.02, 1.0)
 BETA_BOUNDS = (0.02, 1.0)
 MIN_GLOBAL_SCALE = 1e3
 MIN_SIGNAL = 0.03
+DROP_FLOOR = 0.30  # bits/res
 
 
 def aggregate_multiseed_rungs(rung_records):
@@ -100,7 +101,7 @@ def _pinned(fit, bounds, indices=None, *, exponent_index=None):
     return bool(np.any(mask if indices is None else mask[list(indices)]))
 
 
-def _suppress_overcapacity_rebound(y, sigma):
+def _suppress_overcapacity_rebound(y, sigma, *, min_rebound=0.008):
     """Keep significant post-minimum rebounds from lifting the attainable loss."""
     y_env, sigma_env = y.copy(), sigma.copy()
     # A later improvement must not reinstate an earlier significant rebound.
@@ -108,7 +109,7 @@ def _suppress_overcapacity_rebound(y, sigma):
     for j in range(1, len(y)):
         if y[j] < y[best]:
             best = j
-        elif y[j] - y[best] > max(2.0 * math.hypot(sigma[best], sigma[j]), 0.008):
+        elif y[j] - y[best] > max(2.0 * math.hypot(sigma[best], sigma[j]), min_rebound):
             y_env[j] = y[best]
             sigma_env[j] = max(sigma[j], sigma[best])
     return y_env, sigma_env
@@ -126,10 +127,14 @@ def _pav(y, weights):
 
 
 def _curve(x, params, excess=None):
-    """Eq. (9) on a ladder anchored at its first rung, optionally with post-parity drift."""
+    """Eq. (9) with optional post-parity drift or a first-rung excess, never both."""
     level, top, center, w = params[:4]
     loss = level + (top - level) * _phi(x, math.exp(center), w, x[0])
-    return loss if excess is None else loss - params[4] * excess
+    if excess is not None:
+        loss -= params[4] * excess
+    elif len(params) == 5:
+        loss[0] += params[4]
+    return loss
 
 
 def _linear_slope(params, x_min):
@@ -162,7 +167,7 @@ def _tail_gate(x, y, weights, parity=None):
     gain = H_0 - iso
     if gain[-1] < MIN_SIGNAL - 1e-12:
         return "refused_no_signal"
-    if gain[-1] - gain[0] < 0.02 and y[0] - y.min() < 0.10:
+    if gain[-1] - gain[0] < 0.02 and y[0] - y.min() < MIN_SIGNAL:
         return "saturated_below_grid"
     span = np.flatnonzero(x[-1] - x >= math.log(2) - 1e-12)
     if not len(span):
@@ -185,7 +190,19 @@ def _tail_gate(x, y, weights, parity=None):
             return "check_drift"
 
 
-def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None):
+def _resolved_interior_drop(x, y, sigma):
+    """Distinguish a sharp first step followed by further learning from a soft-hinge tail."""
+    i = np.argmin(y)
+    total, remaining = y[0] - y[i], y[1] - y[i]
+    if total < MIN_SIGNAL or remaining <= 2.5 * math.hypot(sigma[1], sigma[i]):
+        return False
+    # A sub-grid soft hinge decays at least as fast as the exponential
+    # extrapolated from its first two observations in log P.
+    tail = total * (remaining / total) ** ((x[2:i] - x[0]) / (x[1] - x[0]))
+    return np.any(y[2:i] - y[i] > tail + sigma[2:i])
+
+
+def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None, first_step=False):
     """Fit Eq. (9) with ordered endpoints and a grid-resolved transition."""
     if np.ptp(y_env) > H_0:
         return "refused_bound_pinned", None
@@ -199,7 +216,7 @@ def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None):
     broad = max(math.log(10) / 4, math.sqrt(2) * floor)
     lower = [0, 0, x[0], 0]
     upper = [H_0, 1, x[-1] + 3, np.inf]
-    if excess is not None:
+    if excess is not None or first_step:
         lower.append(0)
         upper.append(np.inf)
     bounds = lower, upper
@@ -229,6 +246,8 @@ def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None):
         jac[:-2, 3] = (u[0] * slope[0] * phi - u * slope) * width / w
         if excess is not None:
             jac[:-2, 4] = -excess
+        elif first_step:
+            jac[0, 4] = 1
         jac[:-2] /= sigma[:, None]
         if width < floor:
             jac[-2, 3] = -2 * floor**2 / width**3
@@ -251,7 +270,7 @@ def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None):
         for center in np.quantile(x, [0.1, 0.3, 0.6, 0.85]):
             level = y_env.min() if excess is None else np.interp(center, x, y_env)
             start = [level, y_env[0], center, broad]
-            if excess is not None:
+            if excess is not None or first_step:
                 start.append(0.01)
             starts.append(start)
         fits = (solve(start) for start in starts)
@@ -262,9 +281,12 @@ def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None):
     level, top, center, _ = params[:4]
     if excess is not None and (params[4] >= _linear_slope(params, x[0]) or center >= x[-2]):
         return "refused_unsaturated", None
-    if center <= x[0] + 1e-5 or top - level < 0.02:
-        if y_env[0] - y_env.min() >= 0.10:
+    if center <= x[0] + 1e-5 or (not first_step and top - level < 0.02):
+        if first_step or y_env[0] - y_env.min() >= 0.10:
             return "refused_unidentified", None
+        if excess is None and _resolved_interior_drop(x, y_env, sigma_env):
+            # A free first-rung excess leaves the knee to the remaining rungs.
+            return _fit_curve(x, y_env, sigma_env, first_step=True)
         return "saturated_below_grid", None
     if center >= upper[2] - 1e-5:
         return "refused_unsaturated", None
@@ -344,7 +366,9 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
     if not np.all(np.isfinite(y_raw + se)) or np.any(se < 0):
         raise ValueError("Invalid rung measurements")
     sigma = np.hypot(se, 0.001)
-    y_env, sigma_env = _suppress_overcapacity_rebound(y_raw, sigma)
+    # A fixed 0.008 threshold can hide most of a shallow ladder's interior gain.
+    min_rebound = min(0.008, 0.1 * (y_raw[0] - y_raw.min()))
+    y_env, sigma_env = _suppress_overcapacity_rebound(y_raw, sigma, min_rebound=min_rebound)
     weights_env = 1.0 / sigma_env**2
     iso = _pav(y_env, weights_env)
     parity = math.log(np.median([r["D"] for r in rows])) if all(r.get("D") for r in rows) else None
@@ -377,7 +401,10 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         return dict(result, status=status)
     level, top_loss, center, w = params[:4].tolist()
     fitted = _curve(x, params, excess)
-    if excess is not None:
+    first_step = excess is None and len(params) == 5
+    if first_step:
+        result["first_rung_excess"] = float(params[4])
+    elif excess is not None:
         result["overcapacity_drift"] = float(params[4])
     if bootstrap_draws:
         rng = np.random.default_rng(seed)
@@ -385,13 +412,13 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         above_ladder = 0
         for _ in range(bootstrap_draws):
             sample = fitted + (y_env - fitted) * rng.choice([-1.0, 1.0], len(x))
-            sample, draw_sigma = _suppress_overcapacity_rebound(sample, sigma_env)
+            sample, draw_sigma = _suppress_overcapacity_rebound(sample, sigma_env, min_rebound=min_rebound)
             if excess is None:
                 draw_gate = _tail_gate(x, sample, 1.0 / draw_sigma**2, parity)
                 if draw_gate and draw_gate != "check_drift":
                     above_ladder += int(draw_gate == "refused_unsaturated")
                     continue
-            status, draw = _fit_curve(x, sample, draw_sigma, initial=params, excess=excess)
+            status, draw = _fit_curve(x, sample, draw_sigma, initial=params, excess=excess, first_step=first_step)
             above_ladder += int(status == "refused_unsaturated")
             if status == "ok":
                 value = draw[2]
@@ -1117,10 +1144,11 @@ def _stack_ladders(eligible, variance=0.0):
     sizes = np.array([len(r[0]) for r in ladders])
     index = np.repeat(np.arange(len(ladders)), sizes)
     x, y, sigma = (np.concatenate(column) for column in list(zip(*ladders))[1:])
-    # A 5% shape allowance per ladder balances large and small drops. Use this
-    # same sigma for both the constrained endpoint solve and its outer residual.
-    drops = [max(env[0] - env.min(), 0.0) for _, _, env, _ in ladders]
-    sigma = np.hypot(sigma, 0.05 * np.repeat(drops, sizes))
+    # Use the same 5% shape allowance in the endpoint solve and outer residual.
+    # A common floor prevents flat ladders from dominating per bit of error.
+    drops = [env[0] - env.min() for _, _, env, _ in ladders]
+    effective_drops = np.maximum(drops, DROP_FLOOR)
+    sigma = np.hypot(sigma, 0.05 * np.repeat(effective_drops, sizes))
     # Give each cell the same total rung weight before accounting for noise.
     # Preserve the overall weight scale relative to the resolution penalties.
     sigma *= np.sqrt(sizes[index] / sizes.mean())
@@ -1218,12 +1246,14 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
 
         def objective(theta):
             residual, params, *_ = solve(theta)
-            # Both -d(soft hinge)/d ln P and s(n) are logistic. Penalize excess
-            # squared slope only when a single step can span the entire transition.
-            slopes = [width_floor / params["w"]]
+            # Both -d(soft hinge)/d ln P and s(n) are logistic. A slope ratio
+            # above one means a single grid step can span the entire transition.
+            penalties = [max(0, (width_floor / params["w"]) ** 2 - 1)]
             if form == "clustered_hill":
-                slopes.append(hill_floor * params["k"])
-            return np.concatenate((residual, np.maximum(np.square(slopes) - 1, 0)))
+                # Each ladder supplies one depth observation. Charge the squared
+                # excess Hill slope once per ladder, regardless of rung count.
+                penalties.append(math.sqrt(len(names)) * max(0, hill_floor * params["k"] - 1))
+            return np.concatenate((residual, penalties))
 
         starts = [initial]
         if warm:
@@ -1402,6 +1432,30 @@ def compare_capacity_surfaces(calibration, blind):
 DEMAND_SURFACE_SCALES = ("K_global_over_c", "c", "eta", "w")
 
 
+def _pre_ignition_mask(eligible, demand, saturation):
+    """Screen for a low plateau relative to the drop at analytical saturation."""
+    active = (demand > 0) & np.array([item.get("n") != 1 for item, _ in eligible], dtype=bool)
+    reference = active & (saturation >= 0.5)
+    if not reference.any():
+        return np.zeros(len(eligible), dtype=bool)
+    # Estimate a full-saturation drop from the upper quartile, so the plateau
+    # itself does not define ignition. Avoid dividing by small saturations.
+    drops = np.empty(len(eligible))
+    censored = np.zeros(len(eligible), dtype=bool)
+    for i, (item, rows) in enumerate(eligible):
+        _, x, env, sigma = _surface_rows(rows)
+        drops[i] = env[0] - env.min()
+        status = item.get("status")
+        if not status and len(rows) >= 3:
+            status = _tail_gate(x, env, sigma**-2)
+        censored[i] = status in ("refused_unsaturated", "refused_bootstrap_censored")
+    full_drop = np.quantile(drops[reference] / saturation[reference], 0.75)
+    threshold = 0.5 * full_drop * saturation
+    # Only call a twofold shortfall when the cutoff itself clears the common
+    # drop floor. On a still-falling full spine the drop is only a lower bound.
+    return active & ~censored & (threshold >= DROP_FLOOR) & (drops < threshold)
+
+
 def fit_demand_capacity_surface(dataset_records, *, linear=False):
     """Fit eligible rungs to the canonical saturation curve driven by analytical cluster demand.
 
@@ -1411,14 +1465,20 @@ def fit_demand_capacity_surface(dataset_records, *, linear=False):
     linear matched scale ``P* = (K_global + K_cluster_true) / c`` and ``linear=True`` fixes it. The collapse
     fit concentrates each cell's ``(L_0, L_inf)`` out by WLS. The joint fit predicts the floor from the
     cell's analytical saturation ``s = K_cluster_true / K_cluster_prior`` as ``L_inf = L_unsaturated - g_cluster s``
-    and keeps only ``L_0`` free. Full spines remain eligible even if the measured loss never flattens.
+    and keeps only ``L_0`` free. Both fits exclude pre-ignition plateaus before pooling seed
+    variance and keep full spines even if the measured loss never flattens.
     """
     eligible, datasets, names = _calibration_ladders(dataset_records)
     demand = np.array([item["K_cluster_true_bits"] for item in datasets], float)
     saturation = np.array([item["saturation_true"] for item in datasets], float)
     if np.any(~np.isfinite(demand) | (demand < 0)) or np.any(~np.isfinite(saturation) | (saturation < 0) | (saturation > 1)):
         raise ValueError("Expected nonnegative cluster demand and saturation in [0, 1]")
-    result = dict(linear=linear, datasets=names)
+    pre_ignition = _pre_ignition_mask(eligible, demand, saturation)
+    eligible = [pair for pair, skip in zip(eligible, pre_ignition) if not skip]
+    demand, saturation = demand[~pre_ignition], saturation[~pre_ignition]
+    excluded = [name for name, skip in zip(names, pre_ignition) if skip]
+    names = [item["dataset"] for item, _ in eligible]
+    result = dict(linear=linear, datasets=names, excluded_pre_ignition=excluded)
     if len(names) < 3:
         return dict(result, status="refused_insufficient_data")
     variance = _seed_variance(rows for _, rows in eligible)

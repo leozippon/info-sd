@@ -20,19 +20,66 @@ def job(gpus, status, age, *, now=2000):
     )
 
 
-def test_pool_allowlist_spec_and_rate_limit(monkeypatch):
-    clock = [1000]
+def test_gentle_fleet_settings():
+    assert fleet.CLI_CALL_PACING_SECONDS == 1.8
+    assert fleet.MAX_LAUNCHES_PER_TICK == 2
+    assert fleet.MAX_PENDING_JOBS == 3
+    assert fleet.QUEUE_TIMEOUT == 900
+    assert fleet.BACKOFF == 3600
+
+
+def test_daemon_interval_and_cli_pacing(tmp_path, monkeypatch, capsys):
+    argv = ["fleet", "--manifest", "joint.json", "--remote-manifest", "/shared/joint.json",
+            "--repo", "/shared/repo", "--python", "/shared/python", "--remote-receipts", "/shared/receipts",
+            "--log", str(tmp_path / "fleet.log")]
+    runs = []
+    monkeypatch.setattr(fleet.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(fleet, "run_fleet", lambda client, args, stopped: runs.append((args.interval, client.pacing)))
+    for extra in ([], ["--cli-pacing", "0"], ["--cli-pacing", "2.5"]):
+        monkeypatch.setattr(fleet.sys, "argv", argv + extra)
+        fleet.main()
+    assert runs == [(720, 1.8), (720, 0.0), (720, 2.5)]
+    monkeypatch.setattr(fleet.sys, "argv", argv + ["--cli-pacing", "-0.1"])
+    with pytest.raises(SystemExit) as exc:
+        fleet.main()
+    assert exc.value.code == 2
+    assert "--cli-pacing must be" in capsys.readouterr().err
+
+
+def test_cli_pacing_across_commands_and_failed_upload(tmp_path, monkeypatch):
+    clock = [0.0]
     calls = []
 
     def sleep(delay):
         clock[0] += delay
 
+    def invoke(*args):
+        calls.append((clock[0], args[0]))
+        clock[0] += 0.2
+        if args[:2] == ("ssh", "sh"):
+            raise OSError("upload failed")
+        return '{"data":{}}'
+
     client = fleet.Cuihu("compute", clock=lambda: clock[0], sleep=sleep)
-    monkeypatch.setattr(client, "invoke", lambda *args: calls.append((clock[0], args)) or '{"data":{}}')
+    monkeypatch.setattr(client, "invoke", invoke)
+    client.api("job/list", {})
+    client.submit("test", 8, "run")
+    remote = PurePosixPath("/shared/receipts")
+    client.sync_receipts(remote, tmp_path)
+    with pytest.raises(OSError, match="upload failed"):
+        client.upload_manifest(tmp_path / "joint.json", remote / "joint.json", "a" * 64)
+    # Each call takes 0.2 seconds, then even failed calls get a 1.8 second pause before cleanup.
+    assert [cmd for _, cmd in calls] == ["api", "submit", "ssh", "rsync", "ssh", "rsync", "ssh", "ssh"]
+    assert [start for start, _ in calls] == pytest.approx(range(0, 16, 2))
+
+
+def test_pool_allowlist_and_spec(monkeypatch):
+    calls = []
+    client = fleet.Cuihu("compute", pacing=0.0, sleep=lambda _: pytest.fail("unexpected sleep"))
+    monkeypatch.setattr(client, "invoke", lambda *args: calls.append(args) or '{"data":{}}')
     client.submit("test", 8, "exec python run_spot_queue.py", environment={"OMP_NUM_THREADS": "4"})
     client.stop(job(8, 10003, 15))
-    assert calls[1][0] - calls[0][0] >= 0.5
-    command = calls[0][1]
+    command = calls[0]
     assert command[command.index("--pool-id") + 1] == fleet.POOL
     assert command[command.index("--load-spec-id") + 1] == fleet.SPOT_SPECS[8]
     assert "--spot" in command
@@ -47,17 +94,14 @@ def test_pool_allowlist_spec_and_rate_limit(monkeypatch):
 
 def test_stalled_tiers_fall_back_and_scale_beyond_64():
     jobs = [
-        job(8, fleet.QUEUED, 185), job(8, fleet.QUEUED, 190),
-        job(4, fleet.UNSCHEDULABLE, 20), job(4, fleet.UNSCHEDULABLE, 40),
-        job(2, fleet.QUEUED, 10), job(1, 10003, 100),
+        job(8, fleet.QUEUED, 901), job(4, fleet.UNSCHEDULABLE, 20),
+        job(2, fleet.QUEUED, 900), job(1, 10003, 100),
     ]
     active, blocked = fleet.fleet_capacity(jobs, 2000)
     assert active == [2, 1] and blocked == {8, 4}
     tasks = [dict(P_total=7_000_000, D=4_000_000)] * 207
     plan = fleet.scale_plan(tasks, active, blocked, 3)
     assert max(plan) == 2 and sum(plan) == 66
-    active, blocked = fleet.fleet_capacity(jobs, 2000 + fleet.BACKOFF)
-    assert 4 not in blocked and 2 not in blocked
     assert fleet.scale_plan([dict(P_total=450_000_000, D=30_000_000)], [], {8, 4}, 3) == []
     assert fleet.scale_plan([dict(P_total=450_000_000, D=30_000_000)], [], {8}, 3) == [4]
     small = dict(P_total=7_000_000, D=4_000_000)
@@ -80,21 +124,41 @@ def test_reconcile_keeps_fallbacks_across_long_ticks(tmp_path, monkeypatch):
         fleet.reconcile(client, tasks, fleet.FLEET_PREFIX, args, threading.Event(), blocked_until)
         return submitted
 
-    failed = [job(8, fleet.UNSCHEDULABLE, age) for age in (20, 40)]
+    failed = [job(8, 10008, 20)]
     assert tick(2000, failed) == [4, 4]
-    failed += [job(4, fleet.UNSCHEDULABLE, age, now=2544) for age in (20, 40)]
-    assert tick(2544, failed) == [2, 1]
-    assert tick(3088, failed) == [2, 1]
-    assert tick(3632, []) == [2, 1]
-    assert tick(4176, failed) == [2, 1]
-    assert blocked_until == {8: 1980 + 2400, 4: 2524 + 2400}
-    assert tick(4380, failed) == [8]
+    failed.append(job(4, 10008, 20, now=2720))
+    assert tick(2720, failed) == [2, 1]
+    assert tick(3440, []) == [2, 1]
+    assert tick(5579, failed) == [2, 1]
+    assert blocked_until == {8: 1980 + 3600, 4: 2700 + 3600}
+    assert tick(5580, failed) == [8]
+    assert fleet.fleet_capacity(failed, 6300, blocked_until) == ([], set())
 
-    # Cancelling stalled jobs frees the pending budget on the same tick.
-    queued = [dict(job(8 if i % 2 else 4, fleet.QUEUED, 200 + i, now=5000), job_name=f"{fleet.FLEET_PREFIX}{i}")
-              for i in range(fleet.MAX_PENDING_JOBS)]
-    assert tick(5000, queued) == [2, 1]
-    assert stopped == queued
+    queued = dict(job(8, fleet.QUEUED, 901, now=7000), job_name=f"{fleet.FLEET_PREFIX}queued")
+    assert tick(7000, [queued]) == [4, 4]
+    assert blocked_until[8] == 7000 + 3600
+    assert tick(10599, []) == [4, 4]
+    assert tick(10600, []) == [8]
+    assert not stopped
+
+
+@pytest.mark.parametrize("pending, expected", [(0, 2), (1, 2), (2, 1), (3, 0), (4, 0)])
+def test_reconcile_limits_launches_without_stopping_workers(tmp_path, monkeypatch, pending, expected):
+    args = SimpleNamespace(
+        local_receipts=tmp_path, slots_per_gpu=3, repo=tmp_path, python=tmp_path / "python",
+        remote_manifest=tmp_path / "manifest.json", remote_receipts=tmp_path,
+    )
+    tasks = [(f"{i}.json", dict(gpus_per_task=8)) for i in range(8)]
+    prefix = fleet.FLEET_PREFIX
+    jobs = [dict(job(1, status, 1200), job_name=f"{prefix}{status}") for status in (10003, 10012)]
+    for i, status in enumerate([fleet.QUEUED, 10000, 10002, fleet.QUEUED][:pending]):
+        jobs.append(dict(job(1, status, 1000 + i), job_name=f"{prefix}pending-{i}"))
+    launches = []
+    client = SimpleNamespace(jobs=lambda _: jobs, stop=lambda _: pytest.fail("work remains"),
+                             submit=lambda name, size, command: launches.append(size))
+    monkeypatch.setattr(fleet, "time", SimpleNamespace(time=lambda: 2000, time_ns=lambda: 2000000000000))
+    assert not fleet.reconcile(client, tasks, prefix, args, threading.Event())
+    assert launches == [8] * expected
 
 
 def test_list_filters_pool_and_pages(monkeypatch):
@@ -157,6 +221,11 @@ def test_reconcile_replaces_preempted_worker_and_drains_after_sync(tmp_path):
     assert not fleet.reconcile(client, tasks, prefix, args, stopped)
     assert client.submitted[0][1] == 1
     client.active = [dict(job(1, 10003, 10), job_name=f"{prefix}1g")]
+    # A receipt can arrive before its checksum during sync.
+    (tmp_path / receipt).parent.mkdir(parents=True)
+    (tmp_path / receipt).write_text('{"complete": true}')
+    assert not fleet.reconcile(client, tasks, prefix, args, stopped)
+    assert not client.stopped
     client.completed = True
     client.sync_receipts(args.remote_receipts, args.local_receipts)
     assert not fleet.reconcile(client, tasks, prefix, args, stopped)
@@ -187,7 +256,7 @@ def test_configured_checkpoint_root_accepts_sparse_moe_tasks(tmp_path):
 
 
 def test_first_receipt_sync_creates_remote_directory(tmp_path, monkeypatch):
-    client = fleet.Cuihu("compute")
+    client = fleet.Cuihu("compute", pacing=0.0)
     calls = []
     monkeypatch.setattr(client, "invoke", lambda *args: calls.append(args))
     remote = PurePosixPath("/shared/new-receipts")
@@ -202,7 +271,7 @@ def test_first_receipt_sync_creates_remote_directory(tmp_path, monkeypatch):
 
 
 def test_upload_manifest_uses_compute_ssh_exec_argv(tmp_path, monkeypatch):
-    client = fleet.Cuihu("compute")
+    client = fleet.Cuihu("compute", pacing=0.0)
     calls = []
     monkeypatch.setattr(client, "invoke", lambda *args: calls.append(args))
     local = tmp_path / "joint.json"
