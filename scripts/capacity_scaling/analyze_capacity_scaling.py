@@ -22,14 +22,18 @@ from src.infosd.capacity_scaling.scaling_law import (
     estimate_saturation_scale,
     evaluate_regret_bracket,
     fit_clustered_scaling_law,
+    fit_continuous_capacity_surface,
     fit_passive_scaling_law,
     fit_inter_cluster_slice_power_law,
     fit_intra_cluster_slice_hill,
     evaluate_synthetic_mdl_tracking,
+    is_calibration_cell,
     predict_blind_p_sat,
+    shared_width,
 )
 from src.infosd.capacity_scaling.study import (
     INDEX,
+    MIN_CALIBRATION_TOKENS,
     TRUTH,
     UNSTAGEABLE,
     load_config,
@@ -92,11 +96,11 @@ def _analyze_legacy(receipts, *, bootstrap_draws, min_rungs):
         curves = [dict(r, rungs=aggregate_multiseed_rungs(ladders[r["dataset"], arch, objective]))
                   for r in items if r["n_rungs"]]
         surfaces = compare_capacity_surfaces(
-            [r for r in curves if r["role"] == "calibration"],
+            [r for r in curves if is_calibration_cell(r)],
             [r for r in curves if r["role"] in ("blind", "passive")],
         )
         continuous.append(dict(arch=arch, objective=objective, **surfaces))
-        calibration = [r for r in items if r["role"] == "calibration" and r["se_ln_p_sat"] is not None]
+        calibration = [r for r in items if is_calibration_cell(r) and r["se_ln_p_sat"] is not None]
         passive = [r for r in items if r["role"] == "passive" and r["se_ln_p_sat"] is not None]
         for form in ("hill", "logarithmic", "passive"):
             fit = (
@@ -277,8 +281,12 @@ def ladder_metadata(rows, cell, config):
                 D_by_seed={i: seeds[i][1] for i in indices})
 
 
-def study_fits(items, config):
-    calibration = [r for r in items if r["role"] == "calibration" and r["rungs"]]
+def study_fits(items, config, *, clustered_hill=None):
+    calibration = [r for r in items if is_calibration_cell(r) and r["rungs"]]
+    blind = [r for r in items if r["role"] == "blind" and r["rungs"]]
+    continuous = compare_capacity_surfaces(calibration, blind, clustered_hill=clustered_hill)
+    surface = continuous["clustered_hill"]
+    alpha = surface.get("collapse", {}).get("params", {}).get("alpha", 1.0)
     accepted = [r for r in calibration if r["status"] == "ok" and r["se_ln_p_sat"] is not None and "M" in r]
     grid = config["grid"]
     inter = {
@@ -286,12 +294,11 @@ def study_fits(items, config):
         for n in grid["breadth_depths"]
     }
     intra = {
-        m: fit_intra_cluster_slice_hill([r for r in accepted if r["M"] == m and r["depth"]])
+        m: fit_intra_cluster_slice_hill([r for r in accepted if r["M"] == m and r["depth"]], alpha=alpha)
         for m in grid["depth_widths"]
     }
-    blind = [r for r in items if r["role"] == "blind" and r["rungs"]]
     return dict(inter_cluster=inter, intra_cluster=intra, joint=fit_clustered_scaling_law(accepted),
-                continuous=compare_capacity_surfaces(calibration, blind))
+                continuous=continuous, w_shared=shared_width(surface))
 
 
 def blind_contrasts(items):
@@ -366,25 +373,33 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
     for name, rows in sorted(ladders.items()):
         cell = specs[name]
         metadata = ladder_metadata(rows, cell, config)
-        rungs = aggregate_multiseed_rungs(rows)
-        estimate = estimate_saturation_scale(rungs, bootstrap_draws=bootstrap_draws, min_rungs=min_rungs)
         items[name] = dict(dataset=name, arch=config["arch"], objective=config["objective"],
-                           **{k: v for k, v in cell.items() if k != "name"}, **metadata, **estimate,
-                           rungs=[{k: r[k] for k in ("rung", "P_total", "L_H_cal", "L_F_cal", "L_T", "SE_3", "SEM",
-                                                     "n_seeds", "seeds") if k in r} for r in rungs])
+                           **{k: v for k, v in cell.items() if k != "name"}, **metadata,
+                           rungs=aggregate_multiseed_rungs(rows))
+
+    def fit_cohort(cohort):
+        surface = fit_continuous_capacity_surface([r for r in cohort if is_calibration_cell(r)])
+        width = shared_width(surface)
+        for item in cohort:
+            item.update(estimate_saturation_scale(item["rungs"], fixed_width=width, bootstrap_draws=bootstrap_draws,
+                                                  min_rungs=min_rungs))
+            item["rungs"] = [{k: r[k] for k in ("rung", "P_total", "L_H_cal", "L_F_cal", "L_T", "SE_3", "SEM",
+                                                "n_seeds", "seeds") if k in r} for r in item["rungs"]]
+        return study_fits(cohort, config, clustered_hill=surface)
+
     alpha_values = config.get("alphas", [])
     if alpha_values:
-        fits = {str(alpha): study_fits([r for r in items.values() if r["alpha"] == alpha], config)
+        fits = {str(alpha): fit_cohort([r for r in items.values() if r["alpha"] == alpha])
                 for alpha in alpha_values}
     else:
-        fits = study_fits(list(items.values()), config)
-    # Whole-curve demand fitting needs no saturation estimate, so every cell keeps its truth.
-    synthetic = [r for r in items.values() if "alpha" in r and r["role"] == "calibration"]
+        fits = fit_cohort(list(items.values()))
+    synthetic = [r for r in items.values() if "alpha" in r and is_calibration_cell(r)]
     cell_truth = average_truth(truth or {}, synthetic)
     demand = demand_surfaces(synthetic, cell_truth, alpha_values)
     surfaces, predictions = surface_tables(fits, demand)
     return dict(
-        benchmark=config["benchmark"], surface_fits=surfaces, blind_predictions=predictions,
+        benchmark=config["benchmark"], min_calibration_tokens=MIN_CALIBRATION_TOKENS,
+        surface_fits=surfaces, blind_predictions=predictions,
         demand_surface=demand, saturation=list(items.values()), fits=fits,
         missing_ladders=sorted(specs.keys() - ladders.keys()), n_receipts=sum(map(len, ladders.values())),
         unstageable_cells=unstageable,

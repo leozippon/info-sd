@@ -48,6 +48,11 @@ def test_canonical_loading_and_receipt_refresh(tmp_path, monkeypatch):
     os.utime(receipt, ns=(stamp + 1, stamp + 1))
     assert plot.load_study(plot.SYNTHETIC, synthetic_root=root)[2]["n_receipts"] == 1
     assert study.read_sealed_json(path)["n_receipts"] == 0
+    old = {key: {k: v for k, v in group.items() if k != "w_shared"} for key, group in refreshed["fits"].items()}
+    write_json_with_sha256(path, dict(refreshed, n_receipts=0, fits=old))
+    os.utime(receipt, ns=(stamp - 1, stamp - 1))
+    updated = plot.load_study(plot.SYNTHETIC, synthetic_root=root)[2]
+    assert updated["n_receipts"] == 1 and all("w_shared" in g for g in updated["fits"].values())
     # A summary written before the constant baseline cannot supply normalized scores.
     for group in refreshed["fits"].values():
         del group["continuous"]["constant_p_star"]
@@ -62,13 +67,13 @@ def test_completion_uses_the_base_spine_and_study_seed_policy():
     wide = dict(name="mmseqs_natural_M256_n512", M=256, role="calibration")
     blind = dict(name="blind_natural_16x", multiplier=16, role="blind")
     sizes = {"0": 64000000}
-    for cell, count in ((wide, 1), (blind, 2)):
-        rungs = [dict(rung=rung, n_seeds=count) for rung in LADDER_RUNGS]
+    for cell in (wide, blind):
+        rungs = [dict(rung=rung, n_seeds=3) for rung in LADDER_RUNGS]
         rungs += [dict(rung="d192_l6_ff576", n_seeds=3), dict(rung="d192_l7_ff576", n_seeds=3)]
         assert plot.completion_badge(cell, dict(rungs=rungs), sizes) == ("16/16 +2", True)
         assert plot.completion_badge(cell, dict(rungs=rungs[1:]), sizes) == ("15/16", False)
     right_edge = dict(wide, name="mmseqs_natural_M512_n512", M=512)
-    assert plot.completion_badge(right_edge, dict(rungs=rungs), sizes) == ("16/16 (2/3s)", False)
+    assert plot.completion_badge(right_edge, dict(rungs=rungs), {"0": 500000}) == ("16/16", False)
     partial_one = [dict(rung=rung, n_seeds=1) for rung in LADDER_RUNGS[:14]]
     assert plot.completion_badge(right_edge, dict(rungs=partial_one), sizes) == ("14/16 (1/3s)", False)
     mixed = [dict(rung=rung, n_seeds=1 if i < 6 else 2) for i, rung in enumerate(LADDER_RUNGS)]
@@ -190,6 +195,43 @@ def test_unidentified_collapse_shows_raw_counts_without_extrapolating():
     assert point.get_xdata()[0] == 32
 
 
+def test_pooled_depth_and_background_markers():
+    threshold = study.MIN_CALIBRATION_TOKENS
+    items = [
+        dict(status="ok", M=16, n=1, cluster_counts={"1": 16}, P_sat=1e5, D=threshold - 1),
+        dict(status="refused_unsaturated", M=16, n=4, cluster_counts={"4": 16}, P_sat_lower_bound=4e8,
+             D=threshold - 1),
+        dict(status="ok", M=16, n=8, cluster_counts={"8": 16}, P_sat=1e6, D=threshold),
+    ]
+    inter, intra, collapse = Figure().subplots(1, 3)
+    fit = dict(status="refused_insufficient_data", alpha=0.5)
+    plot.plot_slice(inter, items, [8, 16, 32], "M", fit)
+    plot.plot_slice(intra, items, [1, 4, 8], "n", fit)
+    assert [line.get_xdata()[0] for line in intra.lines] == [1, 13, 29]
+    assert intra.get_xlabel() == r"Effective depth $n_{\mathrm{eff}}$"
+    params = dict(K_global_over_c=1e5, A_over_c=4e4, alpha=0.5, n_50=13, k=2, w=0.4)
+    plot.plot_collapse(collapse, items, dict(clustered_hill=dict(status="ok", collapse=dict(params=params))))
+    assert r"s(n_{\mathrm{eff},m})" in collapse.get_xlabel()
+    assert collapse.lines[0].get_xdata()[0] == pytest.approx(8)
+    for ax in (inter, intra, collapse, collapse.child_axes[0]):
+        for line in ax.lines:
+            if line.get_marker() in ("o", "^"):
+                if line.get_ydata()[0] == 1e6:
+                    assert line.get_color() == plot.KNEE
+                else:
+                    assert line.get_color() == plot.MUTED and line.get_alpha() == 0.28
+
+
+def test_synthetic_demand_uses_representative_depths():
+    config = study.load_config()
+    table = {f"M{m}": {f"n{n}": m * n for n in config["grid"]["breadth_depths"]} for m in (8, 2048)}
+    gate = dict(n_50=50, domain_prior_bits=study.synthetic_pool_config(config, 1.0).domain_prior_bits,
+                K_cluster_bits={str(alpha): table for alpha in config["alphas"]})
+    fig = Figure()
+    plot.plot_demand(fig, fig.add_gridspec(1, 1)[0], config, dict(saturation=[]), dict(gate_one=gate), {})
+    assert [line.get_ydata()[0] / 8 for line in fig.axes[2].lines] == [32, 128, 512] * 3
+
+
 def test_blind_panel_uses_calibrated_scale_and_width_and_marks_bounds():
     cell = dict(name="blind_natural_8x", multiplier=8, role="blind")
     rungs = [dict(rung=LADDER_RUNGS[i], n_seeds=3, P_total=p, L_H_cal=y, SE_3=0.003, L_F_cal=4.15)
@@ -220,8 +262,10 @@ def test_natural_matrix_and_two_blind_rows_have_separate_labels():
              for rung, p, y in zip(LADDER_RUNGS, np.geomspace(56256, 4.36e8, 16), np.linspace(4.1, 3.7, 16), strict=True)]
     items = [dict(cell, dataset=cell["name"], D=32000000, rungs=rungs, status="ok", P_sat=5e6, ci_lo=None,
                   cluster_counts={str(cell.get("n", 16)): cell.get("M", 32)}) for cell in cells]
-    items[0].update(status="saturated_below_grid", P_sat_upper_bound=56256)
-    items[1].update(status="refused_no_signal")
+    items[0].update(status="saturated_below_grid", P_sat_upper_bound=56256, D=1000)
+    items[1].update(status="refused_no_signal", D=3000)
+    items[3].update(D=study.MIN_CALIBRATION_TOKENS - 1)
+    items.pop(4)
     inventory = {study.UNSTAGEABLE: {items.pop(2)["dataset"]: "Insufficient clusters"}}
     metrics = dict(mean_abs_P_star_log_error=0.231, mean_shape_r2=0.872, blind_r2_norm=0.912,
                    mean_regret_bits_per_res=0.015, censored_consistent_fraction=0.75)
@@ -243,11 +287,15 @@ def test_natural_matrix_and_two_blind_rows_have_separate_labels():
         canvas.draw()
     matrix = [a for a in fig.axes if a.get_xlim() == plot.GRID_X]
     assert len(matrix) == 81
-    assert sum(a.get_xscale() == a.get_yscale() == "log" for a in fig.axes) == 9 + 2 + 1
+    assert sum(a.get_xscale() == a.get_yscale() == "log" for a in fig.axes) == 9 + 3 + 1
+    intra = [a for a in fig.axes if a.get_xlabel().startswith("Effective depth")]
+    assert [a.get_subplotspec().colspan.start for a in intra] == [6, 7, 8]
     assert matrix[0].get_facecolor() == matrix[9].get_facecolor() == matrix[18].get_facecolor()
     assert matrix[0].get_facecolor() != matrix[1].get_facecolor()
-    for ax in (matrix[0], matrix[9]):
+    for ax in (matrix[0], matrix[9], matrix[27]):
         assert all(line.get_alpha() < 0.5 for line in ax.lines)
+    for index, label in ((0, "≤56k"), (9, "No resolved gain"), (27, "D < 1M"), (36, "D < 1M")):
+        assert label in [t.get_text() for t in matrix[index].texts]
     cards = [a for a in fig.axes if a.get_xlim() == plot.BLIND_X]
     assert len(cards) == 11 and all(set(surfaces) <= {line.get_label() for line in a.lines} for a in cards)
     assert [a.get_title(loc="left") for a in cards[-3:]] == ["seq 16M", "seq 32M", "seq 64M"]

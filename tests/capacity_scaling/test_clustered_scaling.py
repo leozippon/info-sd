@@ -105,6 +105,28 @@ def test_width_penalty_cannot_identify_a_five_parameter_drift_on_four_rungs():
     assert status == "refused_unidentified" and params is None
 
 
+def test_fixed_width_fits_only_three_parameters_including_bootstrap(monkeypatch):
+    sizes = np.geomspace(5e4, 4e8, 16)
+    losses = law.saturation_curve(sizes, P_star=3e6, w=0.09, P_min=sizes[0], L_0=4.1, L_inf=3.3)
+    rows = [dict(P_total=p, L_H_cal=y, SE_3=0.001) for p, y in zip(sizes, losses)]
+    solve = law.least_squares
+    calls = []
+
+    def check_fit(*args, **kwargs):
+        result = solve(*args, **kwargs)
+        calls.append(result.jac.shape)
+        return result
+
+    monkeypatch.setattr(law, "least_squares", check_fit)
+    fit = law.estimate_saturation_scale(rows, fixed_width=0.09, bootstrap_draws=25)
+    assert len(calls) >= 26 and set(calls) == {(len(rows), 3)}
+    assert fit["tau_s"] == 0.09 and fit["ci_lo"] == pytest.approx(3e6)
+    assert fit["turning_bracket"] == pytest.approx([0.45 * 3e6, 2.2 * 3e6])
+    for width in (0, -1, np.inf, np.nan):
+        with pytest.raises(ValueError, match="width"):
+            law.estimate_saturation_scale(rows, fixed_width=width)
+
+
 @pytest.mark.parametrize("knee", [2e4, 5e4])
 @pytest.mark.parametrize("drop", [0.08, 0.16])
 def test_subgrid_saturation_requires_a_small_drop(knee, drop):
@@ -184,32 +206,54 @@ def test_hill_slice_allows_zero_intercept():
     assert fit["n_half"] == pytest.approx(16)
 
 
+def test_slice_baselines_are_capped_without_refusing_the_fit():
+    sizes = (4, 8, 16, 32, 64, 128, 256, 512)
+    inter = [dict(M=m, n=32, P_sat=8e5 + 1e5*m**0.75, se_ln_p_sat=0.01) for m in sizes]
+    intra = [dict(M=64, n=n, P_sat=8e5 + 8e6 / (1 + (32 / (n - 1))**1.2), se_ln_p_sat=0.01) for n in sizes]
+    excluded = dict(M=1, n=1, D=999_999, P_sat=1, se_ln_p_sat=0.001)
+    horizontal = law.fit_inter_cluster_slice_power_law([excluded, *inter])
+    vertical = law.fit_intra_cluster_slice_hill([excluded, *intra], alpha=0.5)
+    assert vertical["alpha"] == 0.5 and vertical["n_eff"] == [1 + 8*(n - 1) for n in sizes]
+    for fit, key in ((horizontal, "P_0"), (vertical, "P_base")):
+        assert fit["status"] == "ok" and fit[key] == pytest.approx(150_000)
+        assert fit[key] <= law.MAX_SLICE_BASELINE
+        assert fit["uncertainty"][key]["ci95"][1] == pytest.approx(150_000)
+    fixed = law.fit_inter_cluster_slice_power_law(inter, p_global_fixed=8e5)
+    assert fixed["P_0"] == 8e5 and fixed["alpha_hat"] == pytest.approx(0.75)
+
+
 def test_weighted_slices_and_joint_uncertainty():
     def point(m, n):
         s = (n - 1) ** 1.3 / ((n - 1) ** 1.3 + 15**1.3)
-        return dict(M=m, n=n, P_sat=2e5 + 4e4 * (m * s) ** 0.8, se_ln_p_sat=0.01, cluster_counts=[n] * m)
+        return dict(M=m, n=n, P_sat=1e5 + 4e4 * (m * s) ** 0.8, se_ln_p_sat=0.01, cluster_counts=[n] * m)
 
     breadth = [point(m, 96) for m in (16, 32, 64, 128, 256, 512)]
-    for fixed in (None, 2e5):
+    for fixed in (None, 1e5):
         fit = law.fit_inter_cluster_slice_power_law(breadth, p_global_fixed=fixed)
         assert fit["status"] == "ok" and fit["r2_log"] == pytest.approx(1)
         assert fit["alpha_hat"] == pytest.approx(0.8)
         assert fit["ols_slope_raw"] < fit["ols_slope_shifted"] == pytest.approx(0.8)
         assert fit["alpha_ci95"][0] < 0.8 < fit["alpha_ci95"][1] <= 1
         assert fit["predictions"] == pytest.approx([r["P_sat"] for r in breadth])
-        steep = [dict(r, P_sat=2e5 + 4e4 * r["M"]**1.11) for r in breadth]
+        steep = [dict(r, P_sat=1e5 + 4e4 * r["M"]**1.11) for r in breadth]
         ceiling = law.fit_inter_cluster_slice_power_law(steep, p_global_fixed=fixed)
         assert ceiling["status"] == "ok" and ceiling["alpha_at_upper_bound"]
         assert ceiling["alpha_hat"] == pytest.approx(1) and ceiling["alpha_ci95"][1] == 1
         assert ceiling["predictions"] == pytest.approx(
             [ceiling["P_0"] + ceiling["B"] * r["M"] for r in breadth])
     depth = [point(64, n) for n in (1, 8, 16, 32, 64, 128, 256, 512)]
-    joint = law.fit_clustered_scaling_law(breadth + depth)
+    pooled = []
+    for row in breadth + depth:
+        t = (row["M"]**0.2 * (row["n"] - 1))**1.3
+        pooled.append(dict(row, P_sat=1e5 + 4e4 * (row["M"] * t / (t + 15**1.3))**0.8))
+    excluded = dict(pooled[0], D=999_999, P_sat=1, arch="other")
+    joint = law.fit_clustered_scaling_law([excluded, *pooled])
+    assert len(joint["predictions"]) == len(pooled)
     assert joint["alpha_hat"] == pytest.approx(0.8) and joint["alpha_se"] > 0
     assert set(joint["uncertainty"]) == set(joint["parameters"])
     for row in depth:
         t = (row["n"] - 1) ** 1.3
-        row["P_sat"] = 2e5 + 4e6 * t / (t + 15**1.3)
+        row["P_sat"] = 1e5 + 4e6 * t / (t + 15**1.3)
     for rows in (depth, depth[1:]):
         fit = law.fit_intra_cluster_slice_hill(rows)
         assert fit["n_half"] == pytest.approx(16)
@@ -287,7 +331,9 @@ def test_synthetic_staging_records_paired_draws_and_reuses_completed_cells(tmp_p
 
     monkeypatch.setattr(staging, "ExactBlockTreeSolver", Solver)
     monkeypatch.setattr(staging, "build_synthetic_hamiltonian", hamiltonian)
-    inventory = staging.stage_synthetic(config)
+    assert staging.stage_synthetic(config) == {}
+    assert not used_seeds and not list(tmp_path.rglob("*.npz"))
+    inventory = staging.stage_synthetic(config, min_tokens=0)
     name = next(iter(inventory))
     seqs = [load_archive(tmp_path / f"seed_{i}" / name / "train.npz").sequences() for i in range(3)]
     assert len(set.intersection(*seqs)) == 0
@@ -297,10 +343,21 @@ def test_synthetic_staging_records_paired_draws_and_reuses_completed_cells(tmp_p
     count = len(used_seeds)
     assert staging.stage_synthetic(config) == inventory
     assert len(used_seeds) == count
+    # New cells never rewrite a published training set or its holdouts.
+    existing = {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*.npz")}
+    expanded = dict(config, grid=dict(config["grid"], breadth_depths=[4, 512], depth_widths=[4]))
+    assert set(staging.stage_synthetic(expanded)) == {name, "synthetic_benchmark_alpha_0p5_M8_n512"}
+    assert all(p.stat().st_mtime_ns == stamp for p, stamp in existing.items())
+    # Moving the fitted width leaves every archive byte unchanged on regeneration.
+    replay = tmp_path / "replay"
+    staging.stage_synthetic(dict(expanded, data_root=str(replay)), cells=["M8_n4"], min_tokens=0)
+    assert all(p.read_bytes() == (replay / p.relative_to(tmp_path)).read_bytes() for p in existing)
     # A wave that names its seeds stages only them, and --cells narrows the cells.
     pilot = dict(config, data_root=str(tmp_path / "pilot"), alphas=[1.0],
                  gate2_pilot=dict(alpha=1.0, seed_indices=[0], cells=["M8_n4"]))
-    assert staging.stage_synthetic(pilot, wave="gate2_pilot") == {"synthetic_benchmark_alpha_1_M8_n4": {"0": 8 * 4 * 384}}
+    assert staging.stage_synthetic(pilot, wave="gate2_pilot", min_tokens=0) == {
+        "synthetic_benchmark_alpha_1_M8_n4": {"0": 8 * 4 * 384},
+    }
     assert not (tmp_path / "pilot" / "seed_1").exists()
     with pytest.raises(ValueError, match="No cell matches"):
         staging.stage_synthetic(pilot, cells=["M16_n4"])

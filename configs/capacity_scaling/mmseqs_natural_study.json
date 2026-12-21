@@ -35,6 +35,11 @@
       ]
     },
     "depth_widths": [
+      512,
+      1024,
+      2048
+    ],
+    "staging_depth_widths": [
       64,
       256
     ],

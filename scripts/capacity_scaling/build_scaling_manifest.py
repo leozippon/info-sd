@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 from itertools import chain
 import json
-import math
 from pathlib import Path
 import sys
 
@@ -16,13 +16,19 @@ from src.infosd.capacity_scaling.backbones import (
     build_adaptive_rungs_in_bracket,
     ladder_config,
 )
-from src.infosd.capacity_scaling.scaling_law import estimate_saturation_scale
+from src.infosd.capacity_scaling.scaling_law import (
+    aggregate_multiseed_rungs,
+    estimate_saturation_scale,
+    fit_continuous_capacity_surface,
+    shared_width,
+)
 from src.infosd.capacity_scaling.study import (
     DEFAULT_CONFIG,
     CONFIGS,
-    GRID_WAVES,
     INDEX,
     JOINT_STUDIES,
+    MAX_SEQUENCE_LENGTH,
+    MIN_CALIBRATION_TOKENS,
     MOE_SWEEP,
     P0_STUDIES,
     UNSTAGEABLE,
@@ -30,7 +36,6 @@ from src.infosd.capacity_scaling.study import (
     cell_directory,
     completes_right_edge,
     gpu_allocation,
-    is_priority_task,
     load_config,
     moe_sweep_variants,
     read_sealed_json,
@@ -73,6 +78,7 @@ def make_task(config, cell, seed_idx, rung, p, d, slots_per_gpu, model=None):
     steps = compute_adaptive_schedule(d)["S_total"]
     return dict(
         dataset=cell["name"], role=cell["role"], benchmark=config["benchmark"], arch=arch,
+        priority=0 if config["benchmark"] in P0_STUDIES else 1,
         objective=objective, rung=rung, model=model or {}, compile=p >= 1_000_000 or steps >= 1200,
         early_stop=True, seed=config["seed"] + seed_idx, seed_idx=seed_idx,
         train_path=str(data / "train.npz"),
@@ -105,76 +111,54 @@ def ladder_receipts(root, config, cell, indices, rungs, measured, *, partial=Fal
     return rows
 
 
-def saturation_cutoffs(config, cells, inventory, receipts, spine):
-    """Cut depth-only schedules after two consecutive completed anchor depths agree."""
-    # All three studies require complete schedules, even past a flat depth slice.
-    if "alphas" in config or "early_spine" in config or config.get("benchmark") == "mmseqs_natural":
-        return {}
-    cutoffs = {}
-    previous = {}
+def refinement_ladders(config, cells, inventory, root, spine):
+    """Calibrate each cohort on its complete three-seed spines, even for a named subset."""
+    cohorts = defaultdict(list)
+    ladders = {}
     for cell in cells:
-        if GRID_WAVES[0] not in cell["depth"]:
+        name = cell["name"]
+        if cell["role"] != "calibration" or name in inventory.get(UNSTAGEABLE, {}):
             continue
-        key = cell.get("alpha"), cell["M"]
-        depth = cell["n"]
-        old = previous.get(key)
-        previous[key] = depth, None
-        measured = inventory.get(cell["name"])
-        if not measured or key in cutoffs:
+        measured = inventory.get(name, {})
+        d = min(measured.values(), default=0)
+        indices = range(seed_count(cell, d))
+        if not indices or any(str(i) not in measured for i in indices):
             continue
-        k = seed_count(cell, max(measured.values()))
-        rows = ladder_receipts(receipts, config, cell, range(k), spine, measured)
-        if not rows:
-            continue
-        fit = estimate_saturation_scale(rows, bootstrap_draws=0)
-        if fit["status"] != "ok":
-            continue
-        previous[key] = depth, fit
-        if old and old[1]:
-            if (abs(fit["L_inf"] - old[1]["L_inf"]) < 0.012
-                    and abs(math.log(fit["P_sat"] / old[1]["P_sat"])) < 0.10):
-                cutoffs[key] = depth
-    return cutoffs
+        rows = ladder_receipts(root, config, cell, indices, spine, measured)
+        ladders[name] = aggregate_multiseed_rungs(rows)
+        if rows:
+            cohorts[cell.get("alpha")].append(dict(
+                dataset=name, D=d, cluster_counts={str(cell["n"]): cell["M"]}, rungs=ladders[name],
+            ))
+    widths = {alpha: shared_width(fit_continuous_capacity_surface(items)) for alpha, items in cohorts.items()}
+    return ladders, widths
 
 
-def turning_tasks(config, cell, measured, root, spine):
-    d = max(measured.values())
-    base_seeds = seed_count(cell, d)
-    turn_seeds = seed_count(cell, d, turning=True)
-    rows = ladder_receipts(root, config, cell, range(base_seeds), spine, measured)
+def turning_tasks(config, cell, measured, root, spine, *, fixed_width=None, rows=None):
+    indices = range(seed_count(cell, min(measured.values(), default=0), turning=True))
+    if not indices:
+        return
+    if rows is None:
+        rows = ladder_receipts(root, config, cell, indices, spine, measured)
     if not rows:
-        return None
-    fit = estimate_saturation_scale(rows, bootstrap_draws=0)
+        return
+    fit = estimate_saturation_scale(rows, bootstrap_draws=0, fixed_width=fixed_width)
     if fit["status"] != "ok":
-        return None
+        return
     lo, hi = fit["turning_bracket"]
-    adaptive = {
-        cfg.rung: backbone_parameter_count(cfg)
-        for cfg in build_adaptive_rungs_in_bracket(config["arch"], lo, hi, spine.values())
-    }
-    knee = fit["P_sat"]
-    candidates = {r: p for r, p in (spine | adaptive).items() if 0.5 * knee <= p <= 2.0 * knee}
-    nearest = sorted(candidates, key=lambda r: abs(math.log(candidates[r] / knee)))
-    turning = set(nearest[:3])
-    # Ensure the sampled interval includes a rung on each side when available.
-    if len(turning) == 3:
-        for side in (lambda p: p < knee, lambda p: p >= knee):
-            if not any(side(candidates[r]) for r in turning):
-                opposite = next((r for r in nearest if side(candidates[r])), None)
-                if opposite is not None:
-                    turning.remove(nearest[2])
-                    turning.add(opposite)
-    for rung, p in adaptive.items():
-        for i in range(turn_seeds if rung in candidates else base_seeds):
-            yield rung, p, i
-    for rung in spine:
-        if rung in turning:
-            for i in range(base_seeds, turn_seeds):
-                yield rung, spine[rung], i
+    for cfg in build_adaptive_rungs_in_bracket(config["arch"], lo, hi, spine.values()):
+        p = backbone_parameter_count(cfg)
+        if lo <= p <= hi:
+            for i in indices:
+                yield cfg.rung, p, i
+
+
+def large_refinement(cell):
+    return cell.get("M") in (512, 1024, 2048) and 16 <= cell["n"] <= 256
 
 
 def prioritize_early_spine(config, cells, tasks, inventory, root, spine):
-    """Finish CATH right-edge and censored ladders before other promoted work."""
+    """Finish CATH right-edge and censored ladders first within Priority 2."""
     policy = config["early_spine"]
     upper = spine[policy["from_rung"]]
     threshold = spine[policy["censoring_rung"]]
@@ -191,7 +175,7 @@ def prioritize_early_spine(config, cells, tasks, inventory, root, spine):
         measured = inventory[name]
         indices = range(seed_count(cell, max(measured.values())))
         rows = ladder_receipts(root, config, cell, indices, spine, measured, partial=True)
-        # Preserve the promotion when the first extension arrives, even if it resolves the knee.
+        # Preserve the ordering when the first extension arrives, even if it resolves the knee.
         for top in sorted({r["P_total"] for r in rows if r["P_total"] >= threshold}):
             fit = estimate_saturation_scale([r for r in rows if r["P_total"] <= top], bootstrap_draws=0)
             if (fit["P_sat_lower_bound"] or 0) >= threshold:
@@ -207,9 +191,6 @@ def prioritize_early_spine(config, cells, tasks, inventory, root, spine):
         return 2, 0
 
     tasks.sort(key=rank)
-    for task in tasks:
-        if rank(task)[0] < 2:
-            task["priority"] = "P0"
 
 
 def build_moe_sweep_manifest(config, *, receipts=None, slots_per_gpu=3, inventory=None):
@@ -250,10 +231,11 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
     seeds = wave_seed_indices(config, wave)
     unstageable = inventory.get(UNSTAGEABLE, {})
     spine = rung_counts(config)
-    cutoffs = saturation_cutoffs(
-        config, [c for c in cells if "depth" in c and c["name"] not in unstageable], inventory, root, spine
-    )
-    tasks, skipped, waiting, pending = [], [], [], []
+    if stage == "refine":
+        if wave == "ignition_gate":
+            raise ValueError("Refine the full ladder after the ignition gate")
+        ladders, widths = refinement_ladders(config, cells, inventory, root, spine)
+    tasks, waiting, pending = [], [], []
     excluded = {}
     for cell in sorted(cells, key=lambda c: min(WAVES.index(w) for w in c["waves"])):
         name = cell["name"]
@@ -262,15 +244,15 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
         if name in unstageable:
             excluded[name] = unstageable[name]
             continue
-        if "depth" in cell and cell["n"] > cutoffs.get((cell.get("alpha"), cell["M"]), math.inf):
-            if wave != "ignition_gate" and not cell["breadth"]:
-                skipped.append(name)
-                continue
         measured = inventory.get(name, {})
-        d = max(measured.values(), default=0)
-        expected = {str(i) for i in range(seed_count(cell, d, turning=True)) if i in seeds}
         if any(value < 1 for value in measured.values()):
             raise ValueError(f"Invalid staged residue count for {name}")
+        # A calibration ladder needs three eligible seeds. For an unstaged
+        # cell the longest possible sequence gives a safe upper bound.
+        d = min(measured.values()) if measured else cell.get("M", 0) * cell.get("n", 0) * MAX_SEQUENCE_LENGTH
+        if cell["role"] == "calibration" and d < MIN_CALIBRATION_TOKENS:
+            continue
+        expected = {str(i) for i in range(seed_count(cell, d)) if i in seeds}
         if not expected <= measured.keys():
             if defer_unstaged:
                 pending.append(name)
@@ -279,9 +261,8 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
                 raise ValueError(f"Stage {name} before building its manifest")
             raise ValueError(f"Incomplete paired data inventory for {name}")
         if stage == "refine":
-            if wave == "ignition_gate":
-                raise ValueError("Refine the full ladder after the ignition gate")
-            variants = list(turning_tasks(config, cell, measured, root, spine))
+            variants = list(turning_tasks(config, cell, measured, root, spine,
+                                          fixed_width=widths.get(cell.get("alpha")), rows=ladders.get(name)))
             if not variants:
                 waiting.append(name)
         else:
@@ -295,12 +276,15 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
             task = make_task(config, cell, i, rung, p, measured[str(i)], slots_per_gpu)
             if not valid_receipt(receipt_path(root, config, name, i, rung)):
                 tasks.append(task)
-    if stage == "base" and "early_spine" in config:
+    if stage == "refine":
+        front = {c["name"] for c in cells if large_refinement(c)}
+        tasks.sort(key=lambda task: task["dataset"] not in front)
+    elif "early_spine" in config:
         prioritize_early_spine(config, cells, tasks, inventory, root, spine)
     elif edge := {c["name"] for c in cells if completes_right_edge(c)}:
         tasks.sort(key=lambda task: 2 - (task["dataset"] in edge) - (task["rung"] in TOP_RUNGS))
     return dict(benchmark=config["benchmark"], wave=wave or "all", stage=stage,
-                tasks=tasks, saturated_depth_cells=skipped, unrefined_cells=waiting, unstageable_cells=excluded,
+                tasks=tasks, saturated_depth_cells=[], unrefined_cells=waiting, unstageable_cells=excluded,
                 pending_staging=sorted(pending))
 
 
@@ -315,13 +299,14 @@ def interleave(*groups):
 
 
 def joint_waves(config, base, refined, options):
-    """Group tasks by unlocked refinements, early spine, fine fill and deferred work."""
+    """Interleave large and other refinements, early and late base tasks, then CATH."""
     if config["benchmark"] not in P0_STUDIES:
-        promoted = [t for t in base if is_priority_task(t)]
-        deferred = list(refined) + [t for t in base if not is_priority_task(t)]
-        return [], promoted, [], deferred
+        return [], [], [], [], [*refined, *base]
 
     cells = {cell["name"]: cell for cell in study_cells(config)}
+    large, other = [], []
+    for task in refined:
+        (large if large_refinement(cells[task["dataset"]]) else other).append(task)
     ignition = []
     if "ignition_gate" in config:
         ignition = build_manifest(config, "ignition_gate", **options)["tasks"]
@@ -339,7 +324,7 @@ def joint_waves(config, base, refined, options):
         else:
             late.append(task)
     early.sort(key=lambda task: task["role"] != "blind")
-    return refined, ignition + early, late, []
+    return large, other, ignition + early, late, []
 
 
 def build_joint_manifest(
@@ -358,9 +343,8 @@ def build_joint_manifest(
             json.loads((Path(inventory_root) / benchmark / INDEX).read_text())
             if inventory_root is not None else staged_cells(config)
         )
-        options = dict(receipts=receipts / benchmark, slots_per_gpu=slots_per_gpu, inventory=inventory)
-        # MMseqs2 publishes each new cell one seed at a time during grid expansion.
-        options["defer_unstaged"] = benchmark == "mmseqs_natural"
+        options = dict(receipts=receipts / benchmark, slots_per_gpu=slots_per_gpu, inventory=inventory,
+                       defer_unstaged=True)
         base = build_manifest(config, **options)
         refined = build_manifest(config, stage="refine", **options) if stage == "refine" else {"tasks": []}
         waves.append(joint_waves(config, base["tasks"], refined["tasks"], options))

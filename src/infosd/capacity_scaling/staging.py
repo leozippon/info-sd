@@ -43,7 +43,7 @@ def staging_lock(root, config):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fingerprint = root / "staging_inputs.json"
         excluded = ("output_root", "checkpoint_root", "threads", "blind", "grid", "ignition_gate",
-                    PILOT_WAVE, MOE_SWEEP)
+                    "early_spine", PILOT_WAVE, MOE_SWEEP)
         settings = {k: v for k, v in config.items() if k not in excluded}
         if fingerprint.exists():
             old = {k: v for k, v in json.loads(fingerprint.read_text()).items() if k not in excluded}
@@ -115,25 +115,28 @@ def sampled_grid(config, cells, families, seed_idx, *, unstageable_cells=None):
     """Use independent random priorities per seed and preserve prefixes within each axis."""
     if not cells:
         return
-    if unstageable_cells is None:
-        unstageable_cells = {}
     rng = np.random.default_rng([config["seed"], seed_idx, 11])
     keys = rng.permutation(sorted(families))
     available = {int(k): len(families[k]) for k in keys}
     choices = {}
     grid = config["grid"]
-    depths = sorted(set(grid["depth"]["coarse_anchor"] + grid["depth"]["fine_fill"]))
+    # Retired CATH depths still define the historical family prefix when reachable.
+    depths = sorted(set(grid["depth"]["coarse_anchor"] + grid["depth"]["fine_fill"]
+                        + grid.get("staging_extra_depths", [])))
     sizes = np.sort(list(available.values()))
     breadth_width = max(grid["breadth"]["coarse_anchor"] + grid["breadth"]["fine_fill"])
-    # The shallowest slice has the most eligible families.
-    if len(sizes) - sizes.searchsorted(min(grid["breadth_depths"])) < breadth_width:
+    # A partial sweep reports unavailable cells individually through its inventory.
+    if unstageable_cells is None and len(sizes) - sizes.searchsorted(min(grid["breadth_depths"])) < breadth_width:
         raise ValueError(f"No breadth slice has {breadth_width} eligible families for the full sweep")
     counts = dict(zip(depths, len(sizes) - sizes.searchsorted(depths), strict=True))
     prefix, preserved = [], set()
-    for width in sorted(grid["depth_widths"]):
+    # Keep the original cohort prefixes when the plotted depth slices move.
+    for width in sorted(grid.get("staging_depth_widths", grid["depth_widths"])):
         reachable = [n for n, count in counts.items() if count >= width]
-        if len(reachable) < 4:
+        if unstageable_cells is None and len(reachable) < 4:
             raise ValueError(f"M={width} needs four eligible depth rungs")
+        if not reachable:
+            break
         # Extend the deeper, narrower cohort at the widest cohort's reachable anchor.
         extra = [int(k) for k in keys if k not in preserved and available[k] >= reachable[-1]]
         prefix.extend(extra[:width - len(prefix)])
@@ -147,7 +150,8 @@ def sampled_grid(config, cells, families, seed_idx, *, unstageable_cells=None):
             ]
         selected = choices[n][:m]
         if len(selected) < m:
-            unstageable_cells[cell["name"]] = {"available_families": len(selected), "required": m}
+            if unstageable_cells is not None:
+                unstageable_cells[cell["name"]] = {"available_families": len(selected), "required": m}
             continue
         planned.append((cell, selected))
     for cell, selected in planned:

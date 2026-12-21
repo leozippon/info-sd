@@ -25,8 +25,11 @@ from src.infosd.capacity_scaling.scaling_law import (
     _hill_share,
     _seed_histogram,
     _surface_rows,
+    effective_depth,
+    is_calibration_cell,
     saturation_curve,
 )
+from src.infosd.capacity_scaling.study import MAX_SEQUENCE_LENGTH, MIN_CALIBRATION_TOKENS
 from src.infosd.synthetic_pool.true_demand import domain_information_bits
 
 RESULTS = ROOT / "results/capacity_scaling"
@@ -98,9 +101,9 @@ def load_study(name, *, synthetic_root=None, truth=None):
     refresh = analyzer.has_new_receipts(root, since)
     if not refresh and path.is_file():
         summary = study.read_sealed_json(path)
-        groups = summary["fits"].values() if "alphas" in config else [summary["fits"]]
-        # Older summaries used unnormalized blind errors and lack the constant baseline.
-        refresh = any("constant_p_star" not in g["continuous"] for g in groups)
+        groups = ([summary["fits"].get(str(a), {}) for a in config["alphas"]]
+                  if "alphas" in config else [summary["fits"]])
+        refresh = any("w_shared" not in g or "constant_p_star" not in g["continuous"] for g in groups)
     elif not refresh:
         if name != SYNTHETIC or not root.is_dir():
             raise FileNotFoundError(f"No summary or run receipts in {root}")
@@ -115,12 +118,14 @@ def load_study(name, *, synthetic_root=None, truth=None):
 def completion_badge(cell, item, staged_sizes):
     """Count calibrated base rungs and show partial seed progress when below target."""
     sizes = staged_sizes or item.get("D_by_seed") or {0: item["D"]}
-    required = study.seed_count(cell, max(sizes.values()))
+    required = study.seed_count(cell, min(sizes.values()))
     by_rung = {row["rung"]: row["n_seeds"] for row in item["rungs"] if row["n_seeds"] > 0}
     base_counts = [by_rung[rung] for rung in LADDER_RUNGS if rung in by_rung]
     present_base = len(base_counts)
     full_target_base = sum(n >= required for n in base_counts)
     total_base = len(LADDER_RUNGS)
+    if not required:
+        return f"{present_base}/{total_base}", False
     if full_target_base == total_base:
         adapt = sum(n >= required for rung, n in by_rung.items() if rung not in LADDER_RUNGS)
         label = f"{total_base}/{total_base}" + (f" +{adapt}" if adapt else "")
@@ -264,15 +269,17 @@ def marginal_axes(ax, xlim, x_ticks, label):
 
 def plot_scales(ax, items, coordinates, color=KNEE):
     for item, x in zip(items, coordinates, strict=True):
+        active = item.get("role") == "blind" or is_calibration_cell(item)
+        style = dict(color=color, zorder=4) if active else dict(color=MUTED, alpha=0.28, zorder=1)
         if item["status"] == "ok":
             p, lo, hi = (item.get(k) for k in ("P_sat", "ci_lo", "ci_hi"))
             if lo is not None:
-                ax.vlines(x, lo, hi, color=color, alpha=0.65, lw=0.7)
-            ax.plot(x, p, "o", color=color, ms=3, zorder=4)
+                ax.vlines(x, lo, hi, color=style["color"], alpha=0.65 if active else 0.28, lw=0.7)
+            ax.plot(x, p, "o", ms=3, **style)
         elif item["status"] == "saturated_below_grid":
-            ax.plot(x, item["P_sat_upper_bound"], "v", color=color, mfc="none", ms=3)
+            ax.plot(x, item["P_sat_upper_bound"], "v", mfc="none", ms=3, **style)
         elif item["status"] in RIGHT_CENSORED:
-            ax.plot(x, item["P_sat_lower_bound"], "^", color=color, mfc="none", ms=3)
+            ax.plot(x, item["P_sat_lower_bound"], "^", mfc="none", ms=3, **style)
 
 
 def scale_limits(items, baseline=None):
@@ -283,14 +290,20 @@ def scale_limits(items, baseline=None):
     return min([GRID_X[0], *(v / 1.5 for v in values)]), max([GRID_X[1], *(v * 1.3 for v in values)])
 
 
-def plot_slice(ax, items, coordinates, field, fit):
+def plot_slice(ax, items, coordinates, field, fit, *, width=None):
     inter = field == "M"
+    points = [item[field] for item in items]
+    if not inter and (alpha := fit.get("alpha", 1.0)) != 1:
+        if width is None:
+            width = items[0]["M"]
+        coordinates = effective_depth(coordinates, width, alpha)
+        points = effective_depth(points, width, alpha)
     x = np.geomspace(coordinates[0], coordinates[-1], 200)
     xlim = (x[0] / 1.38, x[-1] * 1.38)
-    marginal_axes(ax, xlim, [v for v in (1, 10, 100, 1000, 10000) if xlim[0] < v < xlim[1]],
-                  r"Clusters $M$" if inter else r"Depth $n$")
+    marginal_axes(ax, xlim, [v for v in (1, 10, 100, 1000, 10000, 100000, 1000000) if xlim[0] < v < xlim[1]],
+                  r"Clusters $M$" if inter else r"Effective depth $n_{\mathrm{eff}}$")
     ax.set_ylim(scale_limits(items))
-    plot_scales(ax, items, [item[field] for item in items])
+    plot_scales(ax, items, points)
     keys = ("P_0", "B", "alpha_hat") if inter else ("P_base", "C", "n_half", "gamma")
     if all(fit.get(key) is not None for key in keys):
         if inter:
@@ -302,7 +315,7 @@ def plot_slice(ax, items, coordinates, field, fit):
         else:
             half, gamma = fit["n_half"], fit["gamma"]
             y = fit["P_base"] + fit["C"] * _hill_share(x, half, gamma)
-            half_label = f"={half:.1f}" if half <= x[-1] else r">n_{\max}"
+            half_label = f"={half:.1f}" if half <= x[-1] else r">n_{\mathrm{eff,max}}"
             label = rf"$n_{{50}}{half_label},\ k={gamma:.2f}$"
         if fit["status"] == "refused_bound_pinned":
             label += " (bound)"
@@ -369,13 +382,17 @@ def plot_collapse(ax, items, surfaces, note=None):
         if item["status"] not in RIGHT_CENSORED | {"ok", "saturated_below_grid"}:
             continue
         depths, freq = _seed_histogram(item)
-        count = freq @ _hill_share(depths, params["n_50"], params["k"]) if params else freq.sum()
+        if params:
+            pooled = effective_depth(depths, freq[depths > 1].sum(), params["alpha"])
+            count = freq @ _hill_share(pooled, params["n_50"], params["k"])
+        else:
+            count = freq.sum()
         if count >= 1:
             points.append((item, count))
         else:
             baseline_items.append(item)
     rows, counts = zip(*points) if points else ([], [])
-    label = r"$M_{\mathrm{eff}}=\sum_m s(n_m)$" if params or not points else r"Clusters $M$ (unscaled)"
+    label = r"$M_{\mathrm{eff}}=\sum_m s(n_{\mathrm{eff},m})$" if params or not points else r"Clusters $M$ (unscaled)"
     marginal_axes(ax, COLLAPSE_X, (1, 10, 100, 1000), label)
     ax.set_ylim(scale_limits(items, params["K_global_over_c"] if params else None))
     plot_scales(ax, rows, counts)
@@ -459,7 +476,7 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title):
 
     ax = fig.add_subplot(facet[1, -1])
     ax.set_axis_off()
-    ax.text(0, 0.85, r"Inter-cluster $P^*(M)$" + "\n" + r"$(K_{\mathrm{global}}+A\,[M\,s(n)]^{\alpha})/c$",
+    ax.text(0, 0.85, r"Inter-cluster $P^*(M)$" + "\n" + r"$(K_{\mathrm{global}}+A\,[M\,s(n_{\mathrm{eff}})]^{\alpha})/c$",
             transform=ax.transAxes, weight="bold", va="top", linespacing=1.25)
 
     for i, n in enumerate(depths, start=2):
@@ -475,16 +492,22 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title):
             ax.tick_params(labelleft=m == row_first[n], labelbottom=n == column_last[m])
             item = items.get(name)
             if item is not None:
+                below_floor = not is_calibration_cell(item)
                 status = plot_loss(ax, item)
                 badge, complete = completion_badge(cell, item, inventory.get(name))
+                if below_floor and not status:
+                    status = "D < 1M"
                 cell_notes(ax, status, badge, complete)
             else:
+                sizes = inventory.get(name, {})
+                below_floor = min(sizes.values(), default=MAX_SEQUENCE_LENGTH * m * n) < MIN_CALIBRATION_TOKENS
                 ax.set_facecolor(PALE)
                 label = ("Insufficient clusters" if name in inventory.get(study.UNSTAGEABLE, {})
+                         else "D < 1M" if below_floor
                          else "Staged" if name in inventory else "Unstaged")
                 ax.text(0.5, 0.50, label, transform=ax.transAxes, ha="center", va="center", size=6, color=MUTED)
 
-            if name in inventory.get(study.UNSTAGEABLE, {}) or (
+            if below_floor or name in inventory.get(study.UNSTAGEABLE, {}) or (
                 item and item["status"] in ("saturated_below_grid", "refused_no_signal")
             ):
                 dim_cell(ax)
@@ -503,7 +526,9 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title):
             fit = fits.get("intra_cluster", {})
             # Center the lower plot under its column while adding room for log ticks.
             ax = fig.add_subplot(facet[-1, j])
-            plot_slice(ax, slab, depths, "n", fit.get(str(m), fit.get(m, {"status": "refused_insufficient_data"})))
+            depth_range = [n for n in depths if (m, n) in by_coord and by_coord[m, n]["depth"]]
+            plot_slice(ax, slab, depth_range, "n", fit.get(str(m), fit.get(m, {"status": "refused_insufficient_data"})),
+                       width=m)
 
     left = facet[2, 0].get_position(fig)
     bottom = facet[-3, 0].get_position(fig)
@@ -515,16 +540,15 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title):
     space = facet[-2, 0].get_position(fig)
     fig.text((left.x0 + right.x1) / 2, (space.y0 + space.y1) / 2, P_LABEL, ha="center", va="center")
 
-    ax = fig.add_subplot(facet[-1, 0])
+    ax = fig.add_subplot(facet[-1, 0:2])
     ax.set_axis_off()
     ax.text(0, 0.87, "Intra-cluster Hill", transform=ax.transAxes, weight="bold")
-    ax.text(0, 0.61, r"$s(n)=\frac{(n-1)^k}{(n-1)^k+(n_{50}-1)^k}$", transform=ax.transAxes, fontsize=8, color=MUTED)
-    ax.text(0, 0.37, STAR_LABEL, transform=ax.transAxes, fontsize=7, color=MUTED)
-    # The two columns beside the collapse hold its fitted law when no depth slice uses them.
-    free = n_cols > 3 and not set(widths[-2:]) & set(config["grid"]["depth_widths"])
+    ax.text(0, 0.61, r"$s(n_{\mathrm{eff}})=\frac{(n_{\mathrm{eff}}-1)^k}{(n_{\mathrm{eff}}-1)^k+(n_{50}-1)^k}$",
+            transform=ax.transAxes, fontsize=8, color=MUTED)
+    ax.text(0, 0.37, r"$n_{\mathrm{eff}}=1+M^{1-\alpha}(n-1)$", transform=ax.transAxes, fontsize=8, color=MUTED)
+    ax.text(0, 0.15, STAR_LABEL, transform=ax.transAxes, fontsize=7, color=MUTED)
     plot_collapse(fig.add_subplot(facet[-1, -1]), list(items.values()),
-                  fits.get("continuous", {}),
-                  fig.add_subplot(facet[-1, n_cols - 2:n_cols]) if free else None)
+                  fits.get("continuous", {}), fig.add_subplot(facet[-1, 2:5]))
 
 
 def legend(ax, handles, *, ncol, location="lower left"):
@@ -547,6 +571,7 @@ def loss_legend(ax):
         Line2D([], [], color=MUTED, marker="|", ls="none", label=r"$P=D$ tick"),
         Line2D([], [], ls="none", label=r"$\Delta h_{\mathrm{reuse}}=H_0-L_H^{\mathrm{cal}}$"),
         Line2D([], [], ls="none", label="Base rungs (seeds/target if partial)"),
+        Line2D([], [], color=MUTED, marker="o", ls="none", alpha=0.28, label="D < 1M"),
     ]
     legend(ax, handles, ncol=7)
 
@@ -696,7 +721,7 @@ def plot_demand(fig, slot, config, summary, truth_doc, truth):
     width_plot, depth_plot = (fig.add_subplot(strip[1, j]) for j in (1, 2))
     demand_label = r"$K_{\mathrm{cluster}}^{\mathrm{true}}$ (bits)"
     width = max(config["grid"]["depth_widths"])
-    n_values = config["grid"]["breadth_depths"]
+    n_values = [n for n in config["grid"]["breadth_depths"] if n in (32, 128, 512)]
     dash_styles = ("-", "--", ":")
     for alpha, color in zip(config["alphas"], ALPHA_COLORS, strict=True):
         table = gate["K_cluster_bits"][str(alpha)]

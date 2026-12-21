@@ -135,7 +135,7 @@ def test_reconcile_keeps_fallbacks_across_long_ticks(tmp_path, monkeypatch):
     assert fleet.fleet_capacity(failed, 6300, blocked_until) == ([], set())
 
     queued = dict(job(8, fleet.QUEUED, 901, now=7000), job_name=f"{fleet.FLEET_PREFIX}queued")
-    assert tick(7000, [queued]) == [4, 4]
+    assert tick(7000, [queued]) == []
     assert blocked_until[8] == 7000 + 3600
     assert tick(10599, []) == [4, 4]
     assert tick(10600, []) == [8]
@@ -151,7 +151,7 @@ def test_reconcile_limits_launches_without_stopping_workers(tmp_path, monkeypatc
     tasks = [(f"{i}.json", dict(gpus_per_task=8)) for i in range(8)]
     prefix = fleet.FLEET_PREFIX
     jobs = [dict(job(1, status, 1200), job_name=f"{prefix}{status}") for status in (10003, 10012)]
-    for i, status in enumerate([fleet.QUEUED, 10000, 10002, fleet.QUEUED][:pending]):
+    for i, status in enumerate([10000, 10002, 10000, 10002][:pending]):
         jobs.append(dict(job(1, status, 1000 + i), job_name=f"{prefix}pending-{i}"))
     launches = []
     client = SimpleNamespace(jobs=lambda _: jobs, stop=lambda _: pytest.fail("work remains"),
@@ -159,6 +159,24 @@ def test_reconcile_limits_launches_without_stopping_workers(tmp_path, monkeypatc
     monkeypatch.setattr(fleet, "time", SimpleNamespace(time=lambda: 2000, time_ns=lambda: 2000000000000))
     assert not fleet.reconcile(client, tasks, prefix, args, threading.Event())
     assert launches == [8] * expected
+
+
+def test_one_queued_spot_worker_pauses_launches_until_it_starts(tmp_path, caplog):
+    args = SimpleNamespace(local_receipts=tmp_path, slots_per_gpu=3, repo=tmp_path, python=tmp_path / "python",
+                           remote_manifest=tmp_path / "manifest.json", remote_receipts=tmp_path)
+    write_json_with_sha256(tmp_path / "complete.json", {"complete": True})
+    tasks = [("complete.json", dict(gpus_per_task=8)), ("pending.json", dict(gpus_per_task=4))]
+    queued = dict(job(1, fleet.QUEUED, 5, now=fleet.time.time()), job_name=f"{fleet.FLEET_PREFIX}recent")
+    jobs = [queued, job(1, 10003, 50)]
+    launches = []
+    client = SimpleNamespace(jobs=lambda _: jobs, stop=lambda _: pytest.fail("work remains"),
+                             submit=lambda name, size, command: launches.append(size))
+    with caplog.at_level("INFO", logger=fleet.LOG.name):
+        assert not fleet.reconcile(client, tasks, fleet.FLEET_PREFIX, args, threading.Event())
+        assert not launches and "queued=1" in caplog.text
+        queued["status"] = 10003
+        assert not fleet.reconcile(client, tasks, fleet.FLEET_PREFIX, args, threading.Event())
+        assert launches == [4] and "queued=0" in caplog.text
 
 
 def test_list_filters_pool_and_pages(monkeypatch):
@@ -301,11 +319,14 @@ def test_fleet_recovers_and_republishes_after_new_receipt(tmp_path, monkeypatch,
     relative = Path("mmseqs_natural/seed_0/cell/dense_transformer/mlm_15/p0056k.json")
     first = dict(output_path=str(args.remote_receipts / relative), benchmark="mmseqs_natural")
     refined = dict(first, output_path=str(Path(first["output_path"]).with_name("p0217k.json")))
+    cath = dict(first, benchmark="cath_pfam_benchmark", output_path=str(args.remote_receipts / "cath.json"))
     updates, analyses = [], []
 
     def build(**kwargs):
         assert kwargs["stage"] == "refine"
-        return {"tasks": [refined if (local / relative).exists() else first]}
+        if (local / relative.with_name("p0217k.json")).exists():
+            return {"tasks": [cath]}
+        return {"tasks": [refined if (local / relative).exists() else first, cath]}
 
     class Client:
         syncs = 0
@@ -313,8 +334,10 @@ def test_fleet_recovers_and_republishes_after_new_receipt(tmp_path, monkeypatch,
 
         def sync_receipts(self, remote, local):
             self.syncs += 1
-            if self.syncs >= 3:
+            if self.syncs == 3:
                 write_json_with_sha256(local / relative, {"complete": True})
+            if self.syncs == 4:
+                write_json_with_sha256(local / relative.with_name("p0217k.json"), {"complete": True})
 
         def upload_manifest(self, local, remote, digest):
             updates.append(fleet.read_manifest(local))
@@ -329,7 +352,7 @@ def test_fleet_recovers_and_republishes_after_new_receipt(tmp_path, monkeypatch,
         ticks = 0
 
         def is_set(self):
-            return self.ticks >= 3
+            return self.ticks >= 4
 
         def wait(self, interval):
             self.ticks += 1
@@ -340,7 +363,9 @@ def test_fleet_recovers_and_republishes_after_new_receipt(tmp_path, monkeypatch,
         lambda root, benchmark, receipts, inventory: analyses.append((benchmark, inventory)),
     )
     fleet.run_fleet(Client(), args, Stop())
-    assert updates == [[first], [refined]] and analyses == [("mmseqs_natural", local / "mmseqs_natural")]
+    # A worker cannot start CATH between sealing the base rung and the next refresh.
+    assert updates == [[first], [refined], [cath]]
+    assert analyses == [("mmseqs_natural", local / "mmseqs_natural")] * 2
     assert any(record.exc_info and record.exc_info[1] is error for record in caplog.records)
 
 

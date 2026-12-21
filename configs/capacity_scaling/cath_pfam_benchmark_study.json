@@ -15,8 +15,14 @@
   },
   "grid": {
     "breadth_depths": [
+      1,
+      4,
+      8,
+      16,
       32,
+      64,
       128,
+      256,
       512
     ],
     "breadth": {
@@ -35,24 +41,28 @@
       ]
     },
     "depth_widths": [
+      512,
+      1024,
+      2048
+    ],
+    "staging_depth_widths": [
       64,
       256
     ],
+    "staging_extra_depths": [1024, 2048],
     "depth": {
       "coarse_anchor": [
         1,
         8,
         32,
         128,
-        512,
-        2048
+        512
       ],
       "fine_fill": [
         4,
         16,
         64,
-        256,
-        1024
+        256
       ]
     }
   },

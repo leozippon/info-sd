@@ -32,13 +32,14 @@ from src.infosd.capacity_scaling.staging import (
 )
 from src.infosd.capacity_scaling.study import (
     INDEX,
+    MAX_SEQUENCE_LENGTH,
+    MIN_CALIBRATION_TOKENS,
     MMSEQS_CONFIG,
     SEED_INDICES,
     UNSTAGEABLE,
     WAVES,
     cell_directory,
     load_config,
-    seed_count,
     staged_cells,
     study_cells,
 )
@@ -231,7 +232,7 @@ def source_rows(path, *, curated):
             if not any(source in tag.lower() for source in ("cath", "afdb", "pdb")):
                 raise ValueError(f"Unrecognized structural source {tag}")
             for a, b in zip(shard.offsets, shard.offsets[1:]):
-                if 50 <= b - a <= 384:
+                if 50 <= b - a <= MAX_SEQUENCE_LENGTH:
                     ca = shard.coords_ncaco[a:b, 1].copy()
                     ca[shard.coord_mask[a:b] == 0] = np.nan
                     yield None, shard.tokens[a:b].tobytes(), ca, shard.z1_3di[a:b].tobytes(), None
@@ -267,7 +268,7 @@ def pool_rows(inputs, families, *, curated, limit, forbidden_accs=frozenset()):
     for source in inputs:
         with closing(source_rows(source, curated=curated)) as rows:
             for ident, tokens, ca, z, family in rows:
-                if not 50 <= len(tokens) <= 384 or tokens.translate(None, VALID_TOKENS):
+                if not 50 <= len(tokens) <= MAX_SEQUENCE_LENGTH or tokens.translate(None, VALID_TOKENS):
                     continue
                 if ident is not None:
                     if not ident.strip() or FORBIDDEN.search(ident):
@@ -759,16 +760,12 @@ def archive(path, db, ids, labels, lengths, names=None):
     write_archive(path, tokens, lengths[ids], cluster, seq_ids=ids)
 
 
-def required_seeds(cell):
-    return seed_count(cell, cell.get("budget", 0), turning=True) if cell["role"] == "blind" else 3
-
-
-def materialize(config, db, root, lengths, pool, cells):
+def materialize(config, db, root, lengths, pool, cells, *, min_tokens=MIN_CALIBRATION_TOKENS):
     _, labels, names, _, _ = pool
     inventory = staged_cells(config)
     unstageable = inventory.get(UNSTAGEABLE, {})
     for seed_idx in SEED_INDICES:
-        selected = [c for c in cells if seed_idx < required_seeds(c) and c["name"] not in unstageable]
+        selected = [c for c in cells if c["name"] not in unstageable]
         done = {c["name"] for c in selected if cell_ready(config, c, seed_idx, inventory)}
         if len(done) == len(selected):
             continue
@@ -785,6 +782,9 @@ def materialize(config, db, root, lengths, pool, cells):
         missing = {}
         for cell, ids in chain(sampled_grid(config, grid, paired_families, seed_idx, unstageable_cells=missing),
                                blind_draws(config, blind, families, lengths, seed_idx, skip=done)):
+            d = int(lengths[ids].sum())
+            if cell["role"] == "calibration" and d < min_tokens:
+                continue
             folder = root / cell_directory(cell["name"], seed_idx)
             keys = np.unique(labels[ids])
             archive(folder / "train.npz", db, ids, labels, lengths, names)
@@ -796,7 +796,7 @@ def materialize(config, db, root, lengths, pool, cells):
                     raise ValueError(f"Insufficient seen-cluster homologs in {cell['name']}, fold {i}")
                 archive(folder / f"holdout_H_set{i}.npz", db, subset, labels, lengths, names)
                 linked_archive(seed_root / f"holdout_F_set{i}.npz", folder / f"holdout_F_set{i}.npz")
-            publish_cell(config, cell, seed_idx, inventory, int(lengths[ids].sum()))
+            publish_cell(config, cell, seed_idx, inventory, d)
         if missing:
             unstageable.update(missing)
             inventory[UNSTAGEABLE] = unstageable
@@ -804,7 +804,7 @@ def materialize(config, db, root, lengths, pool, cells):
     return inventory
 
 
-def stage(config, *, wave=None, chunk_source=None, curated=False, proxy=None):
+def stage(config, *, wave=None, chunk_source=None, curated=False, proxy=None, min_tokens=MIN_CALIBRATION_TOKENS):
     root = Path(config["data_root"])
     chunk_source = chunk_source if chunk_source is not None else config.get("chunk_source")
     if chunk_source is not None:
@@ -817,9 +817,8 @@ def stage(config, *, wave=None, chunk_source=None, curated=False, proxy=None):
         if not cells:
             raise ValueError("No dataset cells in the selected wave")
         inventory = staged_cells(config)
-        required = [(cell, i) for cell in cells for i in SEED_INDICES if i < required_seeds(cell)]
         if all(cell["name"] in inventory.get(UNSTAGEABLE, {}) or cell_ready(config, cell, i, inventory)
-               for cell, i in required):
+               for cell in cells for i in SEED_INDICES):
             return inventory
         with closing(sqlite3.connect(f"{pool_path.resolve().as_uri()}?mode=ro", uri=True)) as db:
             lengths, structured = pool_metadata(db)
@@ -836,7 +835,7 @@ def stage(config, *, wave=None, chunk_source=None, curated=False, proxy=None):
                     sequence_splits(config, db, root, pool, seed_idx)
                 write_json_with_sha256(ready, dict(seeds=list(SEED_INDICES),
                                                    F_sizes=[len(fold) for fold in pool[3]]))
-            return materialize(config, db, root, lengths, pool, cells)
+            return materialize(config, db, root, lengths, pool, cells, min_tokens=min_tokens)
 
 
 def chunk_range(value):

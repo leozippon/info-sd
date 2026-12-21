@@ -242,31 +242,34 @@ def worker_command(repo, python, manifest, count, slots_per_gpu, log_dir, name):
     )
 
 
+def current_priority(tasks):
+    return [task for task in tasks if is_priority_task(task)] or tasks
+
+
 def reconcile(client, tasks, prefix, args, stopped, blocked_until=None):
     """Size the fleet against synced receipts and drain managed workers on completion."""
     pending = []
     for relative, task in tasks:
         if not valid_receipt(args.local_receipts / relative):
             pending.append(task)
-    jobs = list(client.jobs(FLEET_PREFIX))
+    jobs = [job for job in client.jobs(FLEET_PREFIX) if job.get("resource_type") == 1]
     if not pending:
-        owned = [job for job in jobs
-                 if job.get("resource_type") == 1 and (job.get("job_name") or "").startswith(prefix)]
+        owned = [job for job in jobs if (job.get("job_name") or "").startswith(prefix)]
         active = [job for job in owned if job["status"] in ACTIVE]
         for job in active:
             client.stop(job)
         return not active and not any(job["status"] in STOPPING for job in owned)
-    pending = [task for task in pending if is_priority_task(task)] or pending
+    pending = current_priority(pending)
     now = time.time()
     active, blocked = fleet_capacity(jobs, now, blocked_until)
     # A queued job can start between listing and an unconditional stop.
     # Keep timed-out jobs in the pending budget until they leave the queue.
     in_flight = sum(job["status"] in PENDING for job in jobs)
-    launches = scale_plan(pending, active, blocked, args.slots_per_gpu)
-    budget = min(MAX_LAUNCHES_PER_TICK, max(0, MAX_PENDING_JOBS - in_flight))
-    launches = launches[:budget]
-    LOG.info("remaining=%d workers=%d in_flight=%d blocked_specs=%s launches=%s",
-             len(pending), len(active), in_flight, sorted(blocked), Counter(launches))
+    queued = sum(job["status"] == QUEUED for job in jobs)
+    budget = 0 if queued else min(MAX_LAUNCHES_PER_TICK, max(0, MAX_PENDING_JOBS - in_flight))
+    launches = scale_plan(pending, active, blocked, args.slots_per_gpu)[:budget] if budget else []
+    LOG.info("remaining=%d workers=%d in_flight=%d queued=%d blocked_specs=%s launches=%s",
+             len(pending), len(active), in_flight, queued, sorted(blocked), Counter(launches))
     for i, count in enumerate(launches):
         if stopped.is_set():
             break
@@ -368,10 +371,13 @@ def run_fleet(client, args, stopped):
                 updated = list(receipt_mapping(manifest["tasks"], args.repo, args.remote_receipts))
                 if any(task_resources(task, args.slots_per_gpu)[0] > max(SPOT_SPECS) for _, task in updated):
                     raise ValueError("Manifest task cannot fit the largest Spot worker")
-                published = write_json_with_sha256(args.manifest, manifest)
+                # Workers can finish a spine before the next sync discovers its
+                # refinements. Release CATH only after a fresh build clears both.
+                ready = current_priority(manifest["tasks"])
+                published = write_json_with_sha256(args.manifest, dict(manifest, tasks=ready))
                 if published != digest:
                     client.upload_manifest(args.manifest, args.remote_manifest, published)
-                    LOG.info("Published joint manifest with %d remaining tasks", len(updated))
+                    LOG.info("Published %d tasks out of %d remaining", len(ready), len(updated))
                 tasks, stamp, digest = updated, current, published
             done = reconcile(client, tasks, args.job_prefix, args, stopped, blocked_until)
         except RETRYABLE:

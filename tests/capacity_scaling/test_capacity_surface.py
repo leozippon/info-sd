@@ -20,8 +20,9 @@ def test_canonical_collapse_recovers_scale_law_and_scores_blind_ladders(unseen_d
     planted = dict(K_global_over_c=42000, A_over_c=82000, alpha=0.74, n_50=21, k=1.55, w=0.48)
 
     def dataset(name, counts):
-        d = sum(counts) * 180
-        t = (np.array(counts) - 1) ** 1.55
+        d = 1e6 + sum(counts) * 180
+        m_plus = sum(n > 1 for n in counts)
+        t = ((np.array(counts) - 1) * m_plus**0.26) ** 1.55
         share = t / (t + 20**1.55)
         scale = 42000 + 82000 * sum(share)**0.74
         breadth = sum(counts)**2 / sum(n**2 for n in counts)
@@ -178,13 +179,14 @@ def test_blind_scores_use_only_endpoint_anchors_and_export_signed_errors(tmp_pat
 
 def test_surface_forms_share_normalized_cells_and_score_knees_on_grid():
     def dataset(m, n):
-        share = (n - 1) ** 2 / ((n - 1) ** 2 + 15**2)
+        t = (m**0.2 * (n - 1)) ** 2
+        share = t / (t + 15**2)
         scale = 2000 + 6e4 * (m * share) ** 0.8
         # The n=4 ladders drop by just 0.025, below the observed signal threshold.
         floor = 4.075 if n == 4 else 3.9 - 0.6 * share
         rungs = [dict(P_total=p, SE=0.002, L_H_cal=canonical_loss(p, scale, 0.4, 4.1, floor, 5.6e4))
                  for p in np.geomspace(5.6e4, 4.4e8, 14)]
-        return dict(dataset=f"M{m}_n{n}", D=180 * m * n, cluster_counts=[n] * m, rungs=rungs,
+        return dict(dataset=f"M{m}_n{n}", D=1e6 + 180 * m * n, cluster_counts=[n] * m, rungs=rungs,
                     status="refused_no_signal" if n == 4 else "ok", P_sat=None if n == 4 else max(5.6e4, scale))
 
     cells = [dataset(m, n) for m in (8, 64, 512) for n in (1, 4, 16, 64, 256)]
@@ -221,7 +223,7 @@ def test_balanced_profile_and_normalized_scores_ignore_unresolved_amplitudes():
         losses = np.array([r["L_H_cal"] for r in rows])
         losses[-1] = losses.min()  # Suppress the final rebound before fitting and scoring.
         sigma = np.hypot([r["SE"] for r in rows], 0.001)
-        weights = 1 / (sigma**2 + (0.05 * max(0.30, losses[0] - losses.min()))**2)
+        weights = 1 / (sigma**2 + (0.05 * max(0.40, losses[0] - losses.min()))**2)
         phi = law.saturation_curve([r["P_total"] for r in rows], P_min=P_MIN, L_0=1, L_inf=0, **fit["params"])
         floor, top = fit["L_inf"][name], fit["L_0"][name]
         residual = losses - floor - (top - floor) * phi
@@ -243,6 +245,12 @@ def test_surface_guard_keeps_resolved_short_ladders_and_full_unsaturated_spines(
                  ("full", "refused_unsaturated", 16), ("gate", "ok", 10), ("flat", "saturated_below_grid", 10),
                  ("short", "refused_unsaturated", 8), ("pending", "refused_insufficient_rungs", 3),
              ))]
+    cells[0]["D"] = 1_000_000
+    cells.extend([
+        dict(cells[0], dataset="small", D=999_999),
+        dict(cells[0], dataset="small_seed", D_by_seed={0: 999_999, 1: 1_000_001}),
+        dict(dataset="small_rungs", rungs=[dict(r, D=999_999) for r in rows]),
+    ])
     for fit in (law.fit_continuous_capacity_surface(cells, form="constant_p_star"),
                 law.fit_demand_capacity_surface(cells, linear=True)):
         assert fit["datasets"] == ["full", "gate", "flat"]
@@ -250,8 +258,8 @@ def test_surface_guard_keeps_resolved_short_ladders_and_full_unsaturated_spines(
 
 def test_token_exponent_and_global_scale_bounds():
     cells = []
-    for d in np.geomspace(1e3, 1e6, 10):
-        scale = 2000 + 0.2 * d**1.1
+    for d in np.geomspace(1e6, 1e9, 10):
+        scale = 2000 + 0.2 * (d / 1000)**1.1
         rows = [dict(P_total=p, SE=0.001, L_H_cal=canonical_loss(p, scale, 0.5, 4.2, 3.4))
                 for p in np.geomspace(P_MIN, 1e8, 16)]
         cells.append(dict(dataset=str(d), D=d, rungs=rows, K_cluster_true_bits=scale - 2000, saturation_true=0.5))
@@ -268,7 +276,7 @@ def test_underresolved_transitions_do_not_force_step_functions():
     p = np.geomspace(1e4, 4e8, 16)
     for m in (8, 64, 512):
         for n in (1, 4, 8, 16, 32, 64, 128):
-            scale = 2e4 + 8e4 * (m * law._hill_share(n, 12, 16))**0.9
+            scale = 2e4 + 8e4 * (m * law._hill_share(1 + m**0.1 * (n - 1), 12, 16))**0.9
             loss = law.saturation_curve(p, P_star=scale, w=0.03, P_min=p[0], L_0=4.1, L_inf=3.6)
             rungs = [dict(P_total=size, L_H_cal=y, SE_3=0.02) for size, y in zip(p, loss)]
             cells.append(dict(dataset=f"M{m}_n{n}", cluster_counts={str(n): m}, rungs=rungs))
@@ -311,29 +319,34 @@ def test_surface_pools_seed_variance_once_and_preserves_observed_envelope():
 
 
 def test_surface_separates_total_demand_from_evaluated_cluster_gain():
+    assert law.effective_depth([0, 1, 3], 16, 0.5) == pytest.approx([1, 1, 9])
+    assert law.effective_depth(3, 0, 1.0) == 1
+    assert law.effective_depth(3, 16, 1.0) == 3
     params = dict(K_global_over_c=1e5, A_over_c=1e4, alpha=0.8, n_50=21, k=1,
                   L_global_inf=3.85, M_0=100, g_M=0.2, g_cluster=0.7, g_remote=0.3)
     counts = [{"1": 50}, {"1": 50, "21": 2, "201": 1}, {"21": 100}, {"21": 10000}]
     inputs = law._surface_inputs([dict(cluster_counts=c) for c in counts], "clustered_hill")
     scale, floor = law._surface_scales(params, inputs)
-    effective = np.array([0, 1 + 10 / 11, 50, 5000])
+    a, b, c = 3**0.2, 100**0.2, 10000**0.2
+    effective = np.array([0, 2*a/(a+1) + 10*a/(10*a+1), 100*b/(b+1), 10000*c/(c+1)])
     assert scale == pytest.approx(1e5 + 1e4 * effective**0.8)
-    mean = np.array([0, effective[1] / 3, 0.5, 0.5])
+    mean = effective / [1, 3, 100, 10000]
     width = np.array([50, (50 + 42 + 201)**2 / (50 + 2 * 21**2 + 201**2), 100, 10000])
     assert law._training_breadth(*inputs) == pytest.approx(width)
     remote = 0.3 * effective**2 / (100**2 + effective**2)
     assert floor == pytest.approx(3.85 + 0.2 / (1 + width / 100) - 0.7 * mean - remote)
-    assert 3.85 - 0.35 - 0.3 < floor[-1] < floor[-2]
+    assert 3.85 - 0.7 - 0.3 < floor[-1] < floor[-2]
 
 
 def test_right_censored_blind_ladder_keeps_shape_score_and_bounds_regret():
     def dataset(name, m, n, top=1e9):
-        share = (n - 1) ** 1.5 / ((n - 1) ** 1.5 + 20**1.5)
+        t = (m**0.25 * (n - 1)) ** 1.5
+        share = t / (t + 20**1.5)
         k = 4e4 + 8e4 * (m * share) ** 0.75
         level = 3.6 + 0.4 / (1 + m / 45) - 0.8 * share
         rungs = [dict(P_total=p, SE=0.002, L_H_cal=canonical_loss(p, k, 0.5, 4.2, level))
                  for p in np.geomspace(P_MIN, 1e9, 15) if p <= top]
-        return dict(dataset=name, D=m * n * 180, cluster_counts=[n] * m, rungs=rungs, scale=k, level=level)
+        return dict(dataset=name, D=1e6 + m * n * 180, cluster_counts=[n] * m, rungs=rungs, scale=k, level=level)
 
     train = [dataset(f"M{m}_n{n}", m, n) for m in (8, 32, 128, 512) for n in (1, 4, 16, 64, 256)]
     # The deepest blind ladder stops below its knee: its last rung is still falling.
@@ -530,6 +543,42 @@ def test_sparse_brackets_and_slice_intervals(tmp_path, monkeypatch):
     assert law._global_loss_bracket(ladders, widths) is None
 
 
+def test_analysis_shares_calibrated_width_with_context_and_blind_ladders(tmp_path):
+    from scripts.capacity_scaling.analyze_capacity_scaling import analyze
+    from src.infosd.capacity_scaling.study import study_cells
+
+    grid = dict(breadth_depths=[4, 8, 16, 32], depth_widths=[1024],
+                breadth=dict(coarse_anchor=[512, 1024, 2048], fine_fill=[]),
+                depth=dict(coarse_anchor=[4, 8, 16, 32], fine_fill=[]))
+    config = dict(benchmark="mmseqs_natural", grid=grid, blind=dict(D_cal=1_000, multipliers=[8]),
+                  arch="dense_transformer", objective="mlm_15", data_root=str(tmp_path), seed=1)
+    receipts = []
+    for cell in study_cells(config):
+        m, n = cell.get("M", 8), cell.get("n", 4)
+        d = m * n * 300 if cell["role"] == "calibration" else cell["budget"]
+        t = (m**0.3 * (n - 1))**1.4
+        scale = 8e4 + 4e4 * (m * t / (t + 100**1.4))**0.7 if d >= 1e6 else 9e6
+        receipts.extend(dict(dataset=cell["name"], arch=config["arch"], objective=config["objective"],
+                             config={}, D=d, cluster_counts={str(n): m}, rung=str(i), P_total=p, SE_3=0.002,
+                             L_H_cal=canonical_loss(p, scale, 0.45, 4.2, 3.6))
+                        for i, p in enumerate(np.geomspace(P_MIN, 1e9, 16)))
+    summary = analyze(receipts, config=config, bootstrap_draws=25)
+    fits = summary["fits"]
+    surface = fits["continuous"]["clustered_hill"]
+    assert surface["collapse"]["params"]["w"] == pytest.approx(0.45)
+    assert fits["w_shared"] == 0.25 and law.shared_width({}) is None
+    assert law.shared_width({"collapse": {"params": {"w": 0.2}}}) == 0.2
+    assert fits["intra_cluster"][1024]["alpha"] == pytest.approx(0.7)
+    assert surface["collapse"]["n_resolved_p_star"] == len(surface["datasets"]) == 11
+    assert len(fits["joint"]["predictions"]) == 11
+    assert len(summary["saturation"]) == 13 and len(surface["blind"]) == 1
+    assert surface["blind"][0]["w"] == pytest.approx(0.45)
+    for item in summary["saturation"]:
+        assert (item["dataset"] in surface["datasets"]) == (item["D"] >= 1e6)
+        assert item["tau_s"] == 0.25 and item["ci_lo"] <= item["ci_hi"]
+        assert item["turning_bracket"] == [0.45 * item["P_sat"], 2.2 * item["P_sat"]]
+
+
 def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(tmp_path):
     import json
 
@@ -542,9 +591,9 @@ def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(t
     config = dict(load_config(), data_root=str(tmp_path), alphas=[1.0])
     for section in ("ignition_gate", "gate2_pilot"):
         config.pop(section)
-    config["moe_sweep"] = dict(config["moe_sweep"], anchors={"M8_n32": "rung1"})
-    config["grid"] = dict(breadth_depths=[32], depth_widths=[16],
-                          breadth=dict(coarse_anchor=[8, 32, 128], fine_fill=[]),
+    config["moe_sweep"] = dict(config["moe_sweep"], anchors={"M2048_n32": "rung1"})
+    config["grid"] = dict(breadth_depths=[32], depth_widths=[4096],
+                          breadth=dict(coarse_anchor=[8, 128, 512, 2048], fine_fill=[]),
                           depth=dict(coarse_anchor=[1, 8], fine_fill=[]))
     receipts, truth = [], {}
     for cell in study_cells(config):
@@ -560,10 +609,10 @@ def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(t
                  P_total=p, D=m * n * length, seed=config["seed"], cluster_counts=[n] * m, SE_3=0.002, L_F_cal=4.1,
                  L_T=2.0, L_H_cal=canonical_loss(p, scale, 0.45, 4.2, level, 5.6e4),
                  config=dict(role="calibration"))
-            for i, p in enumerate(np.geomspace(5.6e4, 4e6, 10))
+            for i, p in enumerate(np.geomspace(5.6e4, 4e8, 14))
         )
     # Fixed-active expert receipts on the anchor stay out of the dense ladder and feed the sweep table.
-    anchor = next(r for r in receipts if r["dataset"].endswith("M8_n32") and r["rung"] == "rung1")
+    anchor = next(r for r in receipts if r["dataset"].endswith("M2048_n32") and r["rung"] == "rung1")
     for experts in config["moe_sweep"]["n_experts"]:
         receipts.append(dict(
             anchor, arch="sparse_moe", P_total=anchor["P_total"] + (experts - 2) * 3e5, P_active=anchor["P_total"],
@@ -571,7 +620,7 @@ def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(t
         ))
     summary = analyze(receipts, config=config, truth=truth, bootstrap_draws=25)
     statuses = {row["dataset"]: row["status"] for row in summary["saturation"]}
-    assert "refused_unsaturated" in statuses.values() and len(statuses) == 5
+    assert "refused_unsaturated" in statuses.values() and len(statuses) == 6
     sweep, = summary["moe_sweep"]
     assert sweep["dataset"] == anchor["dataset"] and sweep["n_experts"] == [2, 4, 8, 16, 32, 64]
     # The anchor's dense ladder stops below its knee here, so there is no matched scale to exchange against.
@@ -581,9 +630,10 @@ def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(t
             "mdl_tracking"} <= summary.keys()
     assert {"L_F_cal", "L_T"} <= summary["saturation"][0]["rungs"][0].keys()
     demand = summary["demand_surface"]
-    # Every cell enters the whole-curve fit, while two-step tracking keeps accepted knees only.
-    assert set(demand["linear"]["datasets"]) == set(statuses)
-    assert len(summary["mdl_tracking"]["cells"]) == sum(status == "ok" for status in statuses.values()) < 5
+    # The smallest cell remains visible but cannot influence any calibration or score.
+    active = {name for name in statuses if not name.endswith("M8_n32")}
+    assert set(demand["linear"]["datasets"]) == active
+    assert len(summary["mdl_tracking"]["cells"]) == sum(statuses[name] == "ok" for name in active) < 5
     assert demand["linear"]["collapse"]["params"]["c"] == pytest.approx(0.03, rel=1e-3)
     assert demand["eta_test"]["collapse"]["eta"] == pytest.approx(1, rel=1e-3)
     assert set(demand["by_alpha"]) == {"1.0"}
@@ -738,7 +788,7 @@ def test_mixed_seed_baselines_and_fold_uncertainty():
 
 def test_flat_ladders_keep_zero_amplitude_and_nonnegative_floors():
     data = [
-        dict(dataset=str(i), D=1e5 * i, rungs=[
+        dict(dataset=str(i), D=1e6 * i, rungs=[
             dict(P_total=p, L_H_cal=loss, SE_3=0.01) for p in np.geomspace(1e4, 1e8, 12)
         ]) for i, loss in enumerate((4.6, -0.1, 3.0), 1)
     ]

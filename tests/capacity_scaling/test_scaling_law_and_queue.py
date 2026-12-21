@@ -82,6 +82,7 @@ def test_saturation_and_regret(tmp_path):
             dict(
                 r,
                 dataset=f"cal_{m}_{n}",
+                D=1_000_000,
                 cluster_counts=[n] * m,
                 P_total=r["P_total"] * scale,
                 config={"role": "calibration"},
@@ -290,8 +291,16 @@ def test_clustered_law(form):
     assert shallow > deep
     assert shallow == pytest.approx(capacity(1024, 32), rel=0.005)
     assert deep == pytest.approx(capacity(64, 1024), rel=0.005)
+    def constrained_scale(counts):
+        # Keep the Hill curve identifiable as the breadth exponent hits its lower bound.
+        m, n = len(counts), counts[0]
+        if form == "logarithmic":
+            return 1e6 / m
+        t = ((n - 1) * m**0.985)**1.2
+        return 1e5 + 2e5 * (m * t / (t + 600**1.2))**0.015
+
     pinned = fit_clustered_scaling_law(
-        [dict(item, P_sat=1e6 / len(item["cluster_counts"])) for item in items], form
+        [dict(item, P_sat=constrained_scale(item["cluster_counts"])) for item in items], form
     )
     assert pinned["status"] == "refused_bound_pinned"
     # A constrained diagnostic curve can still be drawn, but cannot drive extrapolation.

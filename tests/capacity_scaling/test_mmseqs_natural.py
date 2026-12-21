@@ -162,15 +162,29 @@ def test_structural_folds_span_quantiles_and_homolog_cap():
     assert stage.screen([(1, 0.51, 1.0)], parent, mode="structure") == {1}
 
 
-def test_rectangular_grid_preserves_staged_draws():
-    config = load_config(MMSEQS_CONFIG)
-    config["blind"]["D_cal"] = 4096
-    config["blind"]["sequence_random_budgets"] = [16_000, 32_000, 64_000]
+@pytest.mark.parametrize(("study", "fingerprints"), [
+    ("mmseqs_natural", (
+        "ce199a730d96f4917a2f0df5d0526f6f6d3c1420a345813823223ec28519b76c",
+        "c16fc468d923135a48cc814d7857c39e27e76447a9ade733743151afd219c76a",
+        "a5759e1d602c84c654ce771321e3da0aefbdddcd90b362123feb99a3c51c9053",
+    )),
+    ("cath_pfam_benchmark", (
+        "4636f102eab9b2f210705022d3c0ccb61e43ed248135bceec467d42f5ebf9ecd",
+        "f9fd5e3a87eba679b862db43e23113fc58cfe66820a7b53dea44474e5933534c",
+        "ee8b1b909d5f42254cde98be56d2765040c238cc201753da45a4cb5297b2a8a3",
+    )),
+])
+def test_rectangular_grid_preserves_staged_draws(study, fingerprints):
+    config = load_config(MMSEQS_CONFIG.with_name(f"{study}_study.json"))
+    if "blind" in config:
+        config["blind"]["D_cal"] = 4096
+        config["blind"]["sequence_random_budgets"] = [16_000, 32_000, 64_000]
     cells = list(study_cells(config))
     grid = [c for c in cells if c["role"] == "calibration"]
     blind = [c for c in cells if c["role"] == "blind"]
-    assert len(grid) == 81 and len(blind) == 11
-    assert config["grid"]["depth_widths"] == [64, 256]
+    assert len(grid) == 81 and len(blind) == (11 if study == "mmseqs_natural" else 0)
+    assert config["grid"]["depth_widths"] == [512, 1024, 2048]
+    assert config["grid"]["staging_depth_widths"] == [64, 256]
     assert {(c["M"], c["n"]) for c in grid} == {
         (m, n) for m in (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
         for n in (1, 4, 8, 16, 32, 64, 128, 256, 512)
@@ -180,23 +194,26 @@ def test_rectangular_grid_preserves_staged_draws():
     sizes = np.repeat([2048, 1024, 512, 256, 128, 32], np.diff([0, 9, 48, 238, 700, 2035, 2200]))
     families = dict(enumerate(np.split(np.arange(sizes.sum()), sizes.cumsum()[:-1])))
     lengths = np.full(sizes.sum(), 64)
-    # Hash the ordered names and every selected row ID against the pre-expansion sampler.
-    for seed, expected in enumerate((
-        "f3ac21c36e088e8785dda36713961477075e0e1d5c70aa8e4cfb500ef2c32b48",
-        "aee1b5ecfb69226dec2b49f157532efc4af10bddf5071713b88124b4691729dd",
-        "5336988bbca85bf8883736b4a2e19ee30d2882ae21e6bf032258e9268f3f0758",
-    )):
-        existing = [(c, rows) for c, rows in sampled_grid(config, grid, families, seed)
-                    if c["depth"] or c["n"] in (32, 128, 512)]
-        assert len(existing) == 34
-        existing.extend((c, rows) for c, rows in stage.blind_draws(config, blind, families, lengths, seed)
-                        if "multiplier" in c)
-        assert len(existing) == 42
+    # Hash every available pre-expansion draw, including all 11 blind targets.
+    if study == "cath_pfam_benchmark":
+        grid = [c for c in grid if c["M"] in (64, 256) or c["n"] in (32, 128, 512)]
+    for seed, expected in enumerate(fingerprints):
+        existing = list(sampled_grid(config, grid, families, seed))
+        existing.extend(stage.blind_draws(config, blind, families, lengths, seed))
+        assert len(existing) == (84 if study == "mmseqs_natural" else 34)
         digest = sha256()
         for cell, ids in existing:
             digest.update(cell["name"].encode())
             digest.update(ids.astype("<i8", copy=False).tobytes())
         assert digest.hexdigest() == expected
+
+
+def test_cath_retired_depths_still_anchor_the_original_prefix():
+    config = load_config(MMSEQS_CONFIG.with_name("cath_pfam_benchmark_study.json"))
+    families = {k: np.arange(k * 2048, k * 2048 + (2048 if k < 64 else 1024)) for k in range(256)}
+    cell = next(c for c in study_cells(config) if c["M"] == 64 and c["n"] == 32)
+    _, ids = next(sampled_grid(config, [cell], families, 0, unstageable_cells={}))
+    assert set(ids // 2048) == set(range(64))
 
 
 def test_sequence_draws_use_individual_rows_and_close_exact_budgets():
@@ -251,6 +268,9 @@ def test_seeded_grid_preserves_geometry_and_nested_depth():
         list(sampled_grid(cfg, cells, dict(list(families.items())[1:]), 0))
     with pytest.raises(ValueError, match="four eligible depth rungs"):
         list(sampled_grid(cfg, cells, {k: rows[:3] for k, rows in families.items()}, 0))
+    unavailable = {}
+    assert not list(sampled_grid(cfg, cells, {0: families[0]}, 0, unstageable_cells=unavailable))
+    assert unavailable == {c["name"]: {"available_families": 1, "required": 2} for c in cells}
 
 
 def test_deeper_narrow_cohort_stays_paired_when_wide_cell_is_unreachable():
@@ -348,6 +368,11 @@ def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
     inventory = stage.stage(config)
     root = tmp_path / "staged"
     assert inventory["unstageable_cells"] == {"mmseqs_natural_M8_n8": {"available_families": 0, "required": 8}}
+    assert set(inventory) == {"blind_natural_8x", "unstageable_cells"}
+    assert not list(root.glob("seed_*/mmseqs_natural_*"))
+    inventory = stage.stage(config, min_tokens=0)
+    assert inventory["mmseqs_natural_M8_n4"] == dict.fromkeys(("0", "1", "2"), 8 * 4 * 50)
+    timestamps = {p: p.stat().st_mtime_ns for p in root.rglob("*.npz")}
     # Adding a sequence draw to an already published grid must leave all ready cells alone.
     inventory["unstageable_cells"]["mmseqs_natural_M64_n1024"] = {"available_families": 0, "required": 64}
     stage.write_json(root / stage.INDEX, inventory)
@@ -362,6 +387,7 @@ def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
     monkeypatch.setattr(stage, "publish_cell", record_publication)
     inventory = stage.stage(config)
     assert published == [("sequence_random", i, 4000) for i in range(3)]
+    assert all(p.stat().st_mtime_ns == stamp for p, stamp in timestamps.items())
     assert set(inventory["unstageable_cells"]) == {"mmseqs_natural_M8_n8"}
     for name, sizes in inventory.items():
         if name == "unstageable_cells":

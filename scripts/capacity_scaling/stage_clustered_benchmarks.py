@@ -23,6 +23,7 @@ from src.infosd.capacity_scaling.staging import (
 )
 from src.infosd.capacity_scaling.study import (
     DEFAULT_CONFIG,
+    MIN_CALIBRATION_TOKENS,
     SEED_INDICES,
     TRUTH,
     WAVES,
@@ -115,8 +116,6 @@ def stage_alpha(config, ham, cells, folder, seed_idx, inventory, device):
             synthetic_archive(path, solver, ids, used, 1000 * (i + 1) + (100 if tier == "F" else 0))
             holds[tier, i] = path
     for cell in cells:
-        if cell_ready(config, cell, seed_idx, inventory):
-            continue
         folder = Path(config["data_root"]) / cell_directory(cell["name"], seed_idx)
         for (tier, i), path in holds.items():
             linked_archive(path, folder / f"holdout_{tier}_set{i}.npz")
@@ -127,7 +126,7 @@ def stage_alpha(config, ham, cells, folder, seed_idx, inventory, device):
         publish_cell(config, cell, seed_idx, inventory, m * n * solver.seq_len)
 
 
-def stage_synthetic(config, *, wave=None, cells=None, device="cpu", truth=False):
+def stage_synthetic(config, *, wave=None, cells=None, device="cpu", truth=False, min_tokens=MIN_CALIBRATION_TOKENS):
     root = Path(config["data_root"])
     all_cells = list(study_cells(config))
     selected = select_cells(all_cells, wave, cells)
@@ -146,13 +145,15 @@ def stage_synthetic(config, *, wave=None, cells=None, device="cpu", truth=False)
         inventory = staged_cells(config)
         for i in wave_seed_indices(config, wave):
             for alpha, alpha_cells in by_alpha.items():
-                if all(cell_ready(config, c, i, inventory) for c in alpha_cells):
+                pending = [c for c in alpha_cells if not cell_ready(config, c, i, inventory)
+                           and c["M"] * c["n"] * pool.seq_len >= min_tokens]
+                if not pending:
                     continue
                 # Every wave draws from the full pool, so a pilot cell is the same dataset as its grid cell.
                 ham = build_synthetic_hamiltonian(synthetic_pool_config(config, alpha, i),
                                                   n_families=seen + 3 * 128, n_seen_families=seen, device=device)
                 folder = root / f"seed_{i}" / f"alpha_{alpha:g}".replace(".", "p")
-                stage_alpha(config, ham, alpha_cells, folder, i, inventory, device)
+                stage_alpha(config, ham, pending, folder, i, inventory, device)
         if truth:
             write_truth(config, root / TRUTH)
     return inventory

@@ -17,12 +17,14 @@ from src.infosd.capacity_scaling.study import (
     CONFIGS,
     INDEX,
     JOINT_STUDIES,
+    MIN_CALIBRATION_TOKENS,
     MMSEQS_CONFIG,
     MOE_SWEEP,
     P0_STUDIES,
     cell_directory,
     completes_right_edge,
     gpu_allocation,
+    is_priority_task,
     load_config,
     seed_count,
     study_cells,
@@ -37,14 +39,18 @@ def test_aligned_studies_and_rounding():
         cfg = load_config(path)
         cells = list(study_cells(cfg))
         a = [c for c in cells if c.get("alpha") in (None, 0.5) and "M" in c]
-        for n in (32, 128, 512):
+        depths = [1, 4, 8, 16, 32, 64, 128, 256, 512]
+        assert cfg["grid"]["breadth_depths"] == depths
+        assert cfg["grid"]["depth_widths"] == [512, 1024, 2048]
+        for n in depths:
             assert sorted(c["M"] for c in a if c["n"] == n and c["breadth"]) == [
                 8, 16, 32, 64, 128, 256, 512, 1024, 2048,
             ]
-        depths = [1, 4, 8, 16, 32, 64, 128, 256, 512]
-        if path != MMSEQS_CONFIG:
-            depths.extend([1024, 2048])
-            assert all(c["role"] == "calibration" for c in cells)
+        retained = {(c["M"], c["n"]) for c in a if c["n"] > 512}
+        assert retained == ({(m, n) for m in (16, 64, 256) for n in (1024, 2048)} if "alphas" in cfg else set())
+        assert len(cells) == {"synthetic_benchmark": 261, "mmseqs_natural": 92, "cath_pfam_benchmark": 81}[
+            cfg["benchmark"]
+        ]
         for m in cfg["grid"]["depth_widths"]:
             assert sorted(c["n"] for c in a if c["M"] == m and c["depth"]) == depths
         assert len([c for c in cells if "ignition_gate" in c["waves"]]) == (12 if "alphas" in cfg else 0)
@@ -89,7 +95,7 @@ def publish_ladder(config, cell, d, indices, *, knee=13e6, level=3.0, rungs=LADD
             ))
 
 
-def test_tiered_base_and_refinement(tmp_path):
+def test_three_seed_base_and_refinement(tmp_path):
     config, cells, inventory = staged_config(tmp_path)
     tasks = build_manifest(config)["tasks"]
     by_name = {}
@@ -101,10 +107,10 @@ def test_tiered_base_and_refinement(tmp_path):
     medium = "mmseqs_natural_M256_n128"
     assert len(by_name["mmseqs_natural_M64_n512"]) == 3 * len(LADDER_RUNGS)
     assert len(by_name["mmseqs_natural_M512_n32"]) == 3 * len(LADDER_RUNGS)
-    assert len(by_name[medium]) == len(LADDER_RUNGS)
-    for multiplier, k in ((8, 3), (16, 2), (32, 3), (64, 3), (128, 3)):
+    assert len(by_name[medium]) == 3 * len(LADDER_RUNGS)
+    for multiplier in (8, 16, 32, 64, 128):
         name = f"blind_natural_{multiplier}x"
-        assert len(by_name[name]) == k * len(LADDER_RUNGS)
+        assert len(by_name[name]) == 3 * len(LADDER_RUNGS)
         assert {task["D"] for task in by_name[name]} == {4_000_000 * multiplier}
 
     for cap in (16, 64):
@@ -119,14 +125,15 @@ def test_tiered_base_and_refinement(tmp_path):
                                                                   or "_M2048_" in n)}
     ranks = [2 - (t["dataset"] in edge) - (t["rung"] in LADDER_RUNGS[-3:]) for t in tasks]
     assert ranks == sorted(ranks) and set(ranks) == {0, 1, 2}
-    assert all(len(by_name[name]) == 3 * len(LADDER_RUNGS) for name in edge)
+    assert by_name.keys() == {name for name in cells if min(inventory[name].values()) >= MIN_CALIBRATION_TOKENS}
+    assert all(len(group) == 3 * len(LADDER_RUNGS) for group in by_name.values())
 
     small = "mmseqs_natural_M64_n512"
     publish_ladder(config, cells[small], inventory[small], [0])
     assert small in build_manifest(config, stage="refine")["unrefined_cells"]
     publish_ladder(config, cells[small], inventory[small], [1, 2])
-    publish_ladder(config, cells["blind_natural_16x"], inventory["blind_natural_16x"], [0, 1])
-    publish_ladder(config, cells[medium], inventory[medium], [0])
+    publish_ladder(config, cells["blind_natural_16x"], inventory["blind_natural_16x"], range(3))
+    publish_ladder(config, cells[medium], inventory[medium], range(3))
     publish_ladder(config, cells["blind_natural_128x"], inventory["blind_natural_128x"], [0, 1, 2])
     refined = build_manifest(config, stage="refine")
     assert small not in refined["unrefined_cells"]
@@ -139,11 +146,8 @@ def test_tiered_base_and_refinement(tmp_path):
             cfg = ladder_config(t["arch"], t["rung"])
             assert cfg.head_dim == 64 and 24 <= cfg.d_model / cfg.n_layers <= 40
             assert 0.45 * 13e6 < t["P_total"] < 2.2 * 13e6
-            if 0.5 * 13e6 <= t["P_total"] <= 2.0 * 13e6:
-                assert {a["seed_idx"] for a in adaptive if a["rung"] == t["rung"]} == indices
-        for t in new:
-            if t["rung"] in LADDER_RUNGS:
-                assert 0.5 * 13e6 <= t["P_total"] <= 2.0 * 13e6
+            assert {a["seed_idx"] for a in adaptive if a["rung"] == t["rung"]} == indices
+        assert new == adaptive
     path = tmp_path / "manifest.json"
     write_json_with_sha256(path, refined)
     assert read_manifest(path) == refined["tasks"]
@@ -161,11 +165,12 @@ def test_gate_two_pilot_and_expert_sweep_manifests(tmp_path):
     # The pilot needs only its own cells and seed 0 staged, before the rest of the grid exists.
     staged = {c["name"]: {"0": inventory[c["name"]]["0"]} for c in pilot}
     tasks = build_manifest(config, "gate2_pilot", inventory=staged)["tasks"]
-    assert len(tasks) == 80 and {t["seed_idx"] for t in tasks} == {0}
-    assert {t["dataset"] for t in tasks} == set(staged) and {t["rung"] for t in tasks} == set(LADDER_RUNGS)
+    assert len(tasks) == 64 and {t["seed_idx"] for t in tasks} == {0}
+    assert {t["dataset"] for t in tasks} == set(staged) - {"synthetic_benchmark_alpha_1_M64_n16"}
+    assert {t["rung"] for t in tasks} == set(LADDER_RUNGS)
     assert {(t["arch"], t["objective"], t["D"] % 384) for t in tasks} == {("dense_transformer", "mlm_15", 0)}
     named = build_manifest(config, names=["alpha_1_M64_n128", "alpha_0p5_M8_n32"])["tasks"]
-    assert {t["dataset"].split("benchmark_")[1] for t in named} == {"alpha_1_M64_n128", "alpha_0p5_M8_n32"}
+    assert {t["dataset"].split("benchmark_")[1] for t in named} == {"alpha_1_M64_n128"}
     with pytest.raises(ValueError, match="No cell matches"):
         build_manifest(config, names=["M3_n3"])
     with pytest.raises(ValueError, match="Stage"):
@@ -201,23 +206,42 @@ def test_gate_two_pilot_and_expert_sweep_manifests(tmp_path):
 def test_mmseqs_full_spine_survives_agreeing_anchors(tmp_path):
     config, cells, inventory = staged_config(tmp_path)
     for n in (8, 32):
-        name = f"mmseqs_natural_M64_n{n}"
+        name = f"mmseqs_natural_M512_n{n}"
         publish_ladder(config, cells[name], inventory[name], range(3))
-    assert build_scaling_manifest.saturation_cutoffs(
-        config, list(cells.values()), inventory, Path(config["output_root"]), rung_counts(config)
-    ) == {}
     manifest = build_manifest(config)
     assert not manifest["saturated_depth_cells"]
-    assert {t["dataset"] for t in manifest["tasks"]} == cells.keys() - {
-        "mmseqs_natural_M64_n8", "mmseqs_natural_M64_n32"
-    }
+    assert {t["dataset"] for t in manifest["tasks"]} == {
+        name for name in cells if min(inventory[name].values()) >= MIN_CALIBRATION_TOKENS
+    } - {"mmseqs_natural_M512_n8", "mmseqs_natural_M512_n32"}
 
 
-def test_adaptive_rungs_use_turning_seeds_even_outside_three_nearest(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stage", ["base", "refine"])
+def test_calibration_threshold_skips_small_cells_and_defers_unknown_sizes(tmp_path, stage):
+    config, cells, inventory = staged_config(tmp_path)
+    small, borderline, eligible = (f"mmseqs_natural_{key}" for key in ("M8_n1", "M128_n32", "M256_n32"))
+    options = dict(stage=stage, names=[small, borderline, eligible], inventory=inventory)
+    del inventory[small]
+    inventory[borderline]["0"] = MIN_CALIBRATION_TOKENS - 1
+    inventory[eligible] = dict.fromkeys(("0", "1", "2"), MIN_CALIBRATION_TOKENS)
+    if stage == "refine":
+        for name in (borderline, eligible):
+            publish_ladder(config, cells[name], inventory[name], range(3))
+    result = build_manifest(config, **options)
+    assert {t["dataset"] for t in result["tasks"]} == {eligible}
+    assert not result["unrefined_cells"] and not result["pending_staging"]
+    del inventory[borderline]
+    assert build_manifest(config, defer_unstaged=True, **options)["pending_staging"] == [borderline]
+    with pytest.raises(ValueError, match="Stage"):
+        build_manifest(config, **options)
+    assert seed_count(cells[small], MIN_CALIBRATION_TOKENS - 1, turning=stage == "refine") == 0
+    assert seed_count(cells["blind_natural_16x"], 1, turning=stage == "refine") == 3
+
+
+def test_adaptive_rungs_use_all_seeds_throughout_wider_bracket(tmp_path, monkeypatch):
     config = load_config()
     cell = dict(role="calibration", M=256)
     spine = {"near_below": 95, "near_above": 105, "nearest": 100}
-    adaptive = {"outside_below": 48, "inside_below": 51, "inside_above": 195}
+    adaptive = {"below": 44, "left": 48, "right": 215, "above": 221}
     monkeypatch.setattr(build_scaling_manifest, "ladder_receipts", lambda *args: [object()])
     monkeypatch.setattr(build_scaling_manifest, "estimate_saturation_scale",
                         lambda *a, **k: dict(status="ok", P_sat=100, turning_bracket=(45, 220)))
@@ -225,36 +249,60 @@ def test_adaptive_rungs_use_turning_seeds_even_outside_three_nearest(tmp_path, m
                         lambda *a: [SimpleNamespace(rung=rung) for rung in adaptive])
     monkeypatch.setattr(build_scaling_manifest, "backbone_parameter_count", lambda cfg: adaptive[cfg.rung])
     tasks = list(build_scaling_manifest.turning_tasks(config, cell, {"0": 6_000_000}, tmp_path, spine))
-    assert {i for r, _, i in tasks if r == "outside_below"} == {0}
-    for rung in ("inside_below", "inside_above"):
-        assert {i for r, _, i in tasks if r == rung} == {0, 1, 2}
+    assert tasks == [(r, adaptive[r], i) for r in ("left", "right") for i in range(3)]
+    assert not list(build_scaling_manifest.turning_tasks(config, cell, {"0": 900_000}, tmp_path, spine))
 
 
-def test_cath_censored_and_right_edge_extensions_lead_promoted_wave(tmp_path):
+def test_refinement_uses_complete_cohort_widths_even_for_named_subset(tmp_path, monkeypatch):
+    config, cells, inventory = staged_config(tmp_path, CONFIGS / "synthetic_benchmark_study.json")
+    complete = ["alpha_0p5_M512_n16", "alpha_0p5_M64_n128", "alpha_1_M256_n512", "alpha_0p7_M512_n32"]
+    for key in complete + ["alpha_1_M8_n1", "alpha_1_M512_n64"]:
+        name = f"synthetic_benchmark_{key}"
+        publish_ladder(config, cells[name], inventory[name], [0] if key.endswith("_n64") else range(3))
+    widths = {}
+
+    def surface(items):
+        alpha = cells[items[0]["dataset"]]["alpha"]
+        assert all(cells[r["dataset"]]["alpha"] == alpha for r in items)
+        assert len(items) == (2 if alpha == 0.5 else 1)
+        return {"collapse": {"params": {"w": alpha - 0.3}}} if alpha != 0.7 else {}
+
+    def estimate(rows, *, bootstrap_draws, fixed_width):
+        widths[cells[rows[0]["dataset"]]["alpha"]] = fixed_width
+        return {"status": "refused_unidentified"}
+
+    monkeypatch.setattr(build_scaling_manifest, "fit_continuous_capacity_surface", surface)
+    monkeypatch.setattr(build_scaling_manifest, "estimate_saturation_scale", estimate)
+    build_manifest(config, stage="refine", names=complete[1:])
+    assert widths == {0.5: 0.2, 0.7: None, 1.0: 0.25}
+
+
+def test_cath_censored_and_right_edge_extensions_lead_only_within_priority_two(tmp_path):
     config, cells, inventory = staged_config(tmp_path, CONFIGS / "cath_pfam_benchmark_study.json")
-    censored, edge, small, singleton = (
-        f"cath_pfam_benchmark_{suffix}" for suffix in ("M256_n256", "M1024_n128", "M8_n32", "M64_n1")
+    censored, edge, small = (
+        f"cath_pfam_benchmark_{suffix}" for suffix in ("M256_n256", "M1024_n128", "M64_n128")
     )
     prefix = LADDER_RUNGS[:LADDER_RUNGS.index("p184m") + 1]
-    publish_ladder(config, cells[censored], inventory[censored], [0], knee=250e6, rungs=prefix)
-    for name in (small, singleton):
-        publish_ladder(config, cells[name], inventory[name], range(3), knee=1e6, rungs=prefix)
+    publish_ladder(config, cells[censored], inventory[censored], range(3), knee=250e6, rungs=prefix)
+    publish_ladder(config, cells[small], inventory[small], range(3), knee=1e6, rungs=prefix)
 
-    def promoted_tasks():
-        base = build_manifest(config, names=[small, singleton, censored, edge])
-        return build_scaling_manifest.joint_waves(config, base["tasks"], [], {})[1]
+    def cath_tasks():
+        base = build_manifest(config, names=[small, censored, edge])
+        *first, deferred = build_scaling_manifest.joint_waves(config, base["tasks"], [], {})
+        assert not any(first) and all(t["priority"] == 1 for t in deferred)
+        assert not is_priority_task(dict(deferred[0], priority="P0"))
+        return deferred
 
-    promoted = promoted_tasks()
-    assert {(t["dataset"], t["rung"]) for t in promoted[:4]} == {
-        (name, rung) for name in (censored, edge) for rung in ("p292m", "p436m")
+    tasks = cath_tasks()
+    assert {(t["dataset"], t["rung"], t["seed_idx"]) for t in tasks[:12]} == {
+        (name, rung, i) for name in (censored, edge) for rung in ("p292m", "p436m") for i in range(3)
     }
-    assert all(t["priority"] == "P0" for t in promoted[:4])
-    assert {small, singleton} <= {t["dataset"] for t in promoted[4:]}
-    assert run_queue(promoted, range(4), dry_run=True, max_tasks=4) == [t["output_path"] for t in promoted[:4]]
-    publish_ladder(config, cells[censored], inventory[censored], [0], knee=250e6, rungs=["p292m"])
-    remaining = promoted_tasks()
-    assert [t["rung"] for t in remaining if t["dataset"] == censored] == ["p436m"]
-    assert any(t["dataset"] == censored for t in remaining[:3])
+    assert small in {t["dataset"] for t in tasks[12:]}
+    assert run_queue(tasks, range(4), dry_run=True, max_tasks=4) == [t["output_path"] for t in tasks[:4]]
+    publish_ladder(config, cells[censored], inventory[censored], range(3), knee=250e6, rungs=["p292m"])
+    remaining = cath_tasks()
+    assert [t["rung"] for t in remaining if t["dataset"] == censored] == ["p436m"] * 3
+    assert any(t["dataset"] == censored for t in remaining[:9])
 
 
 def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path):
@@ -272,26 +320,35 @@ def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path)
     p1 = JOINT_STUDIES[-1]
     dense = [t for t in before["tasks"] if t["benchmark"] == synthetic and t["arch"] == "dense_transformer"]
     synthetic_cells = studies[synthetic][1]
-    assert len(synthetic_cells) == 153 and {c["alpha"] for c in synthetic_cells.values()} == {0.5, 0.7, 1.0}
+    assert len(synthetic_cells) == 261 and {c["alpha"] for c in synthetic_cells.values()} == {0.5, 0.7, 1.0}
     assert {(t["dataset"], t["seed_idx"], t["rung"]) for t in dense} == {
-        (name, seed, rung) for name in synthetic_cells for seed in range(3) for rung in LADDER_RUNGS
+        (name, seed, rung) for name in synthetic_cells if min(studies[synthetic][2][name].values()) >= MIN_CALIBRATION_TOKENS
+        for seed in range(3) for rung in LADDER_RUNGS
     }
     assert all(t["D"] == 384 * synthetic_cells[t["dataset"]]["M"] * synthetic_cells[t["dataset"]]["n"] for t in dense)
     assert len({t["dataset"] for t in before["tasks"] if t["role"] == "blind"}) == 11
     assert {t["arch"] for t in before["tasks"]} == {"dense_transformer"}
 
-    for benchmark, name in ((natural, f"{natural}_M8_n32"), (synthetic, f"{synthetic}_alpha_0p5_M16_n8")):
+    for benchmark, name in ((natural, f"{natural}_M512_n32"), (synthetic, f"{synthetic}_alpha_0p5_M64_n128"),
+                            (p1, f"{p1}_M1024_n128")):
         config, cells, inventory = studies[benchmark]
         cell, measured = cells[name], inventory[name]
         publish_ladder(config, cell, measured, range(seed_count(cell, max(measured.values()))))
     config, cells, inventory = studies[synthetic]
-    name = f"{synthetic}_alpha_0p5_M16_n32"
+    name = f"{synthetic}_alpha_0p5_M512_n256"
     publish_ladder(config, cells[name], inventory[name], range(3))
     after = build_joint_manifest(**opts)
     tasks = after["tasks"]
     refinement = [i for i, t in enumerate(tasks) if t["benchmark"] in P0_STUDIES and t["rung"] not in LADDER_RUNGS]
     assert refinement == list(range(len(refinement)))
     assert {tasks[i]["benchmark"] for i in refinement} == set(P0_STUDIES)
+    assert {tasks[i]["dataset"] for i in refinement[:3]} <= {f"{natural}_M512_n32", name}
+    order = [tasks[i]["dataset"].endswith("_M64_n128") for i in refinement]
+    assert order == sorted(order) and any(order)
+    assert [t["priority"] for t in tasks] == sorted(t["priority"] for t in tasks)
+    assert all(t["priority"] == int(t["benchmark"] == p1) for t in tasks)
+    assert any(t["priority"] == 1 and t["rung"] not in LADDER_RUNGS for t in tasks)
+    assert all(t["D"] >= MIN_CALIBRATION_TOKENS for t in tasks)
     # Even when consecutive depth anchors agree, all synthetic replicates stay in the queue.
     assert not after["studies"][synthetic]["saturated_depth_cells"]
     assert sum(t["dataset"] == f"{synthetic}_alpha_0p5_M16_n256" for t in tasks) == 3 * len(LADDER_RUNGS)
@@ -302,9 +359,7 @@ def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path)
         name = t["benchmark"]
         cell = studies[name][1][t["dataset"]]
         if name == p1:
-            promoted = t["P_total"] >= 13_333_440 or t["dataset"] == f"{p1}_M1024_n128"
-            assert (t.get("priority") == "P0") == promoted
-            waves[0 if promoted else 2].append(t)
+            waves[2].append(t)
             continue
         membership = cell["waves"]
         early = any(w in membership for w in ("blind", "coarse_anchor")) or (
@@ -314,14 +369,12 @@ def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path)
         )
         waves[0 if early else 1].append(t)
     assert tasks[len(refinement):] == sum(waves, [])
-    for wave, studies_in_wave in zip(waves[:2], (JOINT_STUDIES, P0_STUDIES), strict=True):
-        assert {t["benchmark"] for t in wave[:12]} == {t["benchmark"] for t in wave[-12:]} == set(studies_in_wave)
-    # The worker must admit the promoted task while P0 is pending and still gate the deferred one.
-    promoted = next(t for t in waves[0] if t["dataset"] == f"{p1}_M64_n64")
+    for wave in waves[:2]:
+        assert {t["benchmark"] for t in wave} == set(P0_STUDIES)
     pending = waves[1][0]
-    assert run_queue([waves[2][0], promoted, pending], range(4), dry_run=True) == [
-        promoted["output_path"], pending["output_path"],
-    ]
+    assert run_queue([waves[2][0], pending], range(4), dry_run=True) == [pending["output_path"]]
+    write_json_with_sha256(Path(pending["output_path"]), {"complete": True})
+    assert run_queue([waves[2][0], pending], range(4), dry_run=True) == [waves[2][0]["output_path"]]
     assert len({t["output_path"] for t in tasks}) == len(tasks)
     for t in tasks:
         tail = Path(t["benchmark"]) / f"seed_{t['seed_idx']}" / t["dataset"] / t["arch"] / t["objective"]
@@ -332,12 +385,18 @@ def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path)
 
     # An older staged inventory can still drive the joint fleet during expansion.
     inventory = studies[natural][2]
-    missing = ["blind_natural_seq_16m", "mmseqs_natural_M8_n1"]
+    missing = ["blind_natural_seq_16m", "mmseqs_natural_M128_n32"]
     del inventory[missing[0]]
     del inventory[missing[1]]["2"]
     inventory["unstageable_cells"] = {"mmseqs_natural_M64_n2048": {}}
     write_json_with_sha256(local / natural / INDEX, inventory)
+    for study in (p1, synthetic):
+        staged = studies[study][2]
+        del staged[next(name for name in staged if name.endswith("_M256_n32"))]
+        write_json_with_sha256(local / study / INDEX, staged)
     partial = build_joint_manifest(**opts, stage="base")
+    for study in (p1, synthetic):
+        assert len(partial["studies"][study]["pending_staging"]) == 1
     assert partial["studies"][natural]["pending_staging"] == missing
     assert not partial["studies"][natural]["unstageable_cells"]
     assert all(t["arch"] == "dense_transformer" and t["dataset"] not in missing for t in partial["tasks"])
@@ -391,7 +450,7 @@ def test_analysis_pairs_pruned_depth_counts_and_caps(tmp_path):
 def test_unstageable_breadth_and_depth_are_reported_and_skipped(tmp_path):
     config, cells, inventory = staged_config(tmp_path)
     excluded = {
-        "mmseqs_natural_M256_n512": {"available_families": 238, "required": 256},
+        "mmseqs_natural_M128_n512": {"available_families": 100, "required": 128},
         "mmseqs_natural_M2048_n512": {"available_families": 450, "required": 2048},
     }
     available = "mmseqs_natural_M64_n512"
@@ -443,10 +502,10 @@ def test_pilot_stages_and_schedules_in_an_overridden_scratch_root(tmp_path, monk
     monkeypatch.setattr(staging, "build_synthetic_hamiltonian", lambda cfg, *, n_families, n_seen_families, device: (
         SimpleNamespace(config=cfg, motif_table_ids=np.arange(n_seen_families), site_fields=np.arange(n_families))))
     data, out, checkpoints = (tmp_path / name for name in ("scratch_data", "scratch_out", "scratch_checkpoints"))
-    pilot = ["--wave", "gate2_pilot", "--cells", "M64_n16"]
+    pilot = ["--wave", "gate2_pilot", "--cells", "M64_n128"]
     monkeypatch.setattr(sys, "argv", ["stage", "--data-root", str(data), "--device", "cpu", *pilot])
     staging.main()
-    name = "synthetic_benchmark_alpha_1_M64_n16"
+    name = "synthetic_benchmark_alpha_1_M64_n128"
     folder = data / cell_directory(name, 0)
     assert (folder / "train.npz.sha256").is_file() and (data / INDEX).is_file()
     monkeypatch.setattr(sys, "argv", ["manifest", "--data-root", str(data), "--output-root", str(out),

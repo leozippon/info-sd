@@ -10,13 +10,25 @@ from scipy.special import expit
 from scipy.stats import norm, spearmanr
 
 from .data import H_0
+from .study import MIN_CALIBRATION_TOKENS
 
 EPSILONS = (0.005, 0.01, 0.015, 0.02)
 ALPHA_BOUNDS = (0.02, 1.0)
 BETA_BOUNDS = (0.02, 1.0)
 MIN_GLOBAL_SCALE = 1e3
 MIN_SIGNAL = 0.03
-DROP_FLOOR = 0.30  # bits/res
+DROP_FLOOR = 0.40  # bits/res
+MAX_SLICE_BASELINE = 150_000.0
+
+
+def is_calibration_cell(item):
+    """Every measured seed and rung must clear the token floor before a cell enters a fit."""
+    return (
+        item.get("role", "calibration") == "calibration"
+        and item.get("D", MIN_CALIBRATION_TOKENS) >= MIN_CALIBRATION_TOKENS
+        and all(d >= MIN_CALIBRATION_TOKENS for d in item.get("D_by_seed", {}).values())
+        and all(r.get("D", MIN_CALIBRATION_TOKENS) >= MIN_CALIBRATION_TOKENS for r in item.get("rungs", ()))
+    )
 
 
 def aggregate_multiseed_rungs(rung_records):
@@ -202,8 +214,11 @@ def _resolved_interior_drop(x, y, sigma):
     return np.any(y[2:i] - y[i] > tail + sigma[2:i])
 
 
-def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None, first_step=False):
+def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None, first_step=False, fixed_width=None):
     """Fit Eq. (9) with ordered endpoints and a grid-resolved transition."""
+    fit_width = fixed_width is None
+    if not fit_width and not 0 < fixed_width < math.inf:
+        raise ValueError("Expected a positive finite fixed width")
     if np.ptp(y_env) > H_0:
         return "refused_bound_pinned", None
     # Cap the contrast in relative shape errors at 10:1 so a precise plateau
@@ -214,21 +229,27 @@ def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None, first_step=Fal
     # The midpoint tangent spans 4w in log P. Penalize spans beyond one
     # decade, allowing for a coarser grid's own resolution.
     broad = max(math.log(10) / 4, math.sqrt(2) * floor)
-    lower = [0, 0, x[0], 0]
-    upper = [H_0, 1, x[-1] + 3, np.inf]
+    lower = [0, 0, x[0]]
+    upper = [H_0, 1, x[-1] + 3]
+    if fit_width:
+        lower.append(0)
+        upper.append(np.inf)
     if excess is not None or first_step:
         lower.append(0)
         upper.append(np.inf)
     bounds = lower, upper
 
     def unpack(theta):
-        level, fraction, center, width = theta[:4]
+        level, fraction, center = theta[:3]
+        w = math.hypot(floor, theta[3]) if fit_width else fixed_width
         top = level + (H_0 - level) * fraction
-        return np.array([level, top, center, math.hypot(floor, width), *theta[4:]])
+        return np.array([level, top, center, w, *theta[4 if fit_width else 3:]])
 
     def residual(theta):
         params = unpack(theta)
         errors = (_curve(x, params, excess) - y_env) / sigma
+        if not fit_width:
+            return errors
         penalties = [max(0, (floor / theta[3]) ** 2 - 1), max(0, params[3] / broad - 1)]
         return np.concatenate((errors, penalties))
 
@@ -238,29 +259,33 @@ def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None, first_step=Fal
         phi = _phi(x, math.exp(center), w, x[0])
         u = (center - x) / w
         slope = _linear_slope(params, x[0]) * expit(u)
-        width = theta[3]
-        jac = np.zeros((len(x) + 2, len(theta)))
-        jac[:-2, 0] = 1 - theta[1] * phi
-        jac[:-2, 1] = (H_0 - level) * phi
-        jac[:-2, 2] = slope - slope[0] * phi
-        jac[:-2, 3] = (u[0] * slope[0] * phi - u * slope) * width / w
+        jac = np.zeros((len(x) + (2 if fit_width else 0), len(theta)))
+        data = jac[:len(x)]
+        data[:, 0] = 1 - theta[1] * phi
+        data[:, 1] = (H_0 - level) * phi
+        data[:, 2] = slope - slope[0] * phi
+        if fit_width:
+            width = theta[3]
+            data[:, 3] = (u[0] * slope[0] * phi - u * slope) * width / w
+            if width < floor:
+                jac[-2, 3] = -2 * floor**2 / width**3
+            if w > broad:
+                jac[-1, 3] = width / (w * broad)
         if excess is not None:
-            jac[:-2, 4] = -excess
+            data[:, -1] = -excess
         elif first_step:
-            jac[0, 4] = 1
-        jac[:-2] /= sigma[:, None]
-        if width < floor:
-            jac[-2, 3] = -2 * floor**2 / width**3
-        if w > broad:
-            jac[-1, 3] = width / (w * broad)
+            data[0, -1] = 1
+        data /= sigma[:, None]
         return jac
 
     def solve(start):
         level, top, center, w = start[:4]
         level = np.clip(level, 0, H_0)
         fraction = (top - level) / (H_0 - level) if level < H_0 else 0
-        width = math.sqrt(max(w**2 - floor**2, floor**2 / 4))
-        theta = [level, fraction, center, width, *start[4:]]
+        theta = [level, fraction, center]
+        if fit_width:
+            theta.append(math.sqrt(max(w**2 - floor**2, floor**2 / 4)))
+        theta.extend(start[4:])
         return least_squares(residual, np.clip(theta, *bounds), jac=jacobian, bounds=bounds)
 
     if initial is not None:
@@ -286,7 +311,7 @@ def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None, first_step=Fal
             return "refused_unidentified", None
         if excess is None and _resolved_interior_drop(x, y_env, sigma_env):
             # A free first-rung excess leaves the knee to the remaining rungs.
-            return _fit_curve(x, y_env, sigma_env, first_step=True)
+            return _fit_curve(x, y_env, sigma_env, first_step=True, fixed_width=fixed_width)
         return "saturated_below_grid", None
     if center >= upper[2] - 1e-5:
         return "refused_unsaturated", None
@@ -317,7 +342,7 @@ def _observed_optimum(rows):
     return dict(optimal_intervals=intervals, P_opt_low=low, P_opt_high=high)
 
 
-def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400, seed=0):
+def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400, seed=0, fixed_width=None):
     rows = _eligible(rung_records)
     result = dict(
         n_rungs=len(rows),
@@ -392,7 +417,7 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
     if sum(r.get("SEM") is not None for r in rows) > 1:
         sigma_env = _seed_adjusted_sigma(rows, sigma_env, _seed_variance([rows]))
     excess = np.maximum(x - parity, 0) if gate == "check_drift" else None
-    status, params = _fit_curve(x, y_env, sigma_env, excess=excess)
+    status, params = _fit_curve(x, y_env, sigma_env, excess=excess, fixed_width=fixed_width)
     if status == "saturated_below_grid":
         return dict(result, status=status, P_sat_upper_bound=rows[0]["P_total"])
     if status == "refused_unsaturated" or (status == "ok" and params[2] > x[-1]):
@@ -418,7 +443,8 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
                 if draw_gate and draw_gate != "check_drift":
                     above_ladder += int(draw_gate == "refused_unsaturated")
                     continue
-            status, draw = _fit_curve(x, sample, draw_sigma, initial=params, excess=excess, first_step=first_step)
+            status, draw = _fit_curve(x, sample, draw_sigma, initial=params, excess=excess,
+                                      first_step=first_step, fixed_width=fixed_width)
             above_ladder += int(status == "refused_unsaturated")
             if status == "ok":
                 value = draw[2]
@@ -449,7 +475,7 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         status="ok",
         P_knee=knee,
         P_sat=knee,
-        turning_bracket=[min(0.45 * knee, result["ci_lo"] or knee), max(2.2 * knee, result["ci_hi"] or knee)],
+        turning_bracket=[0.45 * knee, 2.2 * knee],
         L_0=top_loss,
         L_inf=level,
         x_0=center,
@@ -483,6 +509,13 @@ def cluster_histogram(counts):
 HILL_EXPONENT_MAX = 16.0
 
 
+def effective_depth(n, m_plus, alpha):
+    """Pool depth across evaluable clusters while keeping singletons at depth one."""
+    m_plus = np.asarray(m_plus, float)
+    multiplier = np.where(m_plus > 0, m_plus ** (1 - alpha), 0.0)
+    return 1 + multiplier * np.maximum(np.asarray(n, float) - 1, 0)
+
+
 def _hill_share(n, n_50, k):
     """Depth saturation ``s(n) = (n-1)^k / ((n-1)^k + (n_50-1)^k)`` in a form that cannot overflow. Zero at ``n <= 1``."""
     n = np.asarray(n, float)
@@ -495,7 +528,8 @@ def _prediction(params, form, inputs):
         return params["P_global"] + params["B"] * inputs ** params["beta"]
     n, freq = inputs
     if form == "hill":
-        s = _hill_share(n, params["n_half"], params["gamma"])
+        n_eff = effective_depth(n, freq[n > 1].sum(), params["alpha"])
+        s = _hill_share(n_eff, params["n_half"], params["gamma"])
     else:
         s = np.log(n) / (np.log(n) + params["log_half_depth"])
     return float(params["P_global"] + params["A_coeff"] * (freq @ s) ** params["alpha"])
@@ -585,7 +619,7 @@ def _fit_law(items, form):
 def fit_clustered_scaling_law(calibration_items, saturation_form="hill"):
     if saturation_form not in ("hill", "logarithmic"):
         raise ValueError("Unknown saturation form")
-    return _fit_law(calibration_items, saturation_form)
+    return _fit_law([r for r in calibration_items if is_calibration_cell(r)], saturation_form)
 
 
 def fit_passive_scaling_law(calibration_items):
@@ -712,17 +746,21 @@ def _measurements(rows):
     return p, np.maximum(se, 1e-6)
 
 
-def _fit_slice(rows, axis, p_global_fixed=None):
+def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0):
     inter = axis == "M"
-    rows = [r for r in rows if r.get("status", "ok") == "ok" and r.get("P_sat") is not None]
+    rows = [r for r in rows if is_calibration_cell(r) and r.get("status", "ok") == "ok" and r.get("P_sat") is not None]
     fixed = "n" if inter else "M"
     if len({r.get(fixed) for r in rows}) > 1:
         raise ValueError(f"Expected fixed {fixed}")
     x = np.array([r[axis] for r in rows], dtype=float)
     if np.any(x < 1) or not np.isfinite(x).all():
         raise ValueError("Invalid slice coordinates")
+    coordinates = {axis: x.tolist()}
+    if not inter:
+        x = effective_depth(x, [r.get("M", 1) for r in rows], alpha)
+        coordinates.update(alpha=alpha, n_eff=x.tolist())
     if len(np.unique(x)) < 4:
-        return dict(status="refused_insufficient_data", predictions=None)
+        return dict(status="refused_insufficient_data", predictions=None, **coordinates)
     p, sigma = _measurements(rows)
     y = np.log(p)
 
@@ -748,16 +786,18 @@ def _fit_slice(rows, axis, p_global_fixed=None):
         starts = [[y.max(), 0, math.log(h)] for h in (1, 16, 128)]
     if p_global_fixed is None:
         # A larger intercept would overshoot every scale even at zero cluster gain.
-        bounds.append((0 if inter else 1e-10, p.max() / p.min()))
+        upper_theta = min(p.max(), MAX_SLICE_BASELINE) / p.min()
+        lower_theta = 0.0 if inter else min(1e-10, 0.1 * upper_theta)
+        bounds.append((lower_theta, upper_theta))
         for start in starts:
-            start.append(0.8)
+            start.append(0.8 * min(1, upper_theta))
     limits = np.asarray(bounds).T
     fit = _fit_scale_parameters(residual, starts, limits)
     if fit is None:
-        return dict(status="refused_fit_failed")
+        return dict(status="refused_fit_failed", **coordinates)
     pinned = _pinned(fit, limits, (0, 1) if inter else (0, 1, 2), exponent_index=1 if inter else None)
     if np.linalg.matrix_rank(fit.jac) < len(fit.x):
-        return dict(status="refused_unidentified")
+        return dict(status="refused_unidentified", **coordinates)
     predicted, params = unpack(fit.x)
     names = ("B", "alpha", "P_0") if inter else ("C", "gamma", "n_half", "P_base")
     uncertainty = _law_uncertainty(fit, limits, names[:len(fit.x)], p.min())
@@ -775,7 +815,7 @@ def _fit_slice(rows, axis, p_global_fixed=None):
         r2_log=_r2(y, np.log(predicted), sigma),
         rmse_log=float(np.sqrt(np.mean((y - np.log(predicted))**2))),
         predictions=predicted.tolist(),
-        **{axis: x.tolist()},
+        **coordinates,
     )
 
 
@@ -786,9 +826,9 @@ def fit_inter_cluster_slice_power_law(rows, *, p_global_fixed=None):
     return _fit_slice(rows, "M", p_global_fixed)
 
 
-def fit_intra_cluster_slice_hill(rows):
-    """Fit the Hill curve with zero cluster contribution at depth one."""
-    return _fit_slice(rows, "n")
+def fit_intra_cluster_slice_hill(rows, alpha=1.0):
+    """Fit the Hill curve in effective depth at a fixed cohort exponent."""
+    return _fit_slice(rows, "n", alpha=alpha)
 
 
 def _tracking_stats(rows):
@@ -947,14 +987,15 @@ def _surface_scales(params, inputs):
         z = np.log(inputs)
         return scale, params["c_0"] - params["c_1"] * z / (1 + z / params["log_D_0"])
     n, freq = inputs
-    share = _hill_share(n, params["n_50"], params["k"])
-    effective = freq @ share
+    evaluable = freq[:, n > 1].sum(axis=1)
+    n_eff = effective_depth(n, evaluable[:, None], params["alpha"])
+    share = _hill_share(n_eff, params["n_50"], params["k"])
+    effective = (freq * share).sum(axis=1)
     scale = params["K_global_over_c"] + params["A_over_c"] * effective ** params["alpha"]
     if "M_0" not in params:
         return scale, None
     # Both natural studies sample eligible H families uniformly. The training histogram
     # only proxies eligibility. Singletons carry no directly identifiable cluster gain.
-    evaluable = freq[:, n > 1].sum(axis=1)
     mean_share = np.divide(effective, evaluable, out=np.zeros_like(effective), where=evaluable > 0)
     # Cross-family matches depend on pairs of effective families. Bound their gain
     # separately from the global width correction and the within-family gain.
@@ -1128,7 +1169,8 @@ def _calibration_ladders(dataset_records):
     datasets = list(dataset_records)
     if any(item.get("role") in ("blind", "passive") for item in datasets):
         raise ValueError("Expected distinct calibration datasets")
-    eligible = [(item, rows) for item in datasets if (rows := _eligible(item.get("rungs", ())))]
+    eligible = [(item, rows) for item in datasets
+                if is_calibration_cell(item) and (rows := _eligible(item.get("rungs", ())))]
     if any(len({item.get(key) for item, _ in eligible}) > 1 for key in ("arch", "objective")):
         raise ValueError("Fit one architecture and objective at a time")
     if len({item["dataset"] for item, _ in eligible}) != len(eligible):
@@ -1158,12 +1200,16 @@ def _stack_ladders(eligible, variance=0.0):
     return index, x, y, sigma, anchor, float(p_min)
 
 
-def _surface_metrics(eligible, scale, p_min, phi):
-    """Score grid-bounded knees and normalize each envelope by its observed drop."""
-    resolved = [(item["P_sat"], p) for (item, _), p in zip(eligible, scale)
+def _turning_metrics(items, scale, p_min):
+    resolved = [(item["P_sat"], p) for item, p in zip(items, scale)
                 if item.get("status") == "ok" and item.get("P_sat") is not None]
     empirical, predicted = zip(*resolved) if resolved else ([], [])
     turning = _curve_metrics(np.log(empirical), np.log(np.maximum(predicted, p_min)))
+    return dict(n_resolved_p_star=len(resolved), **{f"{key}_log_p_star": value for key, value in turning.items()})
+
+
+def _surface_metrics(eligible, scale, p_min, phi):
+    """Score grid-bounded knees and normalize each envelope by its observed drop."""
     normalized, expected = [], []
     offset = n_cells = 0
     for _, rows in eligible:
@@ -1176,8 +1222,8 @@ def _surface_metrics(eligible, scale, p_min, phi):
             n_cells += 1
         offset += len(rows)
     shape = _curve_metrics(normalized, expected)
-    return dict(n_resolved_p_star=len(resolved), n_norm_cells=n_cells, n_norm_rungs=len(normalized),
-                **{f"{key}_log_p_star": value for key, value in turning.items()},
+    return dict(n_norm_cells=n_cells, n_norm_rungs=len(normalized),
+                **_turning_metrics((item for item, _ in eligible), scale, p_min),
                 **{f"{key}_norm": value for key, value in shape.items()})
 
 
@@ -1191,7 +1237,7 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
     """Calibrate the canonical saturation surface on all eligible calibration rungs.
 
     The primary ``collapse`` fits ``L_H_cal(P) = L_inf + (L_0 - L_inf) phi(P; P*, w, P_min)`` with one
-    matched-scale law ``P* = (K_global + A M_eff^alpha) / c`` (``M_eff = sum_m s(n_m)``, ``0 < alpha <= 1``)
+    matched-scale law ``P* = (K_global + A M_eff^alpha) / c`` (``M_eff = sum_m s(n_eff,m)``, ``0 < alpha <= 1``)
     and one transition width ``w``. Each ladder's ``(L_0, L_inf)`` is concentrated out by WLS, so no
     loss-floor model enters. The global scale can lie below the first measured rung.
     The token and constant baselines change only the matched-scale law.
@@ -1213,7 +1259,7 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
     if form == "clustered_hill":
         depths = inputs[0]
         hill_floor = _transition_floor(np.log(depths[depths > 1] - 1))
-        spec.update(A_over_c=(3e4, 1e-5, 1e10), alpha=(0.8, *ALPHA_BOUNDS), n_50=(64, 1.01, 1e5),
+        spec.update(A_over_c=(3e4, 1e-5, 1e10), alpha=(0.8, *ALPHA_BOUNDS), n_50=(64, 1.01, 1e6),
                     k=(1.2, 0.05, HILL_EXPONENT_MAX))
         floor = dict(L_global_inf=(3.8, *GLOBAL_LOSS_BOUNDS["L_global_inf"]), g_M=(0.3, *GLOBAL_LOSS_BOUNDS["g_M"]),
                      M_0=(512, *GLOBAL_LOSS_BOUNDS["M_0"]), g_cluster=(0.5, 1e-6, H_0),
@@ -1263,7 +1309,7 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
             starts.extend([p, initial[1]] for p in np.quantile(x, [0.5, 0.85]) if lower[0] < p < upper[0])
         elif form == "clustered_hill":
             # The Hill transform has separate basins in half-saturation depth and steepness.
-            for half in (4, 16, 256):
+            for half in (4, 16, 256, 2048):
                 for steepness in (1, 4):
                     start = dict(zip(parameters, initial), n_50=math.log(half), k=math.log(steepness))
                     starts.append(list(start.values()))
@@ -1307,6 +1353,12 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
     if form != "constant_p_star":
         result["joint"] = fit(True, collapse.get("params"))
     return dict(result, global_loss_anchor=bracket) if bracket else result
+
+
+def shared_width(surface):
+    """Use the cohort collapse width for cell fits, capped at 0.25 log units."""
+    width = surface.get("collapse", {}).get("params", {}).get("w")
+    return min(width, 0.25) if width is not None and 0 < width < math.inf else None
 
 
 def predict_saturation_scale(fit, *, cluster_counts=None, cluster_counts_by_seed=None, D=None):
@@ -1392,7 +1444,7 @@ def _score_blind_ladder(item, form, fit):
     return target, (normalized, phi)
 
 
-def compare_capacity_surfaces(calibration, blind):
+def compare_capacity_surfaces(calibration, blind, *, clustered_hill=None):
     """Calibrate each surface on calibration ladders and score blind ladders out of sample.
 
     Blind ladders never enter a fit. Each is scored at the calibrated collapse ``(P*_pred, w)`` by its
@@ -1404,7 +1456,17 @@ def compare_capacity_surfaces(calibration, blind):
         raise ValueError("Blind dataset in calibration")
     results = {}
     for form in SURFACE_FORMS:
-        fit = fit_continuous_capacity_surface(calibration, form=form)
+        if form == "clustered_hill" and clustered_hill is not None:
+            # The collapse supplied the common width before any empirical knees were known.
+            fit = clustered_hill
+            by_name = {item["dataset"]: item for item in calibration}
+            items = [by_name[name] for name in fit.get("datasets", ())]
+            for kind in ("collapse", "joint"):
+                if params := fit.get(kind, {}).get("params"):
+                    scale, _ = _surface_scales(params, _surface_inputs(items, form))
+                    fit[kind].update(_turning_metrics(items, scale, fit["P_min"]))
+        else:
+            fit = fit_continuous_capacity_surface(calibration, form=form)
         results[form] = fit
         if fit["status"] != "ok":
             continue

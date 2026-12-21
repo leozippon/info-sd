@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[3]
 CONFIGS = ROOT / "configs/capacity_scaling"
 DEFAULT_CONFIG = CONFIGS / "synthetic_benchmark_study.json"
 MMSEQS_CONFIG = CONFIGS / "mmseqs_natural_study.json"
+MIN_CALIBRATION_TOKENS = 1_000_000
+MAX_SEQUENCE_LENGTH = 384
 P0_STUDIES = ("mmseqs_natural", "synthetic_benchmark")
 JOINT_STUDIES = (*P0_STUDIES, "cath_pfam_benchmark")
 INDEX = "staged_datasets.json"
@@ -32,6 +34,7 @@ def load_config(path=DEFAULT_CONFIG):
 def study_cells(config):
     """Enumerate coordinates once while retaining their membership on both axes."""
     grid = config["grid"]
+    retained = grid.get("retained_depth_slices", {})
     coordinates = defaultdict(lambda: [set(), set()])
     for wave in GRID_WAVES:
         for n in grid["breadth_depths"]:
@@ -39,6 +42,9 @@ def study_cells(config):
                 coordinates[m, n][0].add(wave)
         for m in grid["depth_widths"]:
             for n in grid["depth"][wave]:
+                coordinates[m, n][1].add(wave)
+        for m in retained.get("M", []):
+            for n in retained[wave]:
                 coordinates[m, n][1].add(wave)
     ignition = config.get("ignition_gate", {})
     for m in ignition.get("M", []):
@@ -148,19 +154,11 @@ def completes_right_edge(cell):
 
 
 def is_priority_task(task):
-    """Include promoted CATH spine tasks in the same worker and fleet budget as P0."""
-    return task.get("benchmark") in P0_STUDIES or task.get("priority") == "P0"
+    return task.get("benchmark") in P0_STUDIES
 
 
 def seed_count(cell, d, *, turning=False):
-    if cell["role"] == "blind":
-        if cell.get("mode") == "sequence_random":
-            return 3
-        return {8: 3, 16: 3 if turning else 2, 32: 3, 64: 3, 128: 3}[cell["multiplier"]]
-    # Synthetic and MMseqs right-edge cells carry three seeds on every rung.
-    if "alpha" in cell or cell["M"] <= 128 or completes_right_edge(cell) or d <= 5_000_000:
-        return 3
-    return 3 if turning else 1
+    return len(SEED_INDICES) if cell["role"] == "blind" or d >= MIN_CALIBRATION_TOKENS else 0
 
 
 def gpu_allocation(p, d, slots_per_gpu):
