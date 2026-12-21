@@ -14,6 +14,13 @@ from torch import nn
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+try:
+    from flash_attn import flash_attn_varlen_func
+except ModuleNotFoundError as exc:
+    if exc.name != "flash_attn":
+        raise
+    flash_attn_varlen_func = None
+
 from .data import (
     INPUT_VOCAB_SIZE,
     PAD_TOKEN_ID,
@@ -206,8 +213,7 @@ class SwiGLU(nn.Module):
         return self.w_down(F.silu(gate) * up)
 
 
-@torch._dynamo.disable
-def _dispatch_experts_bmm(tokens, expert, weights, w_gate_up, w_down):
+def _dispatch_experts(tokens, expert, weights, w_gate_up, w_down):
     if tokens.numel() == 0:
         return torch.zeros_like(tokens)
 
@@ -217,19 +223,22 @@ def _dispatch_experts_bmm(tokens, expert, weights, w_gate_up, w_down):
     flat_exp = expert.reshape(-1)
     order = flat_exp.argsort()
     sorted_exp = flat_exp.index_select(0, order)
-    counts = torch.bincount(sorted_exp, minlength=n_experts)
-    # Size every expert for the busiest one so no assignments are dropped.
-    max_c = max(64, ((int(counts.max().item()) + 63) // 64) * 64)
-    starts = (counts.cumsum(0) - counts).index_select(0, sorted_exp)
-    slot = torch.arange(sorted_exp.numel(), device=tokens.device) - starts
-    flat_idx = sorted_exp * max_c + slot
-
+    # End offsets include empty experts. No host read of the busiest expert's
+    # size, padding to that size, or dropped assignments.
+    ends = torch.searchsorted(sorted_exp, torch.arange(n_experts, device=tokens.device), right=True, out_int32=True)
     picked = tokens.index_select(0, order // top_k)
     dtype = picked.dtype
-    buf = picked.new_zeros((n_experts * max_c, d)).index_copy(0, flat_idx, picked).view(n_experts, max_c, d)
-    gate, val = torch.bmm(buf, w_gate_up.to(dtype).transpose(1, 2)).chunk(2, dim=-1)
-    out_buf = torch.bmm(F.silu(gate) * val, w_down.to(dtype).transpose(1, 2)).reshape(n_experts * max_c, d)
-    sorted_out = out_buf.index_select(0, flat_idx)
+    if hasattr(torch, "_grouped_mm") and dtype in (torch.float16, torch.bfloat16, torch.float32):
+        gate, val = torch._grouped_mm(picked, w_gate_up.to(dtype).transpose(1, 2), offs=ends).chunk(2, dim=-1)
+        sorted_out = torch._grouped_mm(F.silu(gate) * val, w_down.to(dtype).transpose(1, 2), offs=ends)
+    else:
+        # Double precision and builds without grouped GEMM still accept the padded API.
+        chunks = picked.split(ends.diff(prepend=ends.new_zeros(1)).tolist())
+        outputs = []
+        for chunk, up, down in zip(chunks, w_gate_up, w_down, strict=True):
+            gate, val = F.linear(chunk, up.to(dtype)).chunk(2, dim=-1)
+            outputs.append(F.linear(F.silu(gate) * val, down.to(dtype)))
+        sorted_out = torch.cat(outputs)
     routed = sorted_out.new_zeros(sorted_out.shape).index_copy(0, order, sorted_out)
     mixed = (routed.view(tokens.size(0), top_k, d) * weights.to(routed.dtype).unsqueeze(-1)).sum(dim=1)
     return mixed.to(tokens.dtype)
@@ -275,15 +284,26 @@ class SparseMoE(nn.Module):
         z_loss = (logits.float().logsumexp(-1).square() * vf).sum() / n_valid
         penalty = 1e-2 * balance + 1e-4 * z_loss
 
-        mixed = _dispatch_experts_bmm(tokens.to(logits.dtype), expert, weights, self.w_gate_up, self.w_down)
+        mixed = _dispatch_experts(tokens.to(logits.dtype), expert, weights, self.w_gate_up, self.w_down)
         result = mixed.view_as(x).to(x.dtype) * mask_3d
         return result, penalty
 
 
-@torch._dynamo.disable
-def _padded_cuda_sdpa(q, k, v, bias):
-    with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
-        return F.scaled_dot_product_attention(q, k, v, attn_mask=bias, is_causal=False)
+def _flash_varlen(q, k, v, packed, causal):
+    cu, _, length = packed
+    if flash_attn_varlen_func is not None:
+        return flash_attn_varlen_func(q, k, v, cu, cu, length, length, causal=causal)
+    # Same varlen operator as jagged SDPA. Its autograd kernel uses the saved
+    # log-sum-exp and offsets, without constructing nested tensors per layer.
+    return torch.ops.aten._flash_attention_forward(
+        q, k, v, cu, cu, length, length, 0.0, causal, False
+    )[0]
+
+
+def _pad_tokens(x, valid):
+    out = x.new_zeros(*valid.shape, *x.shape[1:])
+    out[valid] = x
+    return out
 
 
 class Attention(nn.Module):
@@ -295,35 +315,39 @@ class Attention(nn.Module):
         self.q_norm = RMSNorm(h)
         self.k_norm = RMSNorm(h)
         self.out_proj = nn.Linear(d, d, bias=False)
-        self.dropout = cfg.dropout
         self.causal = cfg.objective == "ar"
 
-    def forward(self, x, valid, rope, has_pad, attention_bias):
-        batch, length, d = x.shape
-        q, k, v = self.qkv(x).view(batch, length, 3, -1, self.h).unbind(2)
+    def forward(self, x, valid, rope, has_pad, attention_bias, packed):
+        q, k, v = self.qkv(x).view(*x.shape[:-1], 3, -1, self.h).unbind(-3)
         cos, sin = rope
 
         def rotate(t):
-            a, b = t.transpose(1, 2).chunk(2, -1)
+            a, b = t.chunk(2, -1)
             return torch.cat((a * cos - b * sin, a * sin + b * cos), -1).to(v.dtype)
 
-        qr, kr, vt = rotate(self.q_norm(q)), rotate(self.k_norm(k)), v.transpose(1, 2)
-        if has_pad:
-            mask = valid[:, None, :, None]
-            qr, kr, vt = qr * mask, kr * mask, vt * mask
-        if attention_bias is not None:
-            if qr.is_cuda:
-                y = _padded_cuda_sdpa(qr, kr, vt, attention_bias)
-            else:
-                y = F.scaled_dot_product_attention(qr, kr, vt, attn_mask=attention_bias, is_causal=False)
+        q, k = rotate(self.q_norm(q)), rotate(self.k_norm(k))
+        if packed is not None and valid is None:
+            y = _flash_varlen(q, k, v, packed, self.causal)
         else:
+            if packed is not None:
+                q, k, v = (_pad_tokens(t, valid) for t in (q, k, v))
+            elif has_pad:
+                mask = valid[..., None, None]
+                q, k, v = q * mask, k * mask, v * mask
             # Right padding cannot affect an earlier causal prediction.
-            with sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
-                y = F.scaled_dot_product_attention(qr, kr, vt, attn_mask=None, is_causal=self.causal)
-        if has_pad:
-            y = y * mask
-        out = self.out_proj(y.transpose(1, 2).reshape(batch, length, d))
-        return F.dropout(out, self.dropout, self.training) if self.dropout else out
+            backends = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+            if attention_bias is None or not q.is_cuda:
+                backends.append(SDPBackend.FLASH_ATTENTION)
+            with sdpa_kernel(backends):
+                y = F.scaled_dot_product_attention(
+                    q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                    attn_mask=attention_bias, is_causal=self.causal,
+                ).transpose(1, 2)
+            if packed is not None:
+                y = y[valid]
+            elif has_pad:
+                y = y * mask
+        return self.out_proj(y.reshape_as(x))
 
 
 class GatedConv(nn.Module):
@@ -336,12 +360,15 @@ class GatedConv(nn.Module):
         self.conv = nn.Conv1d(d, d, 7, groups=d, dilation=dilation, bias=True)
         self.out_proj = nn.Linear(d, d, bias=False)
 
-    def forward(self, x, valid_mask, rope, has_pad, attention_bias):
+    def forward(self, x, valid_mask, rope, has_pad, attention_bias, packed):
+        if packed is not None:
+            x = _pad_tokens(x, valid_mask)
         mask = valid_mask.unsqueeze(-1)
         u, v = self.in_proj(x * mask).chunk(2, -1)
         padded = F.pad((u * mask).transpose(1, 2), self.padding)
         conv_u = self.conv(padded).transpose(1, 2) * mask
-        return self.out_proj(conv_u * F.silu(v))
+        out = self.out_proj(conv_u * F.silu(v))
+        return out[valid_mask] if packed is not None else out
 
 
 class Block(nn.Module):
@@ -354,16 +381,27 @@ class Block(nn.Module):
         self.mixer = GatedConv(cfg, layer) if cfg.arch == "gated_conv" else Attention(cfg)
         self.ff = SparseMoE(d, cfg.d_ff, cfg.n_experts) if cfg.arch == "sparse_moe" else SwiGLU(d, cfg.d_ff)
 
-    def forward(self, x, valid_mask, rope, has_pad, attention_bias):
-        mask_3d = valid_mask.unsqueeze(-1)
-        x = (x + self.mixer(self.mix_norm(x), valid_mask, rope, has_pad, attention_bias)) * mask_3d
+    def _dropout(self, x, padding):
+        if not self.training or not self.dropout:
+            return x
+        if padding is None:
+            return F.dropout(x, self.dropout)
+        size, indices = padding
+        padded = x.new_zeros((size, x.size(-1))).index_copy_(0, indices, x)
+        return F.dropout(padded, self.dropout).index_select(0, indices)
+
+    def forward(self, x, valid_mask, rope, has_pad, attention_bias, packed, dropout_padding):
+        mixed = self.mixer(self.mix_norm(x), valid_mask, rope, has_pad, attention_bias, packed)
+        x = x + self._dropout(mixed, dropout_padding)
+        if packed is None:
+            x = x * valid_mask.unsqueeze(-1)
         if isinstance(self.ff, SparseMoE):
-            y, penalty = self.ff(self.ff_norm(x), valid_mask)
+            mask = valid_mask if packed is None else torch.ones(x.size(0), dtype=torch.bool, device=x.device)
+            y, penalty = self.ff(self.ff_norm(x), mask)
         else:
             y, penalty = self.ff(self.ff_norm(x)), 0.0
-        if self.dropout:
-            y = F.dropout(y, self.dropout, self.training)
-        return (x + y) * mask_3d, penalty
+        x = x + self._dropout(y, dropout_padding)
+        return (x if packed is not None else x * valid_mask.unsqueeze(-1)), penalty
 
 
 class Backbone(nn.Module):
@@ -408,38 +446,59 @@ class Backbone(nn.Module):
         loss_mask=None,
         struct_3di=None,
         targets=None,
+        packed=None,
     ):
         """Return sequence logits for inference, or a scalar optimization loss with targets."""
         cfg = self.config
-        if valid_mask is None:
+        if input_ids.ndim != (1 if packed is not None else 2):
+            raise ValueError("Packed 1D inputs require a packed layout")
+        if packed is None and valid_mask is None:
             valid_mask = input_ids != PAD_TOKEN_ID
         x = self.tok_emb(input_ids)
         if cfg.use_input_3di:
             if struct_3di is None:
                 raise ValueError("Missing 3Di conditioning")
             x = x + self.struct_3di(struct_3di)
-        mask_3d = valid_mask.unsqueeze(-1)
-        x = x * mask_3d
+        dtype = x.dtype
+        if dtype != torch.float64 and torch.is_autocast_enabled(x.device.type):
+            dtype = torch.get_autocast_dtype(x.device.type)
+        dropout_padding = None
+        if packed is None:
+            x = x * valid_mask.unsqueeze(-1)
+            length = x.size(1)
+        else:
+            length = packed.max_seqlen
+            valid_mask = None
+            width = (length + 7) // 8 * 8
+            if self.training and cfg.dropout:
+                # Draw dropout in the original coordinates to preserve both masks
+                # and the RNG state used by the next microbatch.
+                batch = packed.cu_seqlens.numel() - 1
+                if input_ids.numel() != batch * length:
+                    linear = torch.arange(input_ids.numel(), dtype=torch.int32, device=x.device)
+                    rows = torch.searchsorted(packed.cu_seqlens[1:], linear, right=True)
+                    dropout_padding = batch * width, rows * width + packed.positions
+            # Only re-pad the mixer for explicit packed calls on fallback devices.
+            if cfg.arch == "gated_conv" or not x.is_cuda or dtype not in (torch.float16, torch.bfloat16):
+                valid_mask = torch.arange(width, device=x.device) < packed.cu_seqlens.diff()[:, None]
+            has_pad = valid_mask is not None
         rope = attention_bias = None
         if cfg.arch != "gated_conv":
-            length = x.size(1)
             if length > self.rope_cos.size(0):
                 self._set_rope(length, x.device)
-            rope = self.rope_cos[:length], self.rope_sin[:length]
+            positions = slice(None, length) if packed is None else packed.positions
+            rope = self.rope_cos[positions, None], self.rope_sin[positions, None]
             if has_pad and cfg.objective != "ar":
                 # Match the QKV linear projection under autocast, including BF16 rounding of the bias.
-                dtype = x.dtype
-                if dtype != torch.float64 and torch.is_autocast_enabled(x.device.type):
-                    dtype = torch.get_autocast_dtype(x.device.type)
                 attention_bias = (~valid_mask[:, None, None, :]).to(dtype) * -1e4
         penalty = 0.0
         for layer in self.layers:
-            x, aux = layer(x, valid_mask, rope, has_pad, attention_bias)
+            x, aux = layer(x, valid_mask, rope, has_pad, attention_bias, packed, dropout_padding)
             penalty = penalty + aux
         if loss_mask is not None:
             loss_indices = torch.arange(input_ids.numel(), device=x.device)[loss_mask.flatten()]
         if loss_indices is not None:
-            x = x.flatten(0, 1).index_select(0, loss_indices)
+            x = x.reshape(-1, x.size(-1)).index_select(0, loss_indices)
         h = self.norm(x)
         logits = self.lm_head(h)
         if targets is None:

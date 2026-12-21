@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from dataclasses import dataclass
 from itertools import chain
 import json
 from pathlib import Path
@@ -17,9 +18,12 @@ from src.infosd.capacity_scaling.backbones import (
     ladder_config,
 )
 from src.infosd.capacity_scaling.scaling_law import (
+    TOP_RUNGS,
     aggregate_multiseed_rungs,
+    complete_spine_prefix,
     estimate_saturation_scale,
     fit_continuous_capacity_surface,
+    pruned_top_rungs,
     shared_width,
 )
 from src.infosd.capacity_scaling.study import (
@@ -34,11 +38,9 @@ from src.infosd.capacity_scaling.study import (
     UNSTAGEABLE,
     WAVES,
     cell_directory,
-    completes_right_edge,
     gpu_allocation,
     load_config,
     moe_sweep_variants,
-    read_sealed_json,
     seed_count,
     seed_token_bound,
     select_cells,
@@ -46,12 +48,8 @@ from src.infosd.capacity_scaling.study import (
     study_cells,
     wave_seed_indices,
 )
-from src.infosd.capacity_scaling.trainer import compute_adaptive_schedule, valid_receipt
+from src.infosd.capacity_scaling.trainer import MIN_COMPILE_PARAMETERS, compute_adaptive_schedule, valid_receipt
 from src.infosd.core.io import write_json_with_sha256
-
-
-TOP_RUNGS = LADDER_RUNGS[-3:]
-HILL_SLOPE_DEPTHS = (12, 24, 48, 96)
 
 
 def rung_counts(config):
@@ -81,7 +79,7 @@ def make_task(config, cell, seed_idx, rung, p, d, slots_per_gpu, model=None):
     return dict(
         dataset=cell["name"], role=cell["role"], benchmark=config["benchmark"], arch=arch,
         priority=0 if config["benchmark"] in P0_STUDIES else 1,
-        objective=objective, rung=rung, model=model or {}, compile=p >= 1_000_000 or steps >= 1200,
+        objective=objective, rung=rung, model=model or {}, compile=p >= MIN_COMPILE_PARAMETERS,
         early_stop=True, seed=config["seed"] + seed_idx, seed_idx=seed_idx,
         train_path=str(data / "train.npz"),
         holdout_H_paths=[str(data / f"holdout_H_set{i}.npz") for i in range(3)],
@@ -101,7 +99,7 @@ def ladder_receipts(root, config, cell, indices, rungs, measured, *, partial=Fal
                 if partial:
                     continue
                 return []
-            row = read_sealed_json(path)
+            row = json.loads(path.read_text())
             if (row["dataset"], row["arch"], row["objective"], row["rung"], row["seed_idx"]) != (
                 cell["name"], config["arch"], config["objective"], rung, i,
             ):
@@ -113,8 +111,30 @@ def ladder_receipts(root, config, cell, indices, rungs, measured, *, partial=Fal
     return rows
 
 
-def refinement_ladders(config, cells, inventory, root, spine):
-    """Calibrate each cohort on its complete three-seed spines, even for a named subset."""
+@dataclass
+class Spine:
+    received: set
+    rows: list
+    fit: dict
+    pruned: tuple
+
+
+def read_spine(root, config, cell, spine, measured):
+    indices = range(seed_count(cell, min(measured.values())))
+    rows = ladder_receipts(root, config, cell, indices, spine, measured, partial=True)
+    received = {(r["rung"], r["seed_idx"]) for r in rows}
+    aggregated = aggregate_multiseed_rungs(rows)
+    prefix = complete_spine_prefix(aggregated)
+    if cell["role"] == "blind" and len(prefix) < len(spine):
+        prefix = []
+    fit = estimate_saturation_scale(prefix, bootstrap_draws=0)
+    return Spine(received, prefix, fit, pruned_top_rungs(cell, aggregated, fit=fit))
+
+
+def refinement_ladders(config, cells, inventory, root, spine, *, cache=None):
+    """Calibrate each cohort on its fully paired prefixes, even for a named subset."""
+    if cache is None:
+        cache = {}
     cohorts = defaultdict(list)
     ladders = {}
     for cell in cells:
@@ -122,21 +142,24 @@ def refinement_ladders(config, cells, inventory, root, spine):
         if cell["role"] != "calibration" or name in inventory.get(UNSTAGEABLE, {}):
             continue
         measured = inventory.get(name, {})
-        d = min(measured.values(), default=0)
+        d = seed_token_bound(cell, inventory)
         indices = range(seed_count(cell, d))
         if not indices or any(str(i) not in measured for i in indices):
             continue
-        rows = ladder_receipts(root, config, cell, indices, spine, measured)
-        ladders[name] = aggregate_multiseed_rungs(rows)
-        if rows:
+        if name not in cache:
+            cache[name] = read_spine(root, config, cell, spine, measured)
+        ladder = cache[name]
+        ladders[name] = ladder.rows
+        if ladder.rows and ladder.fit["status"] != "refused_insufficient_rungs":
             cohorts[cell.get("alpha")].append(dict(
-                dataset=name, D=d, cluster_counts={str(cell["n"]): cell["M"]}, rungs=ladders[name],
+                dataset=name, D=d, cluster_counts={str(cell["n"]): cell["M"]}, rungs=ladder.rows,
+                status=ladder.fit["status"],
             ))
     widths = {alpha: shared_width(fit_continuous_capacity_surface(items)) for alpha, items in cohorts.items()}
     return ladders, widths
 
 
-def turning_tasks(config, cell, measured, root, spine, *, fixed_width=None, rows=None):
+def turning_tasks(config, cell, measured, root, spine, *, fixed_width=None, rows=None, preliminary=None):
     indices = range(seed_count(cell, min(measured.values(), default=0), turning=True))
     if not indices:
         return
@@ -144,7 +167,11 @@ def turning_tasks(config, cell, measured, root, spine, *, fixed_width=None, rows
         rows = ladder_receipts(root, config, cell, indices, spine, measured)
     if not rows:
         return
-    fit = estimate_saturation_scale(rows, bootstrap_draws=0, fixed_width=fixed_width)
+    fit = preliminary
+    if fit is None or fixed_width is not None:
+        fit = estimate_saturation_scale(rows, bootstrap_draws=0, fixed_width=fixed_width)
+    if fit["status"] != "ok" and preliminary is not None:
+        fit = preliminary
     if fit["status"] != "ok":
         return
     lo, hi = fit["turning_bracket"]
@@ -155,22 +182,14 @@ def turning_tasks(config, cell, measured, root, spine, *, fixed_width=None, rows
                 yield cfg.rung, p, i
 
 
-def large_refinement(cell):
-    return cell.get("n") in HILL_SLOPE_DEPTHS or (cell.get("M", 0) >= 512 and 12 <= cell["n"] <= 384)
-
-
-def refinement_order(cell):
-    return cell.get("n") not in HILL_SLOPE_DEPTHS, -cell.get("M", 0)
-
-
-def hill_midpoint(cell):
-    return cell["role"] == "calibration" and cell["n"] in HILL_SLOPE_DEPTHS
+def refinement_order(cell, task):
+    """Sweep each parameter scale from the smallest measured cell to the largest."""
+    return (task["P_total"], cell["role"] != "blind", cell.get("D", task["D"]),
+            cell.get("M", 0), cell.get("n", 0), task["seed_idx"])
 
 
 def base_order(cell, task):
-    if hill_midpoint(cell):
-        return 0, -cell["M"], cell["n"], LADDER_RUNGS.index(task["rung"]), task["seed_idx"]
-    return 3 - completes_right_edge(cell) - (task["rung"] in TOP_RUNGS), -cell.get("M", 0)
+    return task["rung"] in TOP_RUNGS, *refinement_order(cell, task)
 
 
 def prioritize_early_spine(config, cells, tasks, inventory, root, spine):
@@ -230,7 +249,7 @@ def build_moe_sweep_manifest(config, *, receipts=None, slots_per_gpu=3, inventor
 
 
 def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_gpu=3, inventory=None,
-                   names=None, defer_unstaged=False):
+                   names=None, defer_unstaged=False, spine_cache=None):
     if stage == MOE_SWEEP:
         if wave is not None or names:
             raise ValueError("The expert sweep runs on its configured anchor cells")
@@ -242,15 +261,18 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
     if inventory is None:
         inventory = staged_cells(config)
     root = Path(receipts or config["output_root"])
-    cells = list(study_cells(config))
+    cells = [dict(cell, D=seed_token_bound(cell, inventory)) for cell in study_cells(config)]
     selected = {c["name"] for c in select_cells(cells, wave, names)}
     seeds = wave_seed_indices(config, wave)
     unstageable = inventory.get(UNSTAGEABLE, {})
     spine = rung_counts(config)
+    if spine_cache is None:
+        spine_cache = {}
+    pruned = {}
     if stage == "refine":
         if wave == "ignition_gate":
             raise ValueError("Refine the full ladder after the ignition gate")
-        ladders, widths = refinement_ladders(config, cells, inventory, root, spine)
+        ladders, widths = refinement_ladders(config, cells, inventory, root, spine, cache=spine_cache)
     tasks, waiting, pending = [], [], []
     excluded = {}
     for cell in sorted(cells, key=lambda c: min(WAVES.index(w) for w in c["waves"])):
@@ -263,7 +285,7 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
         measured = inventory.get(name, {})
         if any(value < 1 for value in measured.values()):
             raise ValueError(f"Invalid staged residue count for {name}")
-        d = seed_token_bound(cell, inventory)
+        d = cell["D"]
         if cell["role"] == "calibration" and d < MIN_CALIBRATION_TOKENS:
             continue
         expected = {str(i) for i in range(seed_count(cell, d)) if i in seeds}
@@ -274,33 +296,44 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
             if not measured:
                 raise ValueError(f"Stage {name} before building its manifest")
             raise ValueError(f"Incomplete paired data inventory for {name}")
+        if (config["benchmark"] in P0_STUDIES and wave != "ignition_gate"
+                and all(str(i) in measured for i in range(seed_count(cell, d))) and name not in spine_cache):
+            spine_cache[name] = read_spine(root, config, cell, spine, measured)
+        ladder = spine_cache.get(name)
+        if ladder and ladder.pruned:
+            pruned[name] = list(ladder.pruned)
         if stage == "refine":
             variants = list(turning_tasks(config, cell, measured, root, spine,
-                                          fixed_width=widths.get(cell.get("alpha")), rows=ladders.get(name)))
+                                          fixed_width=widths.get(cell.get("alpha")),
+                                          rows=ladder.rows if ladder else ladders.get(name),
+                                          preliminary=ladder.fit if ladder else None))
             if not variants:
                 waiting.append(name)
         else:
-            rungs = list(spine)
+            rungs = [r for r in spine if r not in pruned.get(name, ())]
             if wave == "ignition_gate":
                 rungs = rungs[: rungs.index(config[wave]["max_rung"]) + 1]
             variants = [(r, spine[r], i) for r in rungs for i in range(seed_count(cell, d))]
         for rung, p, i in variants:
             if i not in seeds:
                 continue
-            task = make_task(config, cell, i, rung, p, measured[str(i)], slots_per_gpu)
-            if not valid_receipt(receipt_path(root, config, name, i, rung)):
-                tasks.append(task)
+            if stage == "base" and ladder:
+                if (rung, i) in ladder.received:
+                    continue
+            elif valid_receipt(receipt_path(root, config, name, i, rung)):
+                continue
+            tasks.append(make_task(config, cell, i, rung, p, measured[str(i)], slots_per_gpu))
     by_name = {c["name"]: c for c in cells}
     if stage == "refine":
-        order = {name: (not large_refinement(c), *refinement_order(c)) for name, c in by_name.items()}
-        tasks.sort(key=lambda task: order[task["dataset"]])
+        tasks.sort(key=lambda task: refinement_order(by_name[task["dataset"]], task))
     elif "early_spine" in config:
         prioritize_early_spine(config, cells, tasks, inventory, root, spine)
     else:
         tasks.sort(key=lambda task: base_order(by_name[task["dataset"]], task))
     return dict(benchmark=config["benchmark"], wave=wave or "all", stage=stage,
                 tasks=tasks, saturated_depth_cells=[], unrefined_cells=waiting, unstageable_cells=excluded,
-                pending_staging=sorted(pending))
+                pending_staging=sorted(pending), pruned_top_rung_cells=pruned,
+                pruned_top_rungs=sum(map(len, pruned.values())))
 
 
 def interleave(*groups):
@@ -314,7 +347,7 @@ def interleave(*groups):
 
 
 def merge_wave(*groups):
-    """Respect width and rung order across studies, interleaving only equal priorities."""
+    """Interleave studies only where their parameter and cell priorities tie."""
     return [
         task
         for key in sorted(set().union(*groups))
@@ -323,31 +356,30 @@ def merge_wave(*groups):
 
 
 def joint_waves(config, base, refined, options, *, grouped=False):
-    """Prioritize refinements, Hill midpoints, early base tasks and remaining fine fills."""
+    """Promote unlocked turns while reserving the heavy spine for the final pass."""
     waves = tuple(defaultdict(list) for _ in range(5))
     if config["benchmark"] not in P0_STUDIES or config["benchmark"] in FROZEN_STUDIES:
         return waves if grouped else ([], [], [], [], [])
 
-    large, other, midpoints, early, late = waves
-    cells = {cell["name"]: cell for cell in study_cells(config)}
-    for task in refined:
-        cell = cells[task["dataset"]]
-        group = large if large_refinement(cell) else other
-        group[refinement_order(cell)].append(task)
-
-    ignition = set()
-    if "ignition_gate" in config:
-        ignition = {t["output_path"] for t in build_manifest(config, "ignition_gate", **options)["tasks"]}
+    turns, small, medium, large_turns, heavy = waves
+    inventory = options.get("inventory", {})
+    cells = {c["name"]: dict(c, D=seed_token_bound(c, inventory)) if c["name"] in inventory else c
+             for c in study_cells(config)}
+    medium_limit = rung_counts(config)["p54p6m"]
+    next_base = {}
     for task in base:
-        cell = cells[task["dataset"]]
-        if hill_midpoint(cell):
-            midpoints[base_order(cell, task)].append(task)
-        elif cell["role"] == "blind" or task["output_path"] in ignition:
-            early[0, 0].append(task)
-        elif cell["M"] >= 512 or "coarse_anchor" in cell["waves"]:
-            early[1, -cell["M"]].append(task)
+        name, p = task["dataset"], task["P_total"]
+        next_base[name] = min(next_base.get(name, p), p)
+    for task in chain(refined, base):
+        name, p = task["dataset"], task["P_total"]
+        # A wide bracket on a short ladder can reach beyond its next pending base rung.
+        if task["rung"] not in LADDER_RUNGS and p < next_base.get(name, float("inf")):
+            group = turns if p <= medium_limit else large_turns
+        elif p <= medium_limit:
+            group = small if p < MIN_COMPILE_PARAMETERS else medium
         else:
-            late[-cell["M"]].append(task)
+            group = heavy
+        group[refinement_order(cells[name], task)].append(task)
     return waves if grouped else tuple(merge_wave(wave) for wave in waves)
 
 
@@ -376,7 +408,7 @@ def build_joint_manifest(
                 "unstageable_cells": inventory.get(UNSTAGEABLE, {}), "pending_staging": [],
             }
             continue
-        options = dict(receipts=receipts / benchmark, slots_per_gpu=slots_per_gpu, inventory=inventory,
+        options = dict(receipts=receipts / benchmark, slots_per_gpu=slots_per_gpu, inventory=inventory, spine_cache={},
                        defer_unstaged=True)
         base = build_manifest(config, **options)
         refined = build_manifest(config, stage="refine", **options) if stage == "refine" else {"tasks": []}
@@ -386,9 +418,14 @@ def build_joint_manifest(
             "unrefined_cells": refined.get("unrefined_cells", []),
             "unstageable_cells": base["unstageable_cells"],
             "pending_staging": base["pending_staging"],
+            "pruned_top_rungs": base["pruned_top_rungs"],
+            "pruned_top_rung_cells": base["pruned_top_rung_cells"],
         }
     tasks = list(chain.from_iterable(merge_wave(*wave) for wave in zip(*waves, strict=True)))
-    return dict(benchmark="joint", wave="all", stage=stage, studies=milestones, tasks=tasks)
+    pruned = {name: rungs for report in milestones.values()
+              for name, rungs in report.get("pruned_top_rung_cells", {}).items()}
+    return dict(benchmark="joint", wave="all", stage=stage, studies=milestones, tasks=tasks,
+                pruned_top_rung_cells=pruned, pruned_top_rungs=sum(map(len, pruned.values())))
 
 
 def main():

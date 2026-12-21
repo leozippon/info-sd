@@ -25,6 +25,7 @@ from src.infosd.capacity_scaling.study import JOINT_STUDIES, gpu_allocation, is_
 from src.infosd.capacity_scaling.trainer import valid_receipt
 
 STALE_LEASE_SEC = 900.0
+WORKER_GRACE_SEC = 10.0
 _LEASE_IO = threading.Lock()
 
 
@@ -56,18 +57,29 @@ class Lease:
 
     def _heartbeat(self, interval):
         while not self.stop.wait(interval):
+            for retry in range(4):
+                try:
+                    if not self._renew():
+                        self.error = OSError("Lease ownership changed")
+                        return
+                    break
+                except OSError as exc:
+                    if retry == 3:
+                        self.error = exc
+                        return
+                    if self.stop.wait(min(0.25 * 2**retry, interval / 3)):
+                        return
+
+    def _renew(self):
+        with _LEASE_IO:
+            fcntl.lockf(self.fd, fcntl.LOCK_EX)
             try:
-                with _LEASE_IO:
-                    fcntl.lockf(self.fd, fcntl.LOCK_EX)
-                    try:
-                        if not os.path.samestat(os.fstat(self.fd), self.path.stat()):
-                            raise OSError("Lease ownership changed")
-                        os.utime(self.fd)
-                    finally:
-                        fcntl.lockf(self.fd, fcntl.LOCK_UN)
-            except OSError as exc:
-                self.error = exc
-                return
+                if not os.path.samestat(os.fstat(self.fd), self.path.stat()):
+                    return False
+                os.utime(self.fd)
+                return True
+            finally:
+                fcntl.lockf(self.fd, fcntl.LOCK_UN)
 
     def release(self):
         self.stop.set()
@@ -134,6 +146,29 @@ def _worker(task, devices, slot):
             max_restarts=0,
         )
         elastic_launch(cfg, run_task)(task)
+
+
+def _signal_worker(process, sig):
+    # During spawn the child may still share the queue's process group.
+    with suppress(ProcessLookupError):
+        if os.getpgid(process.pid) == process.pid:
+            os.killpg(process.pid, sig)
+        else:
+            os.kill(process.pid, sig)
+
+
+def _stop_workers(processes):
+    stopping = [process for process in processes if process.is_alive()]
+    for process in stopping:
+        _signal_worker(process, signal.SIGTERM)
+    deadline = time.monotonic() + WORKER_GRACE_SEC
+    for process in stopping:
+        # A descendant can ignore SIGTERM even after the leader exits. Keep the
+        # leader unreaped so its PID cannot be reused before the group is cleared.
+        wait([process.sentinel], timeout=max(0, deadline - time.monotonic()))
+        _signal_worker(process, signal.SIGKILL)
+    for process in processes:
+        process.join()
 
 
 def task_resources(task, slots_per_gpu):
@@ -222,6 +257,7 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
     running = {}
     launched = []
     failures = {}
+    unreleased = set()
     complete = set()
     ctx = mp.get_context("spawn")
     stopped = stopped or threading.Event()
@@ -261,22 +297,32 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
     else:
         replace_tasks(list(tasks))
 
-    def finish():
-        for key in wait(list(running), timeout=1):
-            process, claims, lease, path = running.pop(key)
-            try:
+    def finish(key):
+        process, claims, lease, path = running.pop(key)
+        try:
+            if lease.error is not None:
+                print(f"Could not renew lease for {path}: {lease.error}", file=sys.stderr, flush=True)
+                _stop_workers([process])
+            else:
                 process.join()
-                if process.exitcode != 0 or not valid_receipt(path):
-                    failures[path] = failures.get(path, 0) + 1
-                    print(f"Task failed ({failures[path]}x, exitcode={process.exitcode}): {path}",
-                          file=sys.stderr, flush=True)
-                else:
-                    complete.add(path)
-                    failures.pop(path, None)
-            finally:
-                for gpu, slots in claims.items():
-                    free[gpu].update(slots)
+            if lease.error is not None or process.exitcode != 0 or not valid_receipt(path):
+                failures[path] = failures.get(path, 0) + 1
+                print(f"Task failed ({failures[path]}x, exitcode={process.exitcode}): {path}",
+                      file=sys.stderr, flush=True)
+            else:
+                complete.add(path)
+                failures.pop(path, None)
+        finally:
+            for gpu, slots in claims.items():
+                free[gpu].update(slots)
+            try:
                 lease.release()
+            except OSError as exc:
+                # Persistent NFS errors can also prevent unlinking the failed lease.
+                if lease.error is None:
+                    raise
+                unreleased.add(path)
+                print(f"Leaving lease for {path} to expire: {exc}", file=sys.stderr, flush=True)
 
     def pending(now):
         nonlocal refine_deadline
@@ -286,7 +332,7 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
         priority_done = None
         for task in tasks:
             path = task["output_path"]
-            if path in active or path in complete or failures.get(path, 0) >= 2:
+            if path in active or path in complete or path in unreleased or failures.get(path, 0) >= 2:
                 continue
             if task.get("benchmark") == JOINT_STUDIES[-1] and priority_paths and path not in priority_paths:
                 if priority_done is None:
@@ -348,14 +394,15 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
     try:
         while not stopped.is_set():
             reload_manifest()
-            for _, _, lease, path in running.values():
+            for key, (_, _, lease, _) in list(running.items()):
                 if lease.error is not None:
-                    raise RuntimeError(f"Could not renew lease for {path}") from lease.error
+                    finish(key)
             now = time.monotonic()
             if (max_tasks is None or len(launched) < max_tasks) and launch_one(now):
                 continue
             if running:
-                finish()
+                for key in wait(list(running), timeout=1):
+                    finish(key)
             else:
                 if not wait_for_peers or max_tasks is not None:
                     break
@@ -372,20 +419,10 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
                     delay = min(delay, max(0.0, refine_deadline - time.monotonic()))
                 stopped.wait(delay)
     finally:
-        for process, _, _, _ in running.values():
-            process.terminate()
-        deadline = time.monotonic() + 10
-        for process, _, lease, _ in running.values():
-            try:
-                process.join(max(0, deadline - time.monotonic()))
-                if process.is_alive():
-                    with suppress(ProcessLookupError):
-                        if os.getpgid(process.pid) == process.pid:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        else:
-                            process.kill()
-                    process.join()
-            finally:
+        try:
+            _stop_workers([process for process, _, _, _ in running.values()])
+        finally:
+            for _, _, lease, _ in running.values():
                 lease.release()
     if failures:
         paths = ", ".join(sorted(map(str, failures)))

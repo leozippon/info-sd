@@ -299,10 +299,10 @@ def study_fits(items, config, *, clustered_hill=None, truth=None):
     continuous = compare_capacity_surfaces(calibration, blind, clustered_hill=clustered_hill)
     surface = continuous["clustered_hill"]
     collapse = surface.get("collapse", {})
-    params = collapse.get("params", {})
+    params = collapse.get("params", {}) if collapse.get("status") == "ok" else {}
     alpha = params.get("alpha", 1.0)
     max_baseline = MAX_SLICE_BASELINE
-    if collapse.get("status") == "ok" and params.get("K_global_over_c") is not None:
+    if params.get("K_global_over_c") is not None:
         max_baseline = max(max_baseline, 1.25 * params["K_global_over_c"])
     accepted = [r for r in calibration if r["status"] == "ok" and r["se_ln_p_sat"] is not None and "M" in r]
     grid = config["grid"]

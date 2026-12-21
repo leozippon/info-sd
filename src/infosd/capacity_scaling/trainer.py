@@ -25,8 +25,10 @@ from .data import (
     VOCAB_SIZE,
     load_dataset_bundle,
     make_batch,
+    merge_batches,
     plan_batches,
     train_eval_sets,
+    use_packed_batches,
 )
 from .evaluator import (
     LOG_TAU_BOUNDS,
@@ -35,6 +37,8 @@ from .evaluator import (
     evaluate_milestone_three_tier,
     select_cross_fitted_trajectory_optimum,
 )
+
+MIN_COMPILE_PARAMETERS = 3_000_000
 
 
 def compute_adaptive_schedule(
@@ -148,8 +152,9 @@ def _atomic_torch_save(path, state):
         Path(name).unlink(missing_ok=True)
 
 
-def _prune_snapshots(directory, keep):
+def _prune_snapshots(directory, steps):
     if directory.is_dir():
+        keep = {directory / f"{step}.pt" for step in steps}
         for path in (*directory.glob("*.pt"), *directory.glob(".*.pt.*")):
             if path not in keep:
                 path.unlink(missing_ok=True)
@@ -158,7 +163,11 @@ def _prune_snapshots(directory, keep):
 
 
 def _training_config(config):
-    return {key: value for key, value in config.items() if key not in {"gpus_per_task", "gpu_slots", "priority"}}
+    ignored = {"gpus_per_task", "gpu_slots", "priority", "checkpoint_interval", "timed_checkpoint_sec"}
+    # Old manifests requested compilation even on the smallest rungs.
+    if config.get("P_total", math.inf) < MIN_COMPILE_PARAMETERS:
+        ignored.add("compile")
+    return {key: value for key, value in config.items() if key not in ignored}
 
 
 def save_checkpoint(path, model, optimizer, config, **progress):
@@ -180,7 +189,7 @@ def save_checkpoint(path, model, optimizer, config, **progress):
     progress["snapshot_steps"] = list(files)
     _atomic_torch_save(path, dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
                                   config=config, rng=states, progress=progress))
-    _prune_snapshots(directory, set(files.values()))
+    _prune_snapshots(directory, files)
 
 
 def load_checkpoint(path, model, optimizer, config):
@@ -198,8 +207,12 @@ def load_checkpoint(path, model, optimizer, config):
         raise ValueError("Checkpoint config or world size mismatch")
     progress = state["progress"]
     progress.setdefault("batch_world", old_world)
+    directory = path.with_suffix(".snapshots")
+    # A crash can leave uncommitted weights at a step that will be replayed.
+    # A later timed checkpoint may otherwise reuse those files as current winners.
+    if not dist.is_initialized() or dist.get_rank() == 0:
+        _prune_snapshots(directory, progress.get("snapshot_steps", ()))
     if "snapshot_steps" in progress:
-        directory = path.with_suffix(".snapshots")
         progress["snapshots"] = {
             step: torch.load(directory / f"{step}.pt", map_location="cpu", weights_only=True)
             for step in progress.pop("snapshot_steps")
@@ -210,14 +223,22 @@ def load_checkpoint(path, model, optimizer, config):
     random.setstate(py)
     np.random.set_state(numpy)
     torch.set_rng_state(cpu)
-    if cuda is not None:
-        torch.cuda.set_rng_state(cuda, next(model.parameters()).device)
+    device = next(model.parameters()).device
+    if cuda is not None and device.type == "cuda":
+        torch.cuda.set_rng_state(cuda, device)
     return progress
 
 
-def _micro_batch_tokens(budget: int, world: int, d_model: int) -> int:
+def _batch_scale(device):
+    if (device is not None and device.type == "cuda"
+            and torch.cuda.get_device_properties(device).total_memory >= 75 * 1024**3):
+        return 2
+    return 1
+
+
+def _micro_batch_tokens(budget: int, world: int, d_model: int, device=None) -> int:
     cap = 65536 if d_model <= 512 else 32768 if d_model <= 768 else 16384
-    return min(max(1, budget // world), cap)
+    return min(max(1, budget // world), cap * _batch_scale(device))
 
 
 def _updates(split, budget, world, seed, *, max_micro_tokens=None):
@@ -240,6 +261,20 @@ def _updates(split, budget, world, seed, *, max_micro_tokens=None):
     else:
         groups[-1].extend(plans[start:])
     return groups
+
+
+def _training_batches(split, plans, objective, *, packed, merge_limit):
+    """Merge after random masking so the sampled sites and per-update denominator stay fixed."""
+    i = 0
+    while i < len(plans):
+        plan = plans[i]
+        batch = make_batch(split, plan, objective, packed=packed)
+        i += 1
+        if (i < len(plans) and plan.tokens + plans[i].tokens <= merge_limit
+                and (packed or plan.padded_width == plans[i].padded_width)):
+            batch = merge_batches(batch, make_batch(split, plans[i], objective, packed=packed))
+            i += 1
+        yield batch, i == len(plans)
 
 
 # Bits per residue just under the uniform prior H_0 = log2(20). A loss above it has not ignited.
@@ -341,19 +376,14 @@ def _plateau(trajectory, density, headroom_factor, H_0_emp, warmup, plateau_rel_
     )
 
 
-def _retain_candidates(model, screening, snapshots, *, final):
-    """Keep each fold's best eligible pool step, filling spare slots by mean pool loss."""
+def _retain_candidates(model, screening, snapshots):
+    """Pool eligibility only depends on the prefix, so only a new step can displace a winner."""
     current = screening[-1]["step"]
-    available = [point for point in screening if point["step"] in snapshots or point["step"] == current]
-    keep = {current} if final else set()
+    keep = set()
     for fold in range(3):
         candidates = eligible_pool_steps(screening, fold)
         if candidates:
             keep.add(min(candidates, key=lambda pair: pair[1]["L_H_pool_cal"])[0])
-    for point in sorted(available, key=lambda p: sum(r["L_H_pool_cal"] for r in p["folds"])):
-        if len(keep) == 4:
-            break
-        keep.add(point["step"])
     for step in snapshots.keys() - keep:
         del snapshots[step]
     if current in keep:
@@ -418,7 +448,7 @@ def run_capacity_scaling(task, *, device="cpu"):
         weight_decay=task.get("weight_decay", 0.01),
     )
     network = model
-    if task.get("compile", False) and device.type == "cuda" and (counts["P_total"] >= 1_000_000 or total >= 1200):
+    if task.get("compile", False) and device.type == "cuda" and counts["P_total"] >= MIN_COMPILE_PARAMETERS:
         torch._dynamo.config.cache_size_limit = max(64, int(torch._dynamo.config.cache_size_limit))
         network = torch.compile(model, dynamic=True)
     if world > 1:
@@ -427,12 +457,27 @@ def run_capacity_scaling(task, *, device="cpu"):
         )
     torch.manual_seed(seed + rank)
     screen = not random_pool and task["objective"] == "mlm_15"
-    state = dict(step=0, epoch=0, cursor=0, trajectory=[], snapshots={}, stopped=False, batch_world=world)
-    if checkpoint.exists():
+    resuming = checkpoint.exists()
+    if resuming:
         state = load_checkpoint(checkpoint, model, optimizer, task)
+    else:
+        state = dict(step=0, epoch=0, cursor=0, trajectory=[], snapshots={}, stopped=False, batch_world=world)
+        if rank == 0:
+            _prune_snapshots(checkpoint.with_suffix(".snapshots"), ())
     batch_world = state["batch_world"]
-    micro_budget = _micro_batch_tokens(budget, batch_world, counts["d_model"])
-    evaluation = dict(batch_tokens=micro_budget, log_tau_bounds=task.get("log_tau_bounds", LOG_TAU_BOUNDS))
+    # Plan and shuffle at the original cap on every device. Changing that cap also
+    # changes the optimizer groups and the meaning of an in-epoch checkpoint cursor.
+    plan_budget = _micro_batch_tokens(budget, batch_world, counts["d_model"])
+    micro_budget = _micro_batch_tokens(budget, batch_world, counts["d_model"], device)
+    if resuming:
+        micro_budget = min(micro_budget, state.get("micro_budget", plan_budget))
+    state["micro_budget"] = micro_budget
+    packed = use_packed_batches(device, model.config.arch)
+    # MoE balancing and auxiliary 3Di normalization depend on batch boundaries.
+    can_merge = model.config.arch != "sparse_moe" and not model.config.use_aux_3di and not model.config.dropout
+    merge_limit = micro_budget if can_merge and micro_budget > plan_budget else 0
+    eval_budget = plan_budget * _batch_scale(device)
+    evaluation = dict(batch_tokens=eval_budget, log_tau_bounds=task.get("log_tau_bounds", LOG_TAU_BOUNDS))
     trajectory = state["trajectory"]
     if random_pool:
         plateau_args = dict(
@@ -442,7 +487,10 @@ def run_capacity_scaling(task, *, device="cpu"):
             warmup=_warmup_steps(total),
             plateau_rel_tol=task.get("plateau_rel_tol", 0.015),
         )
-    interval = task.get("checkpoint_interval", 2000)
+    interval = task.get("checkpoint_interval", 0)
+    checkpoint_seconds = task.get("timed_checkpoint_sec", 900)
+    if interval < 0 or checkpoint_seconds < 0:
+        raise ValueError("Checkpoint intervals must be nonnegative")
     last_saved_step, last_saved_at = state["step"], time.monotonic()
     groups = None
     while True:
@@ -451,7 +499,7 @@ def run_capacity_scaling(task, *, device="cpu"):
         if milestone:
             if random_pool:
                 point = _random_point(
-                    model, bundle, batch_tokens=micro_budget, step=step, density=density, H_0_emp=H_0_emp
+                    model, bundle, batch_tokens=eval_budget, step=step, density=density, H_0_emp=H_0_emp
                 )
             else:
                 point = evaluate_milestone_three_tier(model, bundle, step=step, mask_passes=(0,), **evaluation)
@@ -463,24 +511,25 @@ def run_capacity_scaling(task, *, device="cpu"):
                 else:
                     state["stopped"] = _regime_stop(trajectory, total)
             if screen:
-                _retain_candidates(model, trajectory, state["snapshots"], final=step == total or state["stopped"])
+                _retain_candidates(model, trajectory, state["snapshots"])
         done = step == total or state["stopped"]
-        timed = False
-        due = interval and step - last_saved_step >= max(2000, interval)
-        if interval and not (milestone or done or due) and step > last_saved_step and step % 100 == 0:
-            timed = time.monotonic() - last_saved_at >= 300
+        due = interval and step - last_saved_step >= interval
+        # Limit clock synchronization across ranks. Only rank zero decides when time is up.
+        if (not due and checkpoint_seconds and step > last_saved_step
+                and (world == 1 or step % 100 == 0 or done)):
+            due = time.monotonic() - last_saved_at >= checkpoint_seconds
             if world > 1:
-                decision = torch.tensor(timed, device=device)
+                decision = torch.tensor(due, device=device)
                 dist.broadcast(decision, src=0)
-                timed = decision.item()
-        if milestone or due or timed or (done and step > last_saved_step):
+                due = decision.item()
+        if due:
             save_checkpoint(checkpoint, model, optimizer, task, **state)
             last_saved_step, last_saved_at = step, time.monotonic()
         if done:
             break
         if groups is None:
             groups = _updates(bundle.train, budget, batch_world, seed + state["epoch"],
-                              max_micro_tokens=micro_budget)
+                              max_micro_tokens=plan_budget)
         group = groups[state["cursor"]]
         local = group[rank::world]
         denominator = sum(plan.training_sites(task["objective"]) for plan in group)
@@ -492,9 +541,9 @@ def run_capacity_scaling(task, *, device="cpu"):
             )
         set_optimizer_lr(optimizer, peak * multiplier, peak_lr=peak)
         optimizer.zero_grad(set_to_none=True)
-        for i, plan in enumerate(local):
-            batch = make_batch(bundle.train, plan, task["objective"])
-            sync = network.no_sync() if world > 1 and i + 1 < len(local) else nullcontext()
+        batches = _training_batches(bundle.train, local, task["objective"], packed=packed, merge_limit=merge_limit)
+        for batch, last in batches:
+            sync = network.no_sync() if world > 1 and not last else nullcontext()
             with sync:
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                     loss = network(batch.input_ids, targets=batch.targets, **batch.model_args())
@@ -510,8 +559,9 @@ def run_capacity_scaling(task, *, device="cpu"):
     screening_trajectory = []
     if screen:
         screening_trajectory, trajectory = trajectory, []
-        for step, snapshot in sorted(state["snapshots"].items()):
-            model.load_state_dict(snapshot)
+        winners = select_cross_fitted_trajectory_optimum(screening_trajectory)["selected_folds"]
+        for step in sorted({row["step"] for row in winners}):
+            model.load_state_dict(state["snapshots"][step])
             trajectory.append(evaluate_milestone_three_tier(model, bundle, step=step, **evaluation))
     metrics = (
         _plateau(trajectory, **plateau_args)

@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from .data import DISJOINT_PASSES, H_0, LN2, VOCAB_SIZE, make_batch, plan_batches
+from .data import DISJOINT_PASSES, H_0, LN2, VOCAB_SIZE, make_batch, plan_batches, use_packed_batches
 
 ALL_PASSES = tuple(range(DISJOINT_PASSES))
 LOG_TAU_BOUNDS = (-5.0, 5.0)
@@ -40,9 +40,10 @@ def cache_split_logits(model, split, objective, batch_tokens=65536, *, mask_pass
     logits = torch.empty(n, VOCAB_SIZE, device=split.device)
     targets = torch.empty(n, device=split.device, dtype=torch.long)
     offset = 0
+    packed = use_packed_batches(split.device, model.config.arch)
     for plan in plans:
         for mask_pass in passes:
-            batch = make_batch(split, plan, objective, mask_pass=mask_pass)
+            batch = make_batch(split, plan, objective, mask_pass=mask_pass, packed=packed)
             end = offset + len(batch.loss_indices)
             if end == offset:
                 continue

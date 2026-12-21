@@ -27,6 +27,7 @@ from src.infosd.capacity_scaling.scaling_law import (
     _surface_rows,
     effective_depth,
     is_calibration_cell,
+    pruned_top_rungs,
     saturation_curve,
 )
 from src.infosd.synthetic_pool.true_demand import domain_information_bits
@@ -127,9 +128,10 @@ def completion_badge(cell, item, staged_sizes):
     total_base = len(LADDER_RUNGS)
     if not required:
         return f"{present_base}/{total_base}", False
-    if full_target_base == total_base:
+    saturated = full_target_base < total_base and pruned_top_rungs(dict(item, **cell), item["rungs"])
+    if full_target_base == total_base or saturated:
         adapt = sum(n >= required for rung, n in by_rung.items() if rung not in LADDER_RUNGS)
-        label = f"{total_base}/{total_base}" + (f" +{adapt}" if adapt else "")
+        label = f"{full_target_base}/{total_base}" + ("*" if saturated else "") + (f" +{adapt}" if adapt else "")
         return label, True
     if present_base > 0 and full_target_base < present_base:
         lo = min(base_counts)
@@ -583,7 +585,7 @@ def loss_legend(ax):
         Line2D([], [], color=INK, ls="--", label="Unresolved fit"),
         Line2D([], [], color=MUTED, marker="|", ls="none", label=r"$P=D$ tick"),
         Line2D([], [], ls="none", label=r"$\Delta h_{\mathrm{reuse}}=H_0-L_H^{\mathrm{cal}}$"),
-        Line2D([], [], ls="none", label="Base rungs (seeds/target if partial)"),
+        Line2D([], [], ls="none", label="Base rungs (* saturated, s seeds)"),
         Line2D([], [], color=MUTED, marker="o", ls="none", alpha=0.28, label="D < 1M"),
     ]
     legend(ax, handles, ncol=7)

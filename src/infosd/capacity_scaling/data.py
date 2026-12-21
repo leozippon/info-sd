@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -257,6 +258,11 @@ class BatchPlan:
     def has_pad(self):
         return self.tokens != self.width * len(self.indices)
 
+    @property
+    def padded_width(self):
+        # A padded SDPA bias needs an aligned stride.
+        return ((self.width + 7) // 8) * 8 if self.has_pad else self.width
+
 
 def plan_batches(split, batch_tokens, *, seed=None, rank=0, world_size=1):
     """One host transfer per epoch for shapes. Keep each bucket below 2% waste."""
@@ -303,43 +309,69 @@ def plan_batches(split, batch_tokens, *, seed=None, rank=0, world_size=1):
     return plans
 
 
+class PackedLayout(NamedTuple):
+    cu_seqlens: torch.Tensor
+    positions: torch.Tensor
+    max_seqlen: int
+
+
+def use_packed_batches(device, arch):
+    return device.type == "cuda" and arch in ("dense_transformer", "sparse_moe")
+
+
 @dataclass
 class Batch:
     input_ids: torch.Tensor
     targets: torch.Tensor
-    valid_mask: torch.Tensor
+    valid_mask: torch.Tensor | None
     loss_indices: torch.Tensor
     struct_3di: torch.Tensor | None
     has_pad: bool
+    packed: PackedLayout | None = None
 
     def model_args(self):
-        return dict(
+        args = dict(
             valid_mask=self.valid_mask,
             has_pad=self.has_pad,
             loss_indices=self.loss_indices,
             struct_3di=self.struct_3di,
         )
+        if self.packed is not None:
+            args["packed"] = self.packed
+        return args
 
 
-def make_batch(split, plan, objective, *, mask_pass=None):
+def merge_batches(left, right):
+    """Combine two microbatches without redrawing masks or changing scored sites."""
+    packed = None
+    if left.packed is not None:
+        a, b = left.packed, right.packed
+        packed = PackedLayout(
+            torch.cat((a.cu_seqlens, b.cu_seqlens[1:] + left.input_ids.numel())),
+            torch.cat((a.positions, b.positions)),
+            max(a.max_seqlen, b.max_seqlen),
+        )
+    return Batch(
+        torch.cat((left.input_ids, right.input_ids)),
+        torch.cat((left.targets, right.targets)),
+        None if packed else torch.cat((left.valid_mask, right.valid_mask)),
+        torch.cat((left.loss_indices, right.loss_indices + left.input_ids.numel())),
+        None if left.struct_3di is None else torch.cat((left.struct_3di, right.struct_3di)),
+        left.has_pad or right.has_pad,
+        packed,
+    )
+
+
+def make_batch(split, plan, objective, *, mask_pass=None, packed=False):
     rows = plan.indices
-    # Align the SDPA bias stride without charging alignment padding to the bucket.
-    width = ((plan.width + 7) // 8) * 8 if plan.has_pad else plan.width
-    has_pad = plan.tokens != width * len(rows)
+    width = plan.padded_width
+    has_pad = plan.has_pad
     pos = torch.arange(width, device=split.device)
     lengths = split.lengths[rows].long()
     valid = pos < lengths[:, None]
-    flat = (split.offsets[rows, None] + pos).masked_fill(~valid, 0)
-    targets = split.tokens_flat[flat].long().masked_fill(~valid, PAD_TOKEN_ID)
-    struct = split.struct_3di_flat
-    if struct is not None:
-        struct = struct[flat].long().masked_fill(~valid, STRUCT_3DI_PAD_ID)
-    if objective == "ar":
-        inputs = torch.nn.functional.pad(targets[:, :-1], (1, 0), value=SPECIAL_TOKEN_ID)
-        inputs.masked_fill_(~valid, PAD_TOKEN_ID)
-        selected = (torch.nonzero_static(valid.flatten(), size=plan.tokens).flatten()
-                    if has_pad else torch.arange(plan.tokens, device=split.device))
-    elif objective == "mlm_15":
+    if objective == "mlm_15":
+        # Draw and rank in the original coordinates so packing preserves RNG
+        # consumption, the exact supervised sites and their reduction order.
         if mask_pass is None:
             k = plan.training_sites(objective)
             keys = torch.rand(valid.shape, device=split.device)
@@ -359,8 +391,39 @@ def make_batch(split, plan, objective, *, mask_pass=None):
             ranks = keys.argsort(dim=-1).argsort(dim=-1)
             masked = valid & ((ranks % DISJOINT_PASSES) == mask_pass)
             selected = masked.view(-1).to(torch.int8).topk(n, sorted=False).indices
+    elif objective != "ar":
+        raise ValueError(f"Unknown objective {objective}")
+
+    layout = None
+    if packed or objective == "ar":
+        indices = (torch.nonzero_static(valid.flatten(), size=plan.tokens).flatten()
+                   if has_pad else torch.arange(plan.tokens, device=split.device))
+    if packed:
+        cu = torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+        positions = indices % width
+        layout = PackedLayout(cu, positions, plan.width)
+        flat = split.offsets[rows][indices // width] + positions
+        if objective == "ar":
+            selected = torch.arange(plan.tokens, device=split.device) if has_pad else indices
+        elif has_pad:
+            selected = cu[selected // width] + selected % width
+    else:
+        flat = (split.offsets[rows, None] + pos).masked_fill(~valid, 0)
+        if objective == "ar":
+            selected = indices
+
+    def gather(values, pad_id):
+        result = values[flat].long()
+        return result if packed else result.masked_fill_(~valid, pad_id)
+
+    targets = gather(split.tokens_flat, PAD_TOKEN_ID)
+    struct = None if split.struct_3di_flat is None else gather(split.struct_3di_flat, STRUCT_3DI_PAD_ID)
+    if objective == "mlm_15":
         inputs = targets.clone()
         inputs.view(-1).index_fill_(0, selected, SPECIAL_TOKEN_ID)
+    elif packed:
+        inputs = targets.roll(1).masked_fill_(positions == 0, SPECIAL_TOKEN_ID)
     else:
-        raise ValueError(f"Unknown objective {objective}")
-    return Batch(inputs, targets, valid, selected, struct, has_pad)
+        inputs = torch.nn.functional.pad(targets[:, :-1], (1, 0), value=SPECIAL_TOKEN_ID)
+        inputs.masked_fill_(~valid, PAD_TOKEN_ID)
+    return Batch(inputs, targets, None if packed else valid, selected, struct, has_pad and not packed, layout)

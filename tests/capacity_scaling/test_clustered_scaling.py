@@ -243,10 +243,12 @@ def test_study_slices_use_global_scale_only_from_an_accepted_collapse(monkeypatc
              P_sat=8e5 + 1e5 * m**0.75 / (1 + (32 / (n - 1))**1.2))
         for m in sizes for n in sizes if m == 64 or n == 32
     ]
-    collapse = dict(status=status, params=dict(K_global_over_c=scale))
+    collapse = dict(status=status, params=dict(K_global_over_c=scale, alpha=0.7, w=0.2))
     surfaces = dict(clustered_hill=dict(collapse=collapse))
     monkeypatch.setattr(analyzer, "compare_capacity_surfaces", lambda *args, **kwargs: surfaces)
     fits = analyzer.study_fits(items, dict(grid=grid))
+    assert fits["intra_cluster"][64]["alpha"] == (0.7 if status == "ok" else 1.0)
+    assert fits["w_shared"] == (0.2 if status == "ok" else None)
     for fit, key in ((fits["inter_cluster"][32], "P_0"), (fits["intra_cluster"][64], "P_base")):
         assert fit[key] == pytest.approx(expected)
         assert fit["status"] == ("ok" if expected == 8e5 else "refused_bound_pinned")

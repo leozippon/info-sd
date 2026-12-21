@@ -9,8 +9,9 @@ from scipy.optimize import least_squares
 from scipy.special import expit
 from scipy.stats import norm, spearmanr
 
+from .backbones import LADDER_RUNGS, backbone_parameter_count, ladder_config
 from .data import H_0
-from .study import MIN_CALIBRATION_TOKENS
+from .study import FROZEN_STUDIES, MIN_CALIBRATION_TOKENS, SEED_INDICES
 
 EPSILONS = (0.005, 0.01, 0.015, 0.02)
 ALPHA_BOUNDS = (0.02, 1.0)
@@ -19,6 +20,9 @@ MIN_GLOBAL_SCALE = 1e3
 MIN_SIGNAL = 0.03
 DROP_FLOOR = 0.40  # bits/res
 MAX_SLICE_BASELINE = 150_000.0
+TOP_RUNGS = LADDER_RUNGS[LADDER_RUNGS.index("p107m"):]
+# The rounded p36p6m label denotes 36,561,728 measured dense parameters.
+MIN_PRUNING_P = backbone_parameter_count(ladder_config("dense_transformer", "p36p6m"))
 
 
 def is_calibration_cell(item):
@@ -847,10 +851,13 @@ def _tracking_stats(rows):
     result = dict(n_cells=len(rows), status="refused_insufficient_data")
     if not rows:
         return result
-    p, sigma = _measurements(rows)
     k = np.array([r["K_reuse_true_bits"] for r in rows], dtype=float)
     if not np.isfinite(k).all() or np.any(k <= 0):
         raise ValueError("Expected positive finite reusable demand")
+    if any(row["se_ln_p_sat"] is None for row in rows):
+        # Point-only analysis retains the cells and surfaces but cannot weight a log-scale regression.
+        return dict(result, status="refused_missing_uncertainty")
+    p, sigma = _measurements(rows)
     c = k / p
     result["c_eff_bits_per_param"] = dict(
         median=float(np.median(c)),
@@ -1163,17 +1170,65 @@ def _surface_uncertainty(fit, index, parameters, bounds):
             for key, value, error, interval in zip(parameters, np.exp(fit.x), se, intervals.T)}
 
 
+def complete_spine_prefix(rows):
+    """Return consecutive, fully paired spine rungs, ignoring adaptive measurements."""
+    by_rung = {row.get("rung"): row for row in rows}
+    prefix = []
+    for rung in LADDER_RUNGS:
+        row = by_rung.get(rung)
+        if not row or row.get("L_H_cal") is None or row.get("n_seeds") != len(SEED_INDICES):
+            break
+        if row.get("calibration_status", row.get("status", "ok")) != "ok":
+            break
+        if len(set(row.get("seeds", ()))) != len(SEED_INDICES):
+            break
+        if prefix and row["seeds"] != prefix[0]["seeds"]:
+            break
+        prefix.append(row)
+    return prefix
+
+
+def pruned_top_rungs(item, rows, *, fit=None):
+    """Certify a plateau from a complete spine prefix alone, independent of adaptive or cohort fits."""
+    if not is_calibration_cell(dict(item, rungs=rows)):
+        return ()
+    if item.get("dataset", item.get("name", "")).startswith(FROZEN_STUDIES):
+        return ()
+    prefix = complete_spine_prefix(rows)
+    if not prefix or prefix[-1].get("P_total", 0) < MIN_PRUNING_P or len(prefix) == len(LADDER_RUNGS):
+        return ()
+    remaining = LADDER_RUNGS[len(prefix):]
+    if any(r.get("rung") in remaining and r.get("n_seeds", 0) >= len(SEED_INDICES) for r in rows):
+        return ()  # A hole below a completed rung must be filled first.
+    if fit is None:
+        # Use the analytical 0.005 bits/res regret crossing. Bootstrapping every
+        # cell on every manifest refresh is unnecessary for this conservative gate.
+        # Compact analysis tables store the parity and cluster metadata once per cell.
+        rows = [dict(D=item.get("D"), cluster_counts=item.get("cluster_counts")) | r for r in prefix]
+        fit = estimate_saturation_scale(rows, bootstrap_draws=0)
+    if fit["status"] != "ok" or fit.get("overcapacity_drift"):
+        return ()
+    upper = max(fit["P_sat"], fit.get("P_star_high") or 0, fit.get("ci_hi") or 0)
+    if not 0 < 5 * upper <= prefix[-1]["P_total"]:
+        return ()
+    return tuple(rung for rung in remaining if rung in TOP_RUNGS)
+
+
 def _unfinished(item, rows, cohort_top):
     """A partial, still falling spine cannot establish its own loss floor."""
     if rows[-1]["P_total"] >= 0.5 * cohort_top:
         return False
     if item.get("status"):
-        return item["status"] in ("refused_unsaturated", "refused_insufficient_rungs")
+        if item["status"] not in ("refused_unsaturated", "refused_insufficient_rungs", "refused_bootstrap_censored"):
+            return False
+        # A later fixed-width or adaptive fit cannot revoke a completed spine.
+        return not pruned_top_rungs(item, rows)
     # Direct callers may supply measurements without a single-ladder fit.
     if len(rows) < 3:
         return True
     _, x, y, sigma = _surface_rows(rows)
-    return _tail_gate(x, y, sigma**-2, _token_parity(rows, item.get("D"))) == "refused_unsaturated"
+    falling = _tail_gate(x, y, sigma**-2, _token_parity(rows, item.get("D"))) == "refused_unsaturated"
+    return falling and not pruned_top_rungs(item, rows)
 
 
 def _calibration_ladders(dataset_records):

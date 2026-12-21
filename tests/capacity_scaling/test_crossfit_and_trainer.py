@@ -2,6 +2,7 @@
 
 import json
 import math
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -201,13 +202,16 @@ def test_rescore_receipt_trajectories(tmp_path, capsys):
         run()
 
 
-def _task(tmp_path):
+def _task(tmp_path, *, learnable=False):
     rng = np.random.default_rng(68)
 
     def archive(name, n):
         path = tmp_path / f"{name}.npz"
         lengths = np.arange(11, 11 + n, dtype=np.int32)
         tokens = rng.integers(20, size=lengths.sum(), dtype=np.uint8)
+        if learnable:
+            # A two-token alphabet produces an eligible calibration fit in a short CPU run.
+            tokens %= 2
         np.savez(
             path,
             tokens_flat=tokens,
@@ -246,9 +250,31 @@ def test_full_split_coverage(tmp_path, objective):
     assert torch.equal(targets.sort().values, split.tokens_flat.long().sort().values)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for packed training")
+def test_tiny_cuda_task_skips_compile_even_with_legacy_request(tmp_path, monkeypatch):
+    task = dict(_task(tmp_path), compile=True, rung="p02p41m", optimizer="adamw")
+    task.pop("checkpoint_interval")
+    task["schedule"].update(s_min=1, s_max=1, n_milestones=2)
+    make_batch = trainer.make_batch
+    seen = []
+
+    def observe(*args, **kwargs):
+        batch = make_batch(*args, **kwargs)
+        seen.append(batch.input_ids.ndim)
+        return batch
+
+    monkeypatch.setattr(trainer, "make_batch", observe)
+    monkeypatch.setattr(torch, "compile", lambda *a, **kw: pytest.fail("Tiny task requested compilation"))
+    result = trainer.run_capacity_scaling(task, device="cuda")
+    assert result["steps_completed"] == 1 and result["P_total"] == 2_406_976
+    assert set(seen) == {1}
+
+
 @pytest.mark.parametrize("synthetic", [False, True])
 def test_adaptive_schedule_and_resume(tmp_path, monkeypatch, synthetic):
-    task = _task(tmp_path)
+    task = _task(tmp_path, learnable=True)
+    counts = count_backbone_parameters(build_backbone(task["arch"], task["rung"]))
+    task.update(compile=False, P_total=counts["P_total"])
     task["schedule"].update(s_min=12, s_max=12, n_milestones=10)
     if synthetic:
         task.update(model=dict(dropout=0.1), weight_decay=0.05)
@@ -259,19 +285,23 @@ def test_adaptive_schedule_and_resume(tmp_path, monkeypatch, synthetic):
     def interrupt(*args, **state):
         save(*args, **state)
         if state["step"] == 6:
-            assert len(state["snapshots"]) == 4
+            winners = select_cross_fitted_trajectory_optimum(state["trajectory"])["selected_folds"]
+            assert state["snapshots"] and state["snapshots"].keys() == {row["step"] for row in winners}
             assert all(v.dtype == torch.bfloat16 and v.device.type == "cpu"
                        for snapshot in state["snapshots"].values() for v in snapshot.values())
             path = tmp_path / "tiny.pt"
             saved = torch.load(path, weights_only=False)
             progress = saved["progress"]
+            assert progress["micro_budget"] == 64
             assert "snapshots" not in progress and set(progress["snapshot_steps"]) == state["snapshots"].keys()
             snapshots = path.with_suffix(".snapshots")
             assert {p.stem for p in snapshots.glob("*.pt")} == set(map(str, progress["snapshot_steps"]))
             if synthetic:
                 progress.pop("snapshot_steps")
                 progress.pop("batch_world")
+                progress.pop("micro_budget")
                 progress["snapshots"] = state["snapshots"]
+                saved["config"]["compile"] = True
                 torch.save(saved, path)
                 for p in snapshots.iterdir():
                     p.unlink()
@@ -291,11 +321,79 @@ def test_adaptive_schedule_and_resume(tmp_path, monkeypatch, synthetic):
     assert not (tmp_path / "tiny.pt").exists()
     assert not (tmp_path / "tiny.snapshots").exists()
     assert result["screening_trajectory"] == baseline["screening_trajectory"]
-    assert len(result["trajectory"]) == 4 < len(result["screening_trajectory"])
-    assert result["trajectory"][-1]["step"] == 12
+    winners = select_cross_fitted_trajectory_optimum(result["screening_trajectory"])["selected_folds"]
+    assert [point["step"] for point in result["trajectory"]] == sorted({row["step"] for row in winners})
     assert select_cross_fitted_trajectory_optimum(result["trajectory"])["L_H_cal"] == result["L_H_cal"]
     (tmp_path / "train.npz").unlink()
     assert trainer.run_capacity_scaling(task) == result
+
+
+@pytest.mark.parametrize("winners", [(2, 2, 2), (1, 3, 1), (1, 2, 3), (1, None, 2)])
+def test_final_evaluation_scores_distinct_screening_winners(tmp_path, monkeypatch, winners):
+    task = _task(tmp_path)
+    task.pop("checkpoint_interval")
+    calls = []
+
+    def evaluate(model, bundle, *, step, mask_passes=None, **kwargs):
+        if mask_passes is None:
+            calls.append(step)
+        else:
+            assert mask_passes == (0,)
+        point = _point(step, 3.5)
+        for row, winner in zip(point["folds"], winners, strict=True):
+            row["tau_H_at_bound"] = winner is None
+            if step == winner:
+                row["L_H_pool_cal"] = 3.0
+            row["L_H_test_cal"] = step + (0.125 if mask_passes is None else 0.0)
+        return point
+
+    monkeypatch.setattr(trainer, "evaluate_milestone_three_tier", evaluate)
+    monkeypatch.setattr(trainer, "save_checkpoint", lambda *a, **kw: pytest.fail("Unexpected milestone write"))
+    result = trainer.run_capacity_scaling(task)
+    expected = [] if None in winners else sorted(set(winners))
+    assert calls == expected == [point["step"] for point in result["trajectory"]]
+    metrics = select_cross_fitted_trajectory_optimum(result["trajectory"])
+    assert {key: result[key] for key in metrics} == metrics
+    if expected:
+        assert result["calibration_status"] == "ok"
+        assert [r["step"] for r in result["selected_folds"]] == list(winners)
+        assert result["L_H_cal"] == np.mean([step + 0.125 for step in winners])
+    else:
+        assert result["calibration_status"] == "refused_miscalibrated"
+        assert not result["selected_folds"] and result["L_H_cal"] is None
+
+
+def test_timed_checkpoint_keeps_candidates_and_resumes_between_milestones(tmp_path, monkeypatch):
+    task = _task(tmp_path)
+    task.pop("checkpoint_interval")
+    task["schedule"].update(s_min=5, s_max=5, n_milestones=2)
+    save = trainer.save_checkpoint
+    times = iter([0, 899, 900])
+    # A previous crash published candidate weights before committing its checkpoint.
+    orphan = tmp_path / "tiny.snapshots" / "1.pt"
+    orphan.parent.mkdir()
+    torch.save({"stale": torch.zeros(1)}, orphan)
+    monkeypatch.setattr(
+        trainer, "evaluate_milestone_three_tier", lambda model, bundle, *, step, **kw: _point(step, 3.0)
+    )
+
+    def preempt(*args, **state):
+        assert state["step"] == 2 and set(state["snapshots"]) == {1}
+        save(*args, **state)
+        raise InterruptedError
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(trainer, "time", SimpleNamespace(monotonic=lambda: next(times)))
+        ctx.setattr(trainer, "save_checkpoint", preempt)
+        with pytest.raises(InterruptedError):
+            trainer.run_capacity_scaling(task)
+    checkpoint = tmp_path / "tiny.pt"
+    progress = torch.load(checkpoint, weights_only=False)["progress"]
+    assert progress["snapshot_steps"] == [1] and progress["micro_budget"] == 64
+    assert "stale" not in torch.load(orphan, weights_only=True)
+    result = trainer.run_capacity_scaling(task)
+    assert result["screening_trajectory"][0] == progress["trajectory"][0]
+    assert result["steps_completed"] == 5 and not checkpoint.exists()
 
 
 def test_checkpoint_reuses_snapshot_files_and_preserves_legacy_batch_groups(tmp_path):
@@ -332,6 +430,94 @@ def test_microbatch_caps_preserve_global_update_budget():
     split = SequenceSplit(torch.zeros(2 * budget, dtype=torch.uint8), torch.arange(513) * 256, lengths, ids, ids)
     groups = trainer._updates(split, budget, 1, seed=0, max_micro_tokens=16384)
     assert [[plan.tokens for plan in group] for group in groups] == [[16384] * 4] * 2
+
+
+def test_large_memory_caps_and_eval_batches(tmp_path, monkeypatch):
+    props = SimpleNamespace(total_memory=75 * 1024**3)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    cuda = torch.device("cuda")
+    for width, cap in ((512, 131072), (768, 65536), (1024, 32768)):
+        assert trainer._micro_batch_tokens(262144, 1, width, cuda) == cap
+        assert trainer._micro_batch_tokens(262144, 1, width, torch.device("cpu")) == cap // 2
+        assert trainer._micro_batch_tokens(8192, 2, width, cuda) == 4096
+    props.total_memory -= 1
+    assert trainer._micro_batch_tokens(262144, 1, 512, cuda) == 65536
+
+    task = _task(tmp_path)
+    observed = []
+
+    def evaluate(model, bundle, *, step, batch_tokens, **kwargs):
+        observed.append(batch_tokens)
+        return _point(step, 3.0)
+
+    monkeypatch.setattr(trainer, "_batch_scale", lambda device: 1 if device is None else 2)
+    monkeypatch.setattr(trainer, "evaluate_milestone_three_tier", evaluate)
+    result = trainer.run_capacity_scaling(task)
+    assert observed == [128] * 4 and result["schedule"]["B_tok"] == 64
+
+
+@pytest.mark.parametrize("source_cap,destination_cap", [(16, 32), (32, 16), (32, 32)])
+def test_changed_device_cap_preserves_epoch_cursor(tmp_path, monkeypatch, source_cap, destination_cap):
+    task = _task(tmp_path)
+    save = trainer.save_checkpoint
+    cap = source_cap
+
+    def preempt(*args, **state):
+        save(*args, **state)
+        assert state["cursor"] == 1 and state["micro_budget"] == source_cap
+        raise InterruptedError
+
+    monkeypatch.setattr(
+        trainer, "_micro_batch_tokens", lambda budget, world, d_model, device=None: 16 if device is None else cap
+    )
+    with monkeypatch.context() as ctx:
+        ctx.setattr(trainer, "save_checkpoint", preempt)
+        with pytest.raises(InterruptedError):
+            trainer.run_capacity_scaling(task)
+    cap = destination_cap
+    seen = []
+    batches = trainer._training_batches
+
+    def track(split, plans, objective, *, packed, merge_limit):
+        seen.append((torch.cat([plan.indices for plan in plans]), merge_limit))
+        return batches(split, plans, objective, packed=packed, merge_limit=merge_limit)
+
+    monkeypatch.setattr(trainer, "_training_batches", track)
+    trainer.run_capacity_scaling(task)
+    expected = trainer._updates(load_archive(task["train_path"]), 64, 1, seed=0, max_micro_tokens=16)
+    assert torch.equal(seen[0][0], torch.cat([plan.indices for plan in expected[1]]))
+    assert seen[0][1] == (32 if min(source_cap, destination_cap) == 32 else 0)
+
+
+@pytest.mark.parametrize("objective", ["ar", "mlm_15"])
+@pytest.mark.parametrize("packed", [True, False])
+def test_coalescing_preserves_optimizer_groups_and_sampled_sites(objective, packed):
+    # Each plan scores two MLM sites. Redrawing over 32 merged tokens would score five.
+    lengths = torch.tensor([15, 15, 16, 16] if packed else [16] * 4)
+    offsets = torch.nn.functional.pad(lengths.cumsum(0), (1, 0))
+    ids = np.arange(len(lengths))
+    tokens = (torch.arange(offsets[-1]) % 20).byte()
+    split = SequenceSplit(tokens, offsets, lengths, ids, ids, tokens)
+    groups = trainer._updates(split, 32, 1, seed=0, max_micro_tokens=16)
+    assert len(groups) == 2
+    for group in groups:
+        def batches(limit):
+            torch.manual_seed(13)
+            return list(trainer._training_batches(split, group, objective, packed=packed, merge_limit=limit))
+
+        (a, first), (b, last) = batches(0)
+        assert not first and last
+        (merged, last), = batches(32)
+        assert last
+        for name in ("input_ids", "targets", "struct_3di"):
+            assert torch.equal(getattr(merged, name), torch.cat([getattr(a, name), getattr(b, name)]))
+        assert torch.equal(merged.loss_indices, torch.cat([a.loss_indices, b.loss_indices + a.targets.numel()]))
+        assert len(merged.loss_indices) == sum(plan.training_sites(objective) for plan in group)
+        if packed:
+            assert merged.packed.cu_seqlens.tolist() == [0, a.targets.numel(), merged.targets.numel()]
+            assert torch.equal(merged.packed.positions, torch.cat([a.packed.positions, b.packed.positions]))
+        else:
+            assert torch.equal(merged.valid_mask, torch.cat([a.valid_mask, b.valid_mask]))
 
 
 def test_random_pool_empirical_prefix_and_holdout(tmp_path, monkeypatch):
@@ -391,7 +577,8 @@ def test_balanced_schedule():
 
 
 def test_failed_receipt_preserves_candidates(tmp_path, monkeypatch):
-    task = _task(tmp_path)
+    task = _task(tmp_path, learnable=True)
+    task["schedule"].update(s_min=12, s_max=12, n_milestones=10)
     def fail(*args):
         raise OSError("write failed")
     with monkeypatch.context() as ctx:
@@ -400,7 +587,8 @@ def test_failed_receipt_preserves_candidates(tmp_path, monkeypatch):
             trainer.run_capacity_scaling(task)
     path = tmp_path / "tiny.pt"
     state = torch.load(path, weights_only=False)["progress"]
-    assert state["step"] in state["snapshot_steps"]
+    winners = select_cross_fitted_trajectory_optimum(state["trajectory"])["selected_folds"]
+    assert state["snapshot_steps"] == sorted({row["step"] for row in winners}) != []
     result = trainer.run_capacity_scaling(task)
     assert result["screening_trajectory"] == state["trajectory"]
     assert not path.exists()
@@ -503,7 +691,7 @@ def test_uneven_distributed_training_and_evaluation(tmp_path):
     assert trainer.valid_receipt(task["output_path"])
     assert not (tmp_path / "tiny.pt").exists()
 
-def test_snapshots_cover_fold_optima_and_final():
+def test_snapshots_cover_only_fold_optima():
     model = torch.nn.Linear(2, 2)
     snapshots, points = {}, []
     for step in range(1, 10):
@@ -512,6 +700,6 @@ def test_snapshots_cover_fold_optima_and_final():
             row["L_H_pool_cal"] = 3 + abs(step - (i + 1)) * 0.01
             row["L_H_test_cal"] = 0 if step == 8 else 4
         points.append(point)
-        trainer._retain_candidates(model, points, snapshots, final=step == 9)
-        assert len(snapshots) <= 4
-    assert set(snapshots) == {1, 2, 3, 9}
+        trainer._retain_candidates(model, points, snapshots)
+        assert len(snapshots) <= 3
+    assert set(snapshots) == {1, 2, 3}
