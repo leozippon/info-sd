@@ -15,7 +15,9 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from src.infosd.capacity_scaling.scaling_law import (
     MAX_SLICE_BASELINE,
+    SINGLETON_CELL_FIELDS,
     aggregate_multiseed_rungs,
+    analyze_singleton_global_track,
     compare_capacity_surfaces,
     compare_demand_capacity_surfaces,
     cluster_histogram,
@@ -29,12 +31,14 @@ from src.infosd.capacity_scaling.scaling_law import (
     fit_intra_cluster_slice_hill,
     evaluate_synthetic_mdl_tracking,
     is_calibration_cell,
+    ladder_loss_key,
     predict_blind_p_sat,
     shared_width,
 )
 from src.infosd.capacity_scaling.study import (
     INDEX,
     MIN_CALIBRATION_TOKENS,
+    SINGLETON_CONTROL,
     TRUTH,
     UNSTAGEABLE,
     load_config,
@@ -396,23 +400,33 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
         metadata = ladder_metadata(rows, cell, config)
         items[name] = dict(dataset=name, arch=config["arch"], objective=config["objective"],
                            **{k: v for k, v in cell.items() if k != "name"}, **metadata,
-                           rungs=aggregate_multiseed_rungs(rows))
+                           rungs=aggregate_multiseed_rungs(rows, loss_key=ladder_loss_key(cell)))
 
     synthetic = [r for r in items.values() if "alpha" in r and is_calibration_cell(r)]
     cell_truth = average_truth(truth or {}, synthetic)
+    singletons = []
 
     def fit_cohort(cohort):
-        for item in cohort:
+        surface_cohort = [r for r in cohort if r["role"] != SINGLETON_CONTROL]
+        for item in surface_cohort:
             preliminary = estimate_saturation_scale(item["rungs"], bootstrap_draws=0, min_rungs=min_rungs)
             item["status"] = preliminary["status"]
-        surface = fit_continuous_capacity_surface(_surface_records(cohort, cell_truth))
+        surface = fit_continuous_capacity_surface(_surface_records(surface_cohort, cell_truth))
         width = shared_width(surface)
         for item in cohort:
-            item.update(estimate_saturation_scale(item["rungs"], fixed_width=width, bootstrap_draws=bootstrap_draws,
-                                                  min_rungs=min_rungs))
+            control = item["role"] == SINGLETON_CONTROL
+            fit = estimate_saturation_scale(item["rungs"], fixed_width=None if control else width,
+                                            loss_key=ladder_loss_key(item), bootstrap_draws=bootstrap_draws,
+                                            min_rungs=min_rungs)
+            if item.get("n") == 1:
+                # Reuse the control fit. Grid cells need independent F seed offsets and paired folds.
+                singletons.append(dict(item, global_fit=fit if control else None,
+                                       rungs=item["rungs"] if control else ladders[item["dataset"]]))
+            item.update(fit)
             item["rungs"] = [{k: r[k] for k in ("rung", "P_total", "L_H_cal", "L_F_cal", "L_T", "SE_3", "SEM",
+                                                "L_F_cal_se", "SE_3_F", "SEM_F",
                                                 "n_seeds", "seeds") if k in r} for r in item["rungs"]]
-        return study_fits(cohort, config, clustered_hill=surface, truth=cell_truth)
+        return study_fits(surface_cohort, config, clustered_hill=surface, truth=cell_truth)
 
     alpha_values = config.get("alphas", [])
     if alpha_values:
@@ -422,7 +436,7 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
         fits = fit_cohort(list(items.values()))
     demand = demand_surfaces(synthetic, cell_truth, alpha_values)
     surfaces, predictions = surface_tables(fits, demand)
-    return dict(
+    summary = dict(
         benchmark=config["benchmark"], min_calibration_tokens=MIN_CALIBRATION_TOKENS,
         surface_fits=surfaces, blind_predictions=predictions,
         demand_surface=demand, saturation=list(items.values()), fits=fits,
@@ -432,6 +446,11 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
         mdl_tracking=evaluate_synthetic_mdl_tracking(synthetic, cell_truth),
         **({MOE_SWEEP: expert_sweeps(receipts, config, items)} if MOE_SWEEP in config else {}),
     )
+    if singletons or SINGLETON_CONTROL in config:
+        summary["singleton_global_track"] = analyze_singleton_global_track(
+            singletons, bootstrap_draws=bootstrap_draws, min_rungs=min_rungs,
+        )
+    return summary
 
 
 PRIMARY_TABLES = ("surface_fits", "blind_predictions")
@@ -445,12 +464,15 @@ def write_summaries(summary, output_dir):
         if name in summary:
             write_json_with_sha256(root / f"{name}.json", dict(table=name, rows=summary[name]))
     for name, rows in summary.items():
-        if not isinstance(rows, list) or (not rows and name not in PRIMARY_TABLES):
+        if name == "singleton_global_track":
+            rows = rows["cells"]
+        elif not isinstance(rows, list) or (not rows and name not in PRIMARY_TABLES):
             continue
         if rows and not isinstance(rows[0], dict):
             continue
         # A study without a blind wave still exports a header-only prediction table.
-        fields = list(dict.fromkeys(k for row in rows for k in row)) if rows else ["scope", "form", "dataset"]
+        empty_fields = SINGLETON_CELL_FIELDS if name == "singleton_global_track" else ["scope", "form", "dataset"]
+        fields = list(dict.fromkeys(k for row in rows for k in row)) if rows else empty_fields
         path = root / f"{name}.csv"
         with path.open("w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=fields)

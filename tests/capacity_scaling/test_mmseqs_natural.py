@@ -16,7 +16,14 @@ import pytest
 
 from scripts.capacity_scaling import stage_mmseqs_natural_benchmark as stage
 from src.infosd.capacity_scaling.staging import sampled_grid
-from src.infosd.capacity_scaling.study import MMSEQS_CONFIG, completes_right_edge, load_config, seed_count, study_cells
+from src.infosd.capacity_scaling.study import (
+    MMSEQS_CONFIG,
+    SINGLETON_CONTROL,
+    completes_right_edge,
+    load_config,
+    seed_count,
+    study_cells,
+)
 
 
 def test_ingest_joins_clean_accessions_and_resumes(tmp_path):
@@ -221,6 +228,80 @@ def test_mmseqs_midpoint_does_not_move_reachable_family_prefix():
     assert set(midpoint) == set(range(256))
 
 
+def test_singletons_extend_only_n1_without_a_token_floor():
+    config = load_config(MMSEQS_CONFIG)
+    cells = list(study_cells(config))
+    controls = [c for c in cells if c["role"] == SINGLETON_CONTROL]
+    config.pop(SINGLETON_CONTROL)
+    assert [c for c in cells if c["role"] != SINGLETON_CONTROL] == list(study_cells(config))
+    assert SINGLETON_CONTROL in stage.WAVES
+    assert controls == [
+        dict(name=f"mmseqs_natural_M{m}_n1", M=m, n=1, breadth=[], depth=[], waves=[SINGLETON_CONTROL],
+             role=SINGLETON_CONTROL, full_spine=m in (131072, 524288))
+        for m in (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288)
+    ]
+    first = controls[0]
+    inventory = {first["name"]: {"0": 850_000}}
+    assert seed_count(first, 850_000) == seed_count(first, 850_000, turning=True) == 3
+    assert stage.can_stage(first, inventory, 1_000_000)
+    assert not stage.can_stage(first, {stage.UNSTAGEABLE: {first["name"]: {}}}, 1_000_000)
+    assert seed_count(dict(first, role="calibration"), 850_000) == 0
+    assert not stage.can_stage(dict(first, role="calibration"), inventory, 1_000_000)
+
+
+@pytest.mark.parametrize(("widths", "full"), [
+    ([4096, 4096], []), ([0], []), ([True], []), ([4096.0], []), ([2048], []), ([4096], [8192]),
+])
+def test_invalid_singleton_widths(widths, full):
+    config = load_config(MMSEQS_CONFIG)
+    config[SINGLETON_CONTROL] = dict(widths=widths, full_spine_widths=full)
+    with pytest.raises(ValueError, match="widths"):
+        list(study_cells(config))
+
+
+def test_singleton_cluster_and_sequence_prefixes_survive_skips_and_width_changes():
+    config = load_config(MMSEQS_CONFIG)
+    cells = [dict(name=f"M{m}", M=m) for m in (4, 8, 16, 32)]
+    families = {k: np.arange(10 * k, 10 * k + k % 7 + 1) for k in reversed(range(20))}
+    for seed in stage.SEED_INDICES:
+        missing = {}
+        draws = list(stage.singleton_draws(config, cells, families, seed, unstageable_cells=missing))
+        assert missing == {"M32": {"available_families": 20, "required": 32}}
+        assert [cell for cell, _ in draws] == cells[:-1]
+        order = np.random.default_rng([config["seed"], seed, 67]).permutation(sorted(families))
+        rng = np.random.default_rng([config["seed"], seed, 68])
+        expected = np.array([rng.choice(families[k]) for k in order])
+        for cell, ids in draws:
+            np.testing.assert_array_equal(ids, expected[:cell["M"]])
+            np.testing.assert_array_equal(ids // 10, order[:cell["M"]])
+        changed = [cells[2], dict(name="M6", M=6), cells[0]]
+        resumed = list(stage.singleton_draws(config, changed, families, seed, skip={"M4"}))
+        assert [cell["M"] for cell, _ in resumed] == [16, 6]
+        for cell, ids in resumed:
+            np.testing.assert_array_equal(ids, expected[:cell["M"]])
+
+
+def test_singleton_preflight_uses_unpaired_clusters_and_checks_all_seeds(tmp_path, monkeypatch):
+    config = dict(load_config(MMSEQS_CONFIG), data_root=str(tmp_path))
+    config[SINGLETON_CONTROL] = dict(widths=[9, 10])
+    controls = [c for c in study_cells(config) if c["role"] == SINGLETON_CONTROL]
+    labels = np.r_[np.arange(10), np.tile(np.arange(8), 3)]
+    held = np.arange(10, 34).reshape(3, 8)
+    pool = (None, labels, None, None, None)
+
+    def splits(config, db, root, pool, seed_idx):
+        return np.arange(9 if seed_idx == 2 else 10), held, None
+
+    monkeypatch.setattr(stage, "sequence_splits", splits)
+    plans = stage.plan_grid(config, None, tmp_path, None, pool, controls, {}, 1_000_000)
+    for draws in plans.values():
+        (cell, ids), = draws
+        assert cell == controls[0] and len(set(labels[ids])) == 9 and max(ids) < 10
+    assert stage.staged_cells(config) == {
+        stage.UNSTAGEABLE: {controls[1]["name"]: {"available_families": 9, "required": 10}},
+    }
+
+
 def test_cath_retired_depths_still_anchor_the_original_prefix():
     config = load_config(MMSEQS_CONFIG.with_name("cath_pfam_benchmark_study.json"))
     families = {k: np.arange(k * 2048, k * 2048 + (2048 if k < 64 else 1024)) for k in range(256)}
@@ -343,6 +424,7 @@ def test_pruning_preserves_parent_membership_and_resume():
 def test_natural_floor_checks_all_seeds_before_publishing_and_remembers_exclusions(tmp_path, monkeypatch):
     config = dict(load_config(MMSEQS_CONFIG), data_root=str(tmp_path), fold_size=8)
     config.pop("blind")
+    config.pop(SINGLETON_CONTROL)
     config["grid"] = dict(breadth_depths=[1], depth_widths=[8],
                           breadth=dict(coarse_anchor=[1, 8, 9], fine_fill=[]),
                           depth=dict(coarse_anchor=[1], fine_fill=[]))
@@ -382,6 +464,7 @@ def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
     from src.infosd.capacity_scaling.data import load_dataset_bundle
 
     config = load_config(MMSEQS_CONFIG)
+    config.pop(SINGLETON_CONTROL)
     config["blind"] = dict(D_cal=450, multipliers=[8])
     config.pop("chunk_source")
     for shield in ("strict_30", "homolog_50", "foldseek_shield"):
@@ -440,6 +523,21 @@ def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
     assert published == [("sequence_random", i, 4000) for i in range(3)]
     assert all(p.stat().st_mtime_ns == stamp for p, stamp in timestamps.items())
     assert set(inventory["unstageable_cells"]) == {"mmseqs_natural_M8_n8"}
+    # Extend the same locked root. Preserve every old archive and checksum byte for byte.
+    paths = [root / "staging_inputs.json", *root.rglob("*.npz"), *root.rglob("*.npz.sha256")]
+    before = {p: (p.stat().st_mtime_ns, sha256(p.read_bytes()).digest()) for p in paths}
+    config[SINGLETON_CONTROL] = dict(widths=[12, 16, 17], full_spine_widths=[16])
+    published.clear()
+    inventory = stage.stage(config, wave=SINGLETON_CONTROL)
+    assert published == [(None, i, m * 50) for i in range(3) for m in (12, 16)]
+    assert inventory[stage.UNSTAGEABLE]["mmseqs_natural_M17_n1"] == {"available_families": 16, "required": 17}
+    assert before == {p: (p.stat().st_mtime_ns, sha256(p.read_bytes()).digest()) for p in paths}
+    for seed in range(3):
+        folder = root / f"seed_{seed}"
+        with (np.load(folder / "mmseqs_natural_M12_n1/train.npz") as small,
+              np.load(folder / "mmseqs_natural_M16_n1/train.npz") as large):
+            assert len(np.unique(large["cluster_ids"])) == 16
+            np.testing.assert_array_equal(small["seq_ids"], large["seq_ids"][:12])
     for name, sizes in inventory.items():
         if name == "unstageable_cells":
             continue

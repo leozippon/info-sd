@@ -23,6 +23,7 @@ from src.infosd.capacity_scaling.scaling_law import (
     complete_spine_prefix,
     estimate_saturation_scale,
     fit_continuous_capacity_surface,
+    ladder_loss_key,
     pruned_top_rungs,
     shared_width,
 )
@@ -35,6 +36,7 @@ from src.infosd.capacity_scaling.study import (
     MIN_CALIBRATION_TOKENS,
     MOE_SWEEP,
     P0_STUDIES,
+    SINGLETON_CONTROL,
     UNSTAGEABLE,
     WAVES,
     cell_directory,
@@ -123,11 +125,12 @@ def read_spine(root, config, cell, spine, measured):
     indices = range(seed_count(cell, min(measured.values())))
     rows = ladder_receipts(root, config, cell, indices, spine, measured, partial=True)
     received = {(r["rung"], r["seed_idx"]) for r in rows}
-    aggregated = aggregate_multiseed_rungs(rows)
-    prefix = complete_spine_prefix(aggregated)
+    loss_key = ladder_loss_key(cell)
+    aggregated = aggregate_multiseed_rungs(rows, loss_key=loss_key)
+    prefix = complete_spine_prefix(aggregated, loss_key=loss_key)
     if cell["role"] == "blind" and len(prefix) < len(spine):
         prefix = []
-    fit = estimate_saturation_scale(prefix, bootstrap_draws=0)
+    fit = estimate_saturation_scale(prefix, bootstrap_draws=0, loss_key=loss_key)
     return Spine(received, prefix, fit, pruned_top_rungs(cell, aggregated, fit=fit))
 
 
@@ -167,9 +170,12 @@ def turning_tasks(config, cell, measured, root, spine, *, fixed_width=None, rows
         rows = ladder_receipts(root, config, cell, indices, spine, measured)
     if not rows:
         return
+    if cell["role"] == SINGLETON_CONTROL:
+        fixed_width = None  # The shared width belongs to the H calibration surface.
     fit = preliminary
     if fit is None or fixed_width is not None:
-        fit = estimate_saturation_scale(rows, bootstrap_draws=0, fixed_width=fixed_width)
+        fit = estimate_saturation_scale(rows, bootstrap_draws=0, fixed_width=fixed_width,
+                                        loss_key=ladder_loss_key(cell))
     if fit["status"] != "ok" and preliminary is not None:
         fit = preliminary
     if fit["status"] != "ok":
@@ -182,9 +188,12 @@ def turning_tasks(config, cell, measured, root, spine, *, fixed_width=None, rows
                 yield cfg.rung, p, i
 
 
+ROLE_PRIORITY = {"blind": 0, SINGLETON_CONTROL: 1, "calibration": 2}
+
+
 def refinement_order(cell, task):
-    """Sweep each parameter scale from the smallest measured cell to the largest."""
-    return (task["P_total"], cell["role"] != "blind", cell.get("D", task["D"]),
+    """Sweep each parameter scale through blind, singleton control and calibration cells."""
+    return (task["P_total"], ROLE_PRIORITY[cell["role"]], cell.get("D", task["D"]),
             cell.get("M", 0), cell.get("n", 0), task["seed_idx"])
 
 

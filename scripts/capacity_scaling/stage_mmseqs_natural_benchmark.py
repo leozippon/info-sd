@@ -37,6 +37,7 @@ from src.infosd.capacity_scaling.study import (
     MIN_CALIBRATION_TOKENS,
     MMSEQS_CONFIG,
     SEED_INDICES,
+    SINGLETON_CONTROL,
     UNSTAGEABLE,
     WAVES,
     cell_directory,
@@ -701,6 +702,28 @@ def blind_draws(config, cells, families, lengths, seed_idx, *, skip=()):
         yield cell, np.concatenate((order[:stop], tail))
 
 
+def singleton_draws(config, cells, families, seed_idx, *, skip=(), unstageable_cells=None):
+    """Sample one sequence per cluster once, then take exact prefixes even on resume."""
+    pending = []
+    for cell in cells:
+        if cell["name"] in skip:
+            continue
+        if cell["M"] > len(families):
+            if unstageable_cells is None:
+                raise ValueError(f"Insufficient training clusters for {cell['name']}")
+            unstageable_cells[cell["name"]] = {"available_families": len(families), "required": cell["M"]}
+        else:
+            pending.append(cell)
+    if not pending:
+        return
+    width = max(c["M"] for c in pending)
+    order = np.random.default_rng([config["seed"], seed_idx, 67]).permutation(sorted(families))
+    rng = np.random.default_rng([config["seed"], seed_idx, 68])
+    ids = np.fromiter((rng.choice(families[k]) for k in order[:width]), dtype=np.int64, count=width)
+    for cell in pending:
+        yield cell, ids[:cell["M"]]
+
+
 def _cluster_draws(config, cells, families, lengths, seed_idx, *, skip):
     rng = np.random.default_rng([config["seed"], seed_idx, 53])
     order = rng.permutation(sorted(families)).tolist()
@@ -765,7 +788,9 @@ def archive(path, db, ids, labels, lengths, names=None):
 def can_stage(cell, inventory, min_tokens):
     if cell["role"] == "blind":
         return True
-    return cell["name"] not in inventory.get(UNSTAGEABLE, {}) and seed_token_bound(cell, inventory) >= min_tokens
+    return cell["name"] not in inventory.get(UNSTAGEABLE, {}) and (
+        cell["role"] == SINGLETON_CONTROL or seed_token_bound(cell, inventory) >= min_tokens
+    )
 
 
 def plan_grid(config, db, root, lengths, pool, cells, inventory, min_tokens):
@@ -778,9 +803,17 @@ def plan_grid(config, db, root, lengths, pool, cells, inventory, min_tokens):
         if not pending:
             continue
         train, held, _ = sequence_splits(config, db, root, pool, seed_idx)
+        controls = [c for c in pending if c["role"] == SINGLETON_CONTROL]
+        if controls:
+            # Only the 2D grid requires a homolog in every fold for every training cluster.
+            draws.extend(singleton_draws(config, controls, dict(group_rows(train, labels)), seed_idx,
+                                         unstageable_cells=missing))
+        grid = [c for c in pending if c["role"] == "calibration"]
+        if not grid:
+            continue
         paired = set.intersection(*(set(labels[rows]) for rows in held))
         families = {k: rows for k, rows in group_rows(train, labels) if k in paired}
-        for cell, ids in sampled_grid(config, pending, families, seed_idx, unstageable_cells=missing):
+        for cell, ids in sampled_grid(config, grid, families, seed_idx, unstageable_cells=missing):
             name = cell["name"]
             d = int(lengths[ids].sum())
             minima[name] = min(d, minima.get(name, d), *inventory.get(name, {}).values())
@@ -807,7 +840,7 @@ def plan_grid(config, db, root, lengths, pool, cells, inventory, min_tokens):
 def materialize(config, db, root, lengths, pool, cells, *, min_tokens=MIN_CALIBRATION_TOKENS):
     _, labels, names, _, _ = pool
     inventory = staged_cells(config)
-    grid = [c for c in cells if c["role"] == "calibration" and can_stage(c, inventory, min_tokens)]
+    grid = [c for c in cells if c["role"] in ("calibration", SINGLETON_CONTROL) and can_stage(c, inventory, min_tokens)]
     plans = plan_grid(config, db, root, lengths, pool, grid, inventory, min_tokens)
     blind = [c for c in cells if c["role"] == "blind"]
     for seed_idx, draws in plans.items():

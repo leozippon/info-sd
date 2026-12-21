@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .study import INDEX, MOE_SWEEP, PILOT_WAVE, cell_directory
+from .study import INDEX, MOE_SWEEP, PILOT_WAVE, SINGLETON_CONTROL, cell_directory
 from .trainer import valid_receipt
 from ..core.io import _atomic_write, sha256_file, write_json
 
@@ -43,7 +43,7 @@ def staging_lock(root, config):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fingerprint = root / "staging_inputs.json"
         excluded = ("output_root", "checkpoint_root", "threads", "blind", "grid", "ignition_gate",
-                    "early_spine", PILOT_WAVE, MOE_SWEEP)
+                    "early_spine", PILOT_WAVE, MOE_SWEEP, SINGLETON_CONTROL)
         settings = {k: v for k, v in config.items() if k not in excluded}
         if fingerprint.exists():
             old = {k: v for k, v in json.loads(fingerprint.read_text()).items() if k not in excluded}

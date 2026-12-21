@@ -24,7 +24,8 @@ BELOW_FLOOR = "below_floor_cells"
 TRUTH = "synthetic_domain_true_demand.json"
 GRID_WAVES = ("coarse_anchor", "fine_fill")
 PILOT_WAVE = "gate2_pilot"
-WAVES = ("ignition_gate", PILOT_WAVE, *GRID_WAVES, "blind")
+SINGLETON_CONTROL = "singleton_control"
+WAVES = ("ignition_gate", PILOT_WAVE, *GRID_WAVES, "blind", SINGLETON_CONTROL)
 SEED_INDICES = (0, 1, 2)
 MOE_SWEEP = "moe_sweep"
 
@@ -94,6 +95,20 @@ def study_cells(config):
                 raise ValueError("Expected a positive sequence-random residue budget")
             scale = str(budget) if budget % 1_000_000 else f"{budget // 1_000_000}m"
             yield dict(name=f"blind_natural_seq_{scale}", budget=budget, mode="sequence_random", **common)
+    if (control := config.get(SINGLETON_CONTROL)) is not None:
+        if not isinstance(control, dict):
+            raise ValueError("Expected singleton_control settings")
+        widths = control.get("widths")
+        full = control.get("full_spine_widths", [])
+        if (not isinstance(widths, list) or not widths or any(type(m) is not int or m <= 0 for m in widths)
+                or len(set(widths)) != len(widths) or any((m, 1) in coordinates for m in widths)):
+            raise ValueError("Expected distinct positive singleton_control widths outside the n=1 grid")
+        if (not isinstance(full, list) or any(type(m) is not int for m in full)
+                or not set(full).issubset(widths)):
+            raise ValueError("Expected full_spine_widths to be a subset of singleton_control widths")
+        for m in widths:
+            yield dict(name=f"{config['benchmark']}_M{m}_n1", M=m, n=1, breadth=[], depth=[],
+                       waves=[SINGLETON_CONTROL], role=SINGLETON_CONTROL, full_spine=m in full)
 
 
 def select_cells(cells, wave=None, names=None):
@@ -170,7 +185,7 @@ def is_priority_task(task):
 
 
 def seed_count(cell, d, *, turning=False):
-    return len(SEED_INDICES) if cell["role"] == "blind" or d >= MIN_CALIBRATION_TOKENS else 0
+    return len(SEED_INDICES) if cell["role"] in ("blind", SINGLETON_CONTROL) or d >= MIN_CALIBRATION_TOKENS else 0
 
 
 def gpu_allocation(p, d, slots_per_gpu):

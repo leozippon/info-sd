@@ -575,7 +575,7 @@ def test_shared_width_requires_an_accepted_collapse_and_positive_finite_width():
 
 def test_analysis_shares_calibrated_width_with_context_and_blind_ladders(tmp_path):
     from scripts.capacity_scaling.analyze_capacity_scaling import analyze
-    from src.infosd.capacity_scaling.study import study_cells
+    from src.infosd.capacity_scaling.study import SINGLETON_CONTROL, study_cells
 
     grid = dict(breadth_depths=[4, 8, 12, 32], depth_widths=[1024],
                 breadth=dict(coarse_anchor=[512], fine_fill=[1024, 1536]),
@@ -607,6 +607,30 @@ def test_analysis_shares_calibrated_width_with_context_and_blind_ladders(tmp_pat
         assert (item["dataset"] in surface["datasets"]) == (item["D"] >= 1e6)
         assert item["tau_s"] == 0.25 and item["ci_lo"] <= item["ci_hi"]
         assert item["turning_bracket"] == [0.45 * item["P_sat"], 2.2 * item["P_sat"]]
+
+    # A large control qualifies by D, but neither its H ladder nor its independent F knee belongs to this surface.
+    config[SINGLETON_CONTROL] = dict(widths=[8192])
+    name = "mmseqs_natural_M8192_n1"
+    receipts.extend(
+        dict(dataset=name, arch=config["arch"], objective=config["objective"], config={},
+             seed_idx=seed, seed=config["seed"] + seed, D=2_000_000, cluster_counts={"1": 8192},
+             rung=str(i), P_total=p, SE_3=0.001, L_H_cal=4.1, L_F_cal_se=0.002,
+             L_F_cal=canonical_loss(p, 2e6, 0.45, 4.2, 3.6) + (seed - 1) * 0.003)
+        for seed in range(3) for i, p in enumerate(np.geomspace(P_MIN, 1e9, 16))
+    )
+    extended = analyze(receipts, config=config, bootstrap_draws=25)
+    for key in ("fits", "surface_fits", "blind_predictions", "blind_contrasts"):
+        assert extended[key] == summary[key]
+    control, = [r for r in extended["saturation"] if r["role"] == SINGLETON_CONTROL]
+    assert not law.is_calibration_cell(control)
+    assert control["tau_s"] == pytest.approx(0.45)
+    assert control["L_F_cal_hat"] == pytest.approx([r["L_F_cal"] for r in control["rungs"]])
+    row = control["rungs"][0]
+    assert row["L_F_cal_se"] == pytest.approx(0.002)
+    assert row["SEM_F"] == pytest.approx(0.003 / math.sqrt(3))
+    assert row["SE_3_F"] == pytest.approx(math.hypot(0.002, 0.003) / math.sqrt(3))
+    point, = extended["singleton_global_track"]["cells"]
+    assert point["P_star_global"] == control["P_sat"] == pytest.approx(2e6)
 
 
 def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(tmp_path):

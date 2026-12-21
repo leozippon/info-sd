@@ -13,7 +13,7 @@ from scripts.capacity_scaling.build_scaling_manifest import build_joint_manifest
 from scripts.capacity_scaling.run_capacity_scaling import read_manifest
 from scripts.capacity_scaling.run_spot_queue import run_queue
 from src.infosd.capacity_scaling.backbones import LADDER_RUNGS, backbone_parameter_count, ladder_config
-from src.infosd.capacity_scaling.scaling_law import TOP_RUNGS, pruned_top_rungs
+from src.infosd.capacity_scaling.scaling_law import TOP_RUNGS, complete_spine_prefix, pruned_top_rungs
 from src.infosd.capacity_scaling.study import (
     BELOW_FLOOR,
     CONFIGS,
@@ -24,6 +24,7 @@ from src.infosd.capacity_scaling.study import (
     MMSEQS_CONFIG,
     MOE_SWEEP,
     P0_STUDIES,
+    SINGLETON_CONTROL,
     cell_directory,
     gpu_allocation,
     is_priority_task,
@@ -33,6 +34,8 @@ from src.infosd.capacity_scaling.study import (
     synthetic_pool_config,
 )
 from src.infosd.core.io import write_json_with_sha256
+
+ROLE_ORDER = ("blind", SINGLETON_CONTROL, "calibration")
 
 
 def test_aligned_studies_and_rounding():
@@ -52,7 +55,7 @@ def test_aligned_studies_and_rounding():
             assert sorted(c["M"] for c in a if c["n"] == n and c["breadth"]) == widths
         retained = {(c["M"], c["n"]) for c in a if c["n"] > 512}
         assert retained == ({(m, n) for m in (16, 64, 256) for n in (1024, 2048)} if "alphas" in cfg else set())
-        assert len(cells) == {"synthetic_benchmark": 693, "mmseqs_natural": 236, "cath_pfam_benchmark": 81}[
+        assert len(cells) == {"synthetic_benchmark": 693, "mmseqs_natural": 244, "cath_pfam_benchmark": 81}[
             cfg["benchmark"]
         ]
         for m in cfg["grid"]["depth_widths"]:
@@ -84,18 +87,22 @@ def staged_config(tmp_path, study=MMSEQS_CONFIG, *, inventory_dir=None):
 
 
 def publish_ladder(config, cell, d, indices, *, knee=13e6, level=3.0, rungs=LADDER_RUNGS):
+    control = cell["role"] == SINGLETON_CONTROL
+    if control:
+        counts = {"1": cell["M"]}
+    else:
+        counts = [cell["n"]] * cell["M"] if "M" in cell else {"2048": 1, "1024": 1, "64": 1, "1": 1}
     for i in indices:
         for rung, p in rung_counts(config).items():
             if rung not in rungs:
                 continue
-            y = level + 0.06 * np.logaddexp(0, math.log(knee / p) / 0.5)
+            y = float(level + 0.06 * np.logaddexp(0, math.log(knee / p) / 0.5)) + i * 0.001
             path = receipt_path(Path(config["output_root"]), config, cell["name"], i, rung)
             write_json_with_sha256(path, dict(
                 dataset=cell["name"], seed_idx=i, seed=config["seed"] + i,
                 arch=config["arch"], objective=config["objective"], rung=rung,
-                P_total=p, D=d[str(i)], L_H_cal=float(y) + i * 0.001, L_F_cal=4.1, SE_3=0.0003,
-                cluster_counts=[cell["n"]] * cell["M"] if "M" in cell else {"2048": 1, "1024": 1, "64": 1, "1": 1},
-                config=dict(role=cell["role"]),
+                P_total=p, D=d[str(i)], L_H_cal=4.1 if control else y, L_F_cal=y if control else 4.1,
+                SE_3=0.0003, L_F_cal_se=0.0007, cluster_counts=counts, config=dict(role=cell["role"]),
             ))
 
 
@@ -123,11 +130,11 @@ def test_three_seed_base_and_refinement(tmp_path):
     assert cells[pruned]["pruned_from"] == "blind_natural_32x"
     assert {t["D"] for t in by_name[pruned]} == {42_000_000}
     assert len(by_name[pruned]) == 3 * len(LADDER_RUNGS)
-    # Each P pass includes blind controls and all active depths in increasing cell order.
+    # Each P pass runs blind controls, then singletons, then all active grid depths.
     assert all(t["compile"] == (t["P_total"] >= 3_000_000) for t in tasks)
     assert not any(t["compile"] for t in tasks if t["rung"] == "p02p41m" and t["estimated_steps"] >= 1200)
     assert tasks == sorted(tasks, key=lambda t: (
-        t["P_total"], t["role"] != "blind", min(inventory[t["dataset"]].values()),
+        t["P_total"], ROLE_ORDER.index(t["role"]), min(inventory[t["dataset"]].values()),
         cells[t["dataset"]].get("M", 0), cells[t["dataset"]].get("n", 0), t["seed_idx"],
     ))
     waves = build_scaling_manifest.joint_waves(config, tasks, [], dict(inventory=inventory))
@@ -263,6 +270,67 @@ def test_joint_prunes_only_resolved_paired_prefixes_and_unlocks_turns(tmp_path):
     assert [t["rung"] for t in tasks if t["dataset"] == early and t["rung"] in LADDER_RUNGS] == ["p54p6m"] * 3
 
 
+def test_singleton_joint_progression_uses_f_knees_and_keeps_both_full_spines(tmp_path):
+    benchmark, synthetic = P0_STUDIES
+    root = tmp_path / benchmark
+    config, cells, staged = staged_config(tmp_path, inventory_dir=root)
+    config.update(output_root=str(root), checkpoint_root=str(tmp_path / "checkpoints" / benchmark),
+                  data_root=load_config(MMSEQS_CONFIG)["data_root"])
+    controls = {name: c for name, c in cells.items() if c["role"] == SINGLETON_CONTROL}
+    small = f"{benchmark}_M4096_n1"
+    staged[small] = {str(i): 850_000 + i for i in range(3)}
+    inventory = {name: staged[name] for name in [*controls, f"{benchmark}_M128_n16"]}
+    write_json_with_sha256(root / INDEX, inventory)
+    write_json_with_sha256(tmp_path / synthetic / INDEX, {})
+    opts = dict(output_root=tmp_path, checkpoint_root=tmp_path / "checkpoints", inventory_root=tmp_path)
+    tasks = build_joint_manifest(**opts)["tasks"]
+    assert len(tasks) == 8 * 3 * len(LADDER_RUNGS)
+    assert all(t["benchmark"] == benchmark and t["role"] == SINGLETON_CONTROL
+               and t["arch"] == "dense_transformer" and t["compile"] == (t["P_total"] >= 3_000_000) for t in tasks)
+    assert [t["P_total"] for t in tasks] == sorted(t["P_total"] for t in tasks)
+    assert tasks == build_manifest(config, wave=SINGLETON_CONTROL, inventory=inventory)["tasks"]
+    assert {t["seed_idx"] for t in tasks if t["dataset"] == small} == {0, 1, 2}
+
+    for name, cell in controls.items():
+        publish_ladder(config, cell, inventory[name], range(3), knee=2e6, rungs=LADDER_RUNGS[:11])
+    report = build_joint_manifest(**opts)
+    full = {f"{benchmark}_M{m}_n1" for m in (131072, 524288)}
+    assert report["pruned_top_rung_cells"] == {name: list(TOP_RUNGS) for name in controls.keys() - full}
+    heavy = [t for t in report["tasks"] if t["rung"] in TOP_RUNGS]
+    assert {(t["dataset"], t["rung"], t["seed_idx"]) for t in heavy} == {
+        (name, rung, i) for name in full for rung in TOP_RUNGS for i in range(3)
+    }
+    turns = [t for t in report["tasks"] if t["rung"] not in LADDER_RUNGS]
+    assert {(t["dataset"], t["seed_idx"]) for t in turns} == {(name, i) for name in controls for i in range(3)}
+    assert all(0.45 * 2e6 <= t["P_total"] <= 2.2 * 2e6 for t in turns)
+    spine = rung_counts(config)
+    prefix = build_scaling_manifest.read_spine(root, config, controls[small], spine, inventory[small]).rows
+    assert pruned_top_rungs(controls[small], prefix) == TOP_RUNGS
+    # Refinement without a cached fit must also ignore the calibration surface's width.
+    direct = build_scaling_manifest.turning_tasks(config, controls[small], inventory[small], root, spine,
+                                                  rows=prefix, fixed_width=0.001)
+    assert list(direct) == [(t["rung"], t["P_total"], t["seed_idx"]) for t in turns if t["dataset"] == small]
+
+
+def test_singleton_pruning_requires_a_contiguous_f_prefix_and_conservative_upper_bound():
+    rows = [dict(rung=r, P_total=p, L_F_cal=3, n_seeds=3, seeds=[1, 2, 3])
+            for r, p in rung_counts(load_config()).items()]
+    item = dict(role=SINGLETON_CONTROL, D=850_000)
+    limit = rows[10]["P_total"] / 5
+    fit = dict(status="ok", P_sat=1e6, P_star_high=limit)
+    assert not complete_spine_prefix(rows)
+    assert complete_spine_prefix(rows, loss_key="L_F_cal") == rows
+    assert pruned_top_rungs(item, rows[:11], fit=fit) == TOP_RUNGS
+    assert pruned_top_rungs(item, rows[:13], fit=fit) == TOP_RUNGS[1:]
+    assert not pruned_top_rungs(dict(item, full_spine=True), rows[:11], fit=fit)
+    for change in (dict(ci_hi=limit + 1), dict(P_star_high=limit + 1), dict(P_sat=limit + 1),
+                   dict(status="refused_unsaturated"), dict(overcapacity_drift=0.02)):
+        assert not pruned_top_rungs(item, rows[:11], fit=dict(fit, **change))
+    assert not pruned_top_rungs(item, rows[:10], fit=fit)
+    assert not pruned_top_rungs(item, [*rows[:11], rows[12]], fit=fit)
+    assert not pruned_top_rungs(item, [*rows[:10], dict(rows[10], L_F_cal=None, L_H_cal=3)], fit=fit)
+
+
 def test_pruning_uses_upper_bound_and_the_last_contiguous_paired_rung():
     rows = [dict(rung=r, P_total=p, L_H_cal=3, n_seeds=3, seeds=[1, 2, 3])
             for r, p in rung_counts(load_config()).items()]
@@ -369,7 +437,8 @@ def test_refinement_uses_complete_cohort_widths_even_for_named_subset(tmp_path, 
         assert len(items) == (2 if alpha == 0.5 else 1)
         return {"collapse": {"status": "ok", "params": {"w": alpha - 0.3}}} if alpha != 0.7 else {}
 
-    def estimate(rows, *, bootstrap_draws, fixed_width=None):
+    def estimate(rows, *, bootstrap_draws, fixed_width=None, loss_key):
+        assert loss_key == "L_H_cal"
         if rows:
             widths[cells[rows[0]["dataset"]]["alpha"]] = fixed_width
         return {"status": "refused_unidentified"}
@@ -473,7 +542,8 @@ def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path)
             _, cells, inventory = studies[t["benchmark"]]
             cell = cells[t["dataset"]]
             d = min(inventory[t["dataset"]].values())
-            ranks.append((t["P_total"], t["role"] != "blind", d, cell.get("M", 0), cell.get("n", 0), t["seed_idx"]))
+            ranks.append((t["P_total"], ROLE_ORDER.index(t["role"]), d, cell.get("M", 0),
+                          cell.get("n", 0), t["seed_idx"]))
         assert ranks == sorted(ranks)
     assert {t["dataset"] for t in base[:33]} == {t["dataset"] for t in base if t["role"] == "blind"}
     assert len({t["output_path"] for t in tasks}) == len(tasks)

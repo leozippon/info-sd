@@ -78,6 +78,10 @@
       ]
     }
   },
+  "singleton_control": {
+    "widths": [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288],
+    "full_spine_widths": [131072, 524288]
+  },
   "inputs": [
     "/mnt/c20250608/liuzipeng/data/prospective_inputs/exp3_megacorpus/struct3d_shards"
   ],

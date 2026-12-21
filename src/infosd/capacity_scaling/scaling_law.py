@@ -11,7 +11,7 @@ from scipy.stats import norm, spearmanr
 
 from .backbones import LADDER_RUNGS, backbone_parameter_count, ladder_config
 from .data import H_0
-from .study import FROZEN_STUDIES, MIN_CALIBRATION_TOKENS, SEED_INDICES
+from .study import FROZEN_STUDIES, MIN_CALIBRATION_TOKENS, SEED_INDICES, SINGLETON_CONTROL
 
 EPSILONS = (0.005, 0.01, 0.015, 0.02)
 ALPHA_BOUNDS = (0.02, 1.0)
@@ -35,11 +35,29 @@ def is_calibration_cell(item):
     )
 
 
-def aggregate_multiseed_rungs(rung_records):
+def ladder_loss_key(item):
+    return "L_F_cal" if item.get("role") == SINGLETON_CONTROL else "L_H_cal"
+
+
+def _validate_loss_key(loss_key):
+    if loss_key not in ("L_H_cal", "L_F_cal"):
+        raise ValueError("Expected loss_key='L_H_cal' or 'L_F_cal'")
+
+
+def _rung_se(row, loss_key):
+    if loss_key == "L_F_cal":
+        for key in ("SE_3_F", "L_F_cal_se", "SE_3", "SE"):
+            if row.get(key) is not None:
+                return row[key]
+    return row.get("SE_3", row.get("SE"))
+
+
+def aggregate_multiseed_rungs(rung_records, *, loss_key="L_H_cal"):
     """Combine calibrated runs without treating folds from one seed as independent runs."""
+    _validate_loss_key(loss_key)
     groups = {}
     for row in rung_records:
-        if row.get("calibration_status", row.get("status", "ok")) != "ok" or row.get("L_H_cal") is None:
+        if row.get("calibration_status", row.get("status", "ok")) != "ok" or row.get(loss_key) is None:
             continue
         ladder = (row.get("dataset"), row.get("arch"), row.get("objective"))
         rung = row.get("rung", row["P_total"])
@@ -48,16 +66,16 @@ def aggregate_multiseed_rungs(rung_records):
         if seed in by_seed or any(r["P_total"] != row["P_total"] for r in by_seed.values()):
             raise ValueError("Duplicate seed or inconsistent parameter count for rung")
         by_seed[seed] = row
-    result = [r for ladder in groups.values() for r in _aggregate_ladder(ladder.values())]
+    result = [r for ladder in groups.values() for r in _aggregate_ladder(ladder.values(), loss_key)]
     return sorted(result, key=lambda row: row["P_total"])
 
 
-def _aggregate_ladder(rungs):
+def _aggregate_ladder(rungs, loss_key="L_H_cal"):
     raw = [r for r in rungs if all("n_seeds" not in row for row in r.values())]
     seeds = sorted({seed for r in raw for seed in r})
     offsets = {}
     if len(seeds) > 1 and any(len(r) < len(seeds) for r in raw):
-        shared = np.array([[r[s]["L_H_cal"] for s in seeds] for r in raw if len(r) == len(seeds)])
+        shared = np.array([[r[s][loss_key] for s in seeds] for r in raw if len(r) == len(seeds)])
         if len(shared):
             offsets = dict(zip(seeds, (shared - shared.mean(axis=1, keepdims=True)).mean(axis=0)))
 
@@ -72,32 +90,47 @@ def _aggregate_ladder(rungs):
             "dataset", "arch", "objective", "rung", "P_total", "n_layers", "d_model"
         ) if key in first}
         merged.update(calibration_status="ok", seeds=sorted(by_seed), n_seeds=k)
-        for key in ("D", "L_H_cal", "L_F_cal", "L_T", "L_H", "L_F", "delta_h_global",
+        for key in ("D", "L_H_cal", "L_F_cal", "L_F_cal_se", "L_T", "L_H", "L_F", "delta_h_global",
                     "delta_h_cluster", "delta_h_reuse", "delta_h_instance"):
             if k > 1 and all(r.get(key) is not None for r in rows):
                 merged[key] = float(np.mean([r[key] for r in rows]))
-        if k > 1:
+        if k == 1:
+            if first.get("L_F_cal") is not None and first.get("L_F_cal_se") is not None:
+                merged.setdefault("SE_3_F", first["L_F_cal_se"])
+        else:
             if "cluster_counts" in first and all(r.get("cluster_counts") == first["cluster_counts"] for r in rows):
                 merged["cluster_counts"] = first["cluster_counts"]
-            within = np.array([r.get("SE_3", r.get("SE")) for r in rows], float)
-            if not np.isfinite(within).all() or np.any(within < 0):
-                raise ValueError("Invalid within-seed SE")
-            between = np.var([r["L_H_cal"] for r in rows], ddof=1)
-            merged["SEM"] = math.sqrt(between / k)
-            merged["SE_3"] = math.sqrt((between + np.mean(within**2)) / k)
+            for key, sem, se in (("L_H_cal", "SEM", "SE_3"), ("L_F_cal", "SEM_F", "SE_3_F")):
+                if key not in merged:
+                    continue
+                within = np.array([_rung_se(r, key) for r in rows], float)
+                if not np.isfinite(within).all() or np.any(within < 0):
+                    if key != loss_key:
+                        continue
+                    raise ValueError("Invalid within-seed SE")
+                between = np.var([r[key] for r in rows], ddof=1)
+                merged[sem] = math.sqrt(between / k)
+                merged[se] = math.sqrt((between + np.mean(within**2)) / k)
         if offsets and k < len(seeds):
+            # Align only the fitted loss. The H singleton guard uses the original F measurements.
             shift = float(np.mean([offsets[s] for s in by_seed]))
-            merged["L_H_cal"] -= shift
-            for key in ("delta_h_cluster", "delta_h_reuse"):
-                if key in merged:
-                    merged[key] += shift
-            if merged.get("delta_h_instance") is not None and merged.get("L_T") is not None:
-                merged["delta_h_instance"] = max(0.0, merged["L_H_cal"] - merged["L_T"])
+            merged[loss_key] -= shift
+            if loss_key == "L_F_cal":
+                if "delta_h_global" in merged:
+                    merged["delta_h_global"] += shift
+                if "delta_h_cluster" in merged:
+                    merged["delta_h_cluster"] -= shift
+            else:
+                for key in ("delta_h_cluster", "delta_h_reuse"):
+                    if key in merged:
+                        merged[key] += shift
+                if merged.get("delta_h_instance") is not None and merged.get("L_T") is not None:
+                    merged["delta_h_instance"] = max(0.0, merged["L_H_cal"] - merged["L_T"])
         yield merged
 
 
-def _eligible(records):
-    rows = aggregate_multiseed_rungs(records)
+def _eligible(records, *, loss_key="L_H_cal"):
+    rows = aggregate_multiseed_rungs(records, loss_key=loss_key)
     if any(r["P_total"] <= 0 for r in rows) or len({r["P_total"] for r in rows}) != len(rows):
         raise ValueError("Expected distinct positive parameter counts")
     return rows
@@ -345,24 +378,27 @@ def _curve_metrics(actual, predicted):
                 rmse=math.sqrt(mse), mae=float(np.mean(np.abs(residual))))
 
 
-def _observed_optimum(rows):
-    intervals = optimal_intervals(rows)
+def _observed_optimum(rows, *, loss_key="L_H_cal"):
+    intervals = optimal_intervals(rows, loss_key=loss_key)
     low = high = None
     if intervals:
-        best = min(rows, key=lambda r: r["L_H_cal"])["P_total"]
+        best = min(rows, key=lambda r: r[loss_key])["P_total"]
         # Keep disconnected near-optimal regions separate across a rebound.
         low, high = next(interval for interval in intervals if interval[0] <= best <= interval[1])
     return dict(optimal_intervals=intervals, P_opt_low=low, P_opt_high=high)
 
 
-def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400, seed=0, fixed_width=None):
-    rows = _eligible(rung_records)
+def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400, seed=0, fixed_width=None,
+                              loss_key="L_H_cal"):
+    rows = _eligible(rung_records, loss_key=loss_key)
+    global_loss = loss_key == "L_F_cal"
+    prediction_key = f"{loss_key}_hat"
     result = dict(
         n_rungs=len(rows),
         P_total=[r["P_total"] for r in rows],
-        L_H_cal_hat=None,
+        **{prediction_key: None},
         **_curve_metrics([], None),
-        **_observed_optimum(rows),
+        **_observed_optimum(rows, loss_key=loss_key),
         P_star_low=None,
         P_star_high=None,
         P_knee=None,
@@ -386,21 +422,25 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         regret=None,
         rho_cluster=None,
     )
+    if global_loss:
+        result["delta_h_global_max"] = None
     result.update({"P_iso_0.01": None, "P_iso_0.02": None})
     result.update({f"P_sat_{eps}": None for eps in EPSILONS})
     if len(rows) < max(4, min_rungs):
         return dict(result, status="refused_insufficient_rungs")
     top = rows[-1]["P_total"]
     x = np.log([r["P_total"] for r in rows])
-    y_raw = np.array([r["L_H_cal"] for r in rows])
+    y_raw = np.array([r[loss_key] for r in rows])
     # Only a wholly single-seed ladder has comparable paired fold measurements.
+    fold_key = "L_F_test_cal" if global_loss else "L_H_test_cal"
     if all(r["n_seeds"] == 1 and r["seeds"] == rows[0]["seeds"]
-           and len(r.get("selected_folds") or ()) == 3 for r in rows):
-        fmat = np.array([[f["L_H_test_cal"] for f in r["selected_folds"]] for r in rows], dtype=float)
+           and len(r.get("selected_folds") or ()) == 3
+           and (not global_loss or all(f.get(fold_key) is not None for f in r["selected_folds"])) for r in rows):
+        fmat = np.array([[f[fold_key] for f in r["selected_folds"]] for r in rows], dtype=float)
         centered = fmat - fmat.mean(axis=0, keepdims=True) + fmat.mean()
         se = centered.std(axis=1, ddof=1) / math.sqrt(3)
     else:
-        se = np.array([r.get("SE_3", r.get("SE")) for r in rows], float)
+        se = np.array([_rung_se(r, loss_key) for r in rows], float)
     if not np.all(np.isfinite(y_raw + se)) or np.any(se < 0):
         raise ValueError("Invalid rung measurements")
     sigma = np.hypot(se, 0.001)
@@ -410,25 +450,30 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
     weights_env = 1.0 / sigma_env**2
     iso = _pav(y_env, weights_env)
     parity = _token_parity(rows)
-    # Singleton clusters cannot reveal shared within-family rules (s(1) = 0).
-    # Keep a measurable global knee only when F itself resolves a gain.
-    singleton = all(r.get("cluster_counts") and cluster_histogram(r["cluster_counts"])[0].max() == 1 for r in rows)
-    if singleton and not any(r.get("L_F_cal") is not None and H_0 - r["L_F_cal"] >= 0.03 for r in rows):
-        return dict(result, status="refused_no_signal")
+    if global_loss:
+        result["delta_h_global_max"] = float(H_0 - iso[-1])
+    else:
+        # Singleton clusters cannot reveal shared within-family rules (s(1) = 0).
+        # Keep a measurable H knee only when F itself resolves a gain.
+        singleton = all(r.get("cluster_counts") and cluster_histogram(r["cluster_counts"])[0].max() == 1 for r in rows)
+        if singleton and not any(r.get("L_F_cal") is not None and H_0 - r["L_F_cal"] >= 0.03 for r in rows):
+            return dict(result, status="refused_no_signal")
     gate = _tail_gate(x, y_env, weights_env, parity)
     if gate in ("refused_no_signal", "refused_unsaturated"):
         return dict(result, status=gate, P_sat_lower_bound=top if gate == "refused_unsaturated" else None)
     for eps in (0.01, 0.02):
         result[f"P_iso_{eps}"] = math.exp(np.interp(-iso[-1] - eps, -iso, x))
-    result["delta_h_reuse_max"] = float(H_0 - iso[-1])
-    if rows[-1].get("L_F_cal") is not None:
-        result["delta_h_cluster_at_max"] = float(rows[-1]["L_F_cal"] - iso[-1])
+    if not global_loss:
+        result["delta_h_reuse_max"] = float(H_0 - iso[-1])
+        if rows[-1].get("L_F_cal") is not None:
+            result["delta_h_cluster_at_max"] = float(rows[-1]["L_F_cal"] - iso[-1])
     if gate == "saturated_below_grid":
         result["P_iso_0.01"] = rows[0]["P_total"]
         return dict(result, status=gate, P_sat_upper_bound=rows[0]["P_total"])
     # A single replicated rung cannot establish typical variance across scales.
-    if sum(r.get("SEM") is not None for r in rows) > 1:
-        sigma_env = _seed_adjusted_sigma(rows, sigma_env, _seed_variance([rows]))
+    sem_key = "SEM_F" if global_loss else "SEM"
+    if sum(r.get(sem_key) is not None for r in rows) > 1:
+        sigma_env = _seed_adjusted_sigma(rows, sigma_env, _seed_variance([rows], sem_key), sem_key)
     excess = np.maximum(x - parity, 0) if gate == "check_drift" else None
     status, params = _fit_curve(x, y_env, sigma_env, excess=excess, fixed_width=fixed_width)
     if status == "saturated_below_grid":
@@ -496,13 +541,13 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         P_slope=_slope_scale(params, x[0]),
         isotonic_consistent=bool(ratio > 0 and abs(math.log(ratio)) <= np.diff(x).max()),
         predictions=fitted.tolist(),
-        L_H_cal_hat=fitted.tolist(),
+        **{prediction_key: fitted.tolist()},
         **_curve_metrics(y_raw, fitted),
         P_star_low=result["P_sat_0.02"],
         P_star_high=result["P_sat_0.005"],
         regret=regret.tolist(),
         rho_cluster=(regret / max(1e-4, rows[-1]["L_F_cal"] - level)).tolist()
-        if rows[-1].get("L_F_cal") is not None else None,
+        if not global_loss and rows[-1].get("L_F_cal") is not None else None,
     )
 
 
@@ -751,8 +796,8 @@ def _alpha_stats(alpha, uncertainty):
                 alpha_se=uncertainty["alpha"]["se"], alpha_ci95=uncertainty["alpha"]["ci95"])
 
 
-def _measurements(rows):
-    p = np.asarray([r["P_sat"] for r in rows], dtype=float)
+def _measurements(rows, key="P_sat"):
+    p = np.asarray([r[key] for r in rows], dtype=float)
     se = np.asarray([r["se_ln_p_sat"] for r in rows], dtype=float)
     if not np.isfinite(p + se).all() or np.any(p <= 0) or np.any(se < 0):
         raise ValueError("Invalid saturation scale or log SE")
@@ -845,6 +890,68 @@ def fit_inter_cluster_slice_power_law(rows, *, p_global_fixed=None, max_baseline
 def fit_intra_cluster_slice_hill(rows, alpha=1.0, *, max_baseline=MAX_SLICE_BASELINE):
     """Fit the Hill curve in effective depth at a fixed cohort exponent."""
     return _fit_slice(rows, "n", alpha=alpha, max_baseline=max_baseline)
+
+
+SINGLETON_CELL_FIELDS = (
+    "dataset", "M", "n", "role", "full_spine", "D", "n_rungs", "P_max", "status", "P_star_global",
+    "ci_lo", "ci_hi", "se_ln_p_sat", "P_sat_lower_bound", "P_sat_upper_bound", "L_F_cal_0", "L_F_cal_inf",
+    "L_F_cal_min", "L_F_cal_at_P_max", "delta_tail_L_F_cal", "delta_h_global_max", "turning_bracket",
+)
+
+
+def _singleton_plateau(rows, scope):
+    """Compare a constant log scale to a free log slope using the same resolved cells."""
+    result = dict(scope=scope, n_cells=len(rows), status="refused_insufficient_data")
+    if len(rows) < 2:
+        return result
+    if any(r["se_ln_p_sat"] is None for r in rows):
+        return dict(result, status="refused_missing_uncertainty")
+    p, sigma = _measurements(rows, "P_star_global")
+    x, y = np.log([r["M"] for r in rows]), np.log(p)
+    weights = sigma**-2
+    center = float(np.average(y, weights=weights))
+    se = 1 / math.sqrt(weights.sum())
+    chi2 = float(np.sum(weights * (y - center)**2))
+    dof = len(rows) - 1
+    result.update(P_star_global_inf=math.exp(center), se_ln_p_star_global_inf=se,
+                  ci_lo=math.exp(center - 1.96 * se), ci_hi=math.exp(center + 1.96 * se),
+                  chi2=chi2, dof=dof, chi2_dof=chi2 / dof)
+
+    design = np.column_stack([np.ones_like(x), x]) / sigma[:, None]
+    theta, _, rank, _ = np.linalg.lstsq(design, y / sigma, rcond=None)
+    if rank < 2:
+        return dict(result, status="refused_unidentified")
+    a, alpha = theta.tolist()
+    alpha_se = _parameter_se(design, design @ theta - y / sigma, 1)
+    return dict(result, status="ok", a=a, alpha_global=alpha, alpha_global_se=alpha_se,
+                alpha_global_ci_lo=alpha - 1.96 * alpha_se, alpha_global_ci_hi=alpha + 1.96 * alpha_se,
+                r2_log=_r2(y, a + alpha * x, sigma) if np.ptp(y) else None)
+
+
+def analyze_singleton_global_track(items, *, bootstrap_draws=400, min_rungs=8):
+    """Infer global knees from F alone, keeping censored and unfinished ladders in the table."""
+    cells = []
+    for item in sorted((r for r in items if r.get("n") == 1), key=lambda r: r["M"]):
+        rows = aggregate_multiseed_rungs(item["rungs"], loss_key="L_F_cal")
+        # The study analyzer can supply the free-width F fit it just computed for a control.
+        fit = item.get("global_fit") or estimate_saturation_scale(
+            [dict(D=item.get("D")) | r for r in rows], loss_key="L_F_cal",
+            min_rungs=min_rungs, bootstrap_draws=bootstrap_draws,
+        )
+        minimum = min((r["L_F_cal"] for r in rows), default=None)
+        last = rows[-1]["L_F_cal"] if rows else None
+        cell = dict(
+            fit, dataset=item["dataset"], M=item["M"], n=1, role=item.get("role", "calibration"),
+            full_spine=item.get("full_spine", False), D=item.get("D"),
+            P_max=rows[-1]["P_total"] if rows else None, P_star_global=fit["P_sat"],
+            L_F_cal_0=fit["L_0"], L_F_cal_inf=fit["L_inf"], L_F_cal_min=minimum, L_F_cal_at_P_max=last,
+            delta_tail_L_F_cal=last - minimum if rows else None,
+        )
+        cells.append({key: cell[key] for key in SINGLETON_CELL_FIELDS})
+    resolved = [r for r in cells if r["status"] == "ok" and r["P_star_global"] is not None]
+    large = [r for r in resolved if r["M"] >= 4096]
+    fits = {"large_M": _singleton_plateau(large, "large_M"), "all": _singleton_plateau(resolved, "all")}
+    return dict(cells=cells, plateau_fits=fits, plateau_fit=fits["large_M" if len(large) >= 2 else "all"])
 
 
 def _tracking_stats(rows):
@@ -1087,9 +1194,9 @@ def _profile_endpoints(phi, y, sigma, index, floors=None):
     return floors + amplitude, floors
 
 
-def _seed_variance(ladders):
+def _seed_variance(ladders, sem_key="SEM"):
     """Typical single-run variance across replicated calibration rungs, robust to very small families."""
-    estimates = [r["n_seeds"] * r["SEM"] ** 2 for rows in ladders for r in rows if r.get("SEM") is not None]
+    estimates = [r["n_seeds"] * r[sem_key] ** 2 for rows in ladders for r in rows if r.get(sem_key) is not None]
     return float(np.median(estimates)) if estimates else 0.0
 
 
@@ -1105,10 +1212,10 @@ def _surface_rows(rows, seed_variance=0.0):
     return rows, x, env, _seed_adjusted_sigma(rows, sigma, seed_variance)
 
 
-def _seed_adjusted_sigma(rows, sigma, seed_variance):
+def _seed_adjusted_sigma(rows, sigma, seed_variance, sem_key="SEM"):
     # SE_3 already contains SEM² for replicated measurements. Top up only the
     # missing variance, without changing the observed rebound or blind scores.
-    extra = [max(0, seed_variance / r.get("n_seeds", 1) - (r.get("SEM") or 0) ** 2) for r in rows]
+    extra = [max(0, seed_variance / r.get("n_seeds", 1) - (r.get(sem_key) or 0) ** 2) for r in rows]
     return np.sqrt(sigma**2 + extra)
 
 
@@ -1170,13 +1277,14 @@ def _surface_uncertainty(fit, index, parameters, bounds):
             for key, value, error, interval in zip(parameters, np.exp(fit.x), se, intervals.T)}
 
 
-def complete_spine_prefix(rows):
+def complete_spine_prefix(rows, *, loss_key="L_H_cal"):
     """Return consecutive, fully paired spine rungs, ignoring adaptive measurements."""
+    _validate_loss_key(loss_key)
     by_rung = {row.get("rung"): row for row in rows}
     prefix = []
     for rung in LADDER_RUNGS:
         row = by_rung.get(rung)
-        if not row or row.get("L_H_cal") is None or row.get("n_seeds") != len(SEED_INDICES):
+        if not row or row.get(loss_key) is None or row.get("n_seeds") != len(SEED_INDICES):
             break
         if row.get("calibration_status", row.get("status", "ok")) != "ok":
             break
@@ -1190,22 +1298,26 @@ def complete_spine_prefix(rows):
 
 def pruned_top_rungs(item, rows, *, fit=None):
     """Certify a plateau from a complete spine prefix alone, independent of adaptive or cohort fits."""
-    if not is_calibration_cell(dict(item, rungs=rows)):
+    control = item.get("role") == SINGLETON_CONTROL
+    if control and item.get("full_spine"):
+        return ()
+    if not control and not is_calibration_cell(dict(item, rungs=rows)):
         return ()
     if item.get("dataset", item.get("name", "")).startswith(FROZEN_STUDIES):
         return ()
-    prefix = complete_spine_prefix(rows)
+    loss_key = ladder_loss_key(item)
+    prefix = complete_spine_prefix(rows, loss_key=loss_key)
     if not prefix or prefix[-1].get("P_total", 0) < MIN_PRUNING_P or len(prefix) == len(LADDER_RUNGS):
         return ()
     remaining = LADDER_RUNGS[len(prefix):]
-    if any(r.get("rung") in remaining and r.get("n_seeds", 0) >= len(SEED_INDICES) for r in rows):
+    if any(r.get("rung") in remaining and (control or r.get("n_seeds", 0) >= len(SEED_INDICES)) for r in rows):
         return ()  # A hole below a completed rung must be filled first.
     if fit is None:
         # Use the analytical 0.005 bits/res regret crossing. Bootstrapping every
         # cell on every manifest refresh is unnecessary for this conservative gate.
         # Compact analysis tables store the parity and cluster metadata once per cell.
         rows = [dict(D=item.get("D"), cluster_counts=item.get("cluster_counts")) | r for r in prefix]
-        fit = estimate_saturation_scale(rows, bootstrap_draws=0)
+        fit = estimate_saturation_scale(rows, bootstrap_draws=0, loss_key=loss_key)
     if fit["status"] != "ok" or fit.get("overcapacity_drift"):
         return ()
     upper = max(fit["P_sat"], fit.get("P_star_high") or 0, fit.get("ci_hi") or 0)
@@ -1453,12 +1565,12 @@ def predict_saturation_scale(fit, *, cluster_counts=None, cluster_counts_by_seed
     return float(scale[0])
 
 
-def optimal_intervals(rows, tolerance=0.01):
+def optimal_intervals(rows, tolerance=0.01, *, loss_key="L_H_cal"):
     """Observed intervals within tolerance of the best loss, interpolated in log P."""
     if not rows:
         return []
     p = [row["P_total"] for row in rows]
-    y = [row["L_H_cal"] for row in rows]
+    y = [row[loss_key] for row in rows]
     limit = min(y) + tolerance
     intervals = []
     left = p[0] if y[0] <= limit else None

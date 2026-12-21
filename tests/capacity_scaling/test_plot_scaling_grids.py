@@ -63,6 +63,31 @@ def test_canonical_loading_and_receipt_refresh(tmp_path, monkeypatch):
     assert study.read_sealed_json(path)["n_receipts"] == 0
 
 
+def test_singleton_staging_and_refresh_of_sealed_natural_summary(tmp_path, monkeypatch):
+    monkeypatch.setattr(plot, "RESULTS", tmp_path)
+    config = study.load_config(study.MMSEQS_CONFIG)
+    cell = next(c for c in study.study_cells(config) if c["role"] == study.SINGLETON_CONTROL)
+    name, benchmark = cell["name"], config["benchmark"]
+    root = tmp_path / benchmark
+    write_json_with_sha256(root / study.INDEX, {name: {"0": 850000}})
+    _, staged, empty = plot.load_study(benchmark)
+    assert staged[name]["0"] == 850000 and empty["singleton_global_track"]["cells"] == []
+    receipt = root / "seed_0" / name / f"{LADDER_RUNGS[0]}.json"
+    write_json_with_sha256(receipt, dict(
+        dataset=name, arch=config["arch"], objective=config["objective"], seed_idx=0,
+        D=850000, cluster_counts={"1": cell["M"]}, rung=LADDER_RUNGS[0], config={"role": cell["role"]},
+        P_total=56256, L_H_cal=4.08, L_F_cal=4.17, SE_3=0.003, L_F_cal_se=0.007,
+    ))
+    path = root / "summary.json"
+    old = dict(benchmark=benchmark, n_receipts=0, saturation=[],
+               fits=dict(w_shared=None, continuous={"constant_p_star": {}}))
+    write_json_with_sha256(path, old)
+    os.utime(receipt, ns=(path.stat().st_mtime_ns - 1,) * 2)
+    refreshed = plot.load_study(benchmark)[2]
+    assert refreshed["singleton_global_track"]["cells"][0]["dataset"] == name
+    assert study.read_sealed_json(path) == old
+
+
 def test_completion_uses_the_base_spine_and_study_seed_policy():
     wide = dict(name="mmseqs_natural_M256_n512", M=256, role="calibration")
     blind = dict(name="blind_natural_16x", multiplier=16, role="blind")
@@ -255,8 +280,8 @@ def test_blind_panel_uses_calibrated_scale_and_width_and_marks_bounds():
     assert "Right-censored" in scores and r"\geq 0.015" in scores and r"\ln r" not in scores
 
 
-@pytest.mark.parametrize("full_matrix, side", [(False, 9), (True, 15)])
-def test_natural_matrix_and_two_blind_rows_have_separate_labels(full_matrix, side):
+@pytest.mark.parametrize("full_matrix, side, populated", [(False, 9, True), (True, 15, False)])
+def test_natural_grid_blind_and_singleton_panels_have_separate_labels(full_matrix, side, populated):
     config = study.load_config(study.MMSEQS_CONFIG)
     cells = list(study.study_cells(config))
     rungs = [dict(rung=rung, n_seeds=2, P_total=p, L_H_cal=y, SE_3=0.003, L_F_cal=4.15)
@@ -272,6 +297,18 @@ def test_natural_matrix_and_two_blind_rows_have_separate_labels(full_matrix, sid
         study.UNSTAGEABLE: {by_coord[8, 8]["dataset"]: "Insufficient clusters"},
         study.BELOW_FLOOR: {by_coord[8, 512]["dataset"]: study.MIN_CALIBRATION_TOKENS - 1},
     }
+    controls = [item for item in items if item["role"] == study.SINGLETON_CONTROL]
+    for i, item in enumerate(controls):
+        item["D"] = d = item["M"] * 210
+        inventory[item["dataset"]] = {"0": d}
+        item["rungs"] = [dict(r, L_F_cal=y, SE_3_F=0.008) for r, y in
+                         zip(rungs, np.r_[np.linspace(4.3, 3.93, 15), 3.97], strict=True)]
+        if not populated:
+            items.remove(item)
+    controls[0].update(status="refused_unsaturated", P_sat_lower_bound=4.36e8)
+    controls[1].update(status="refused_insufficient_bootstrap")
+    controls[2].update(status="saturated_below_grid", P_sat_upper_bound=56256)
+    controls[-1].update(ci_lo=4e6, ci_hi=7e6, rungs=[dict(r, n_seeds=3) for r in controls[-1]["rungs"]])
     for depth in (8, 32, 512):
         items.remove(by_coord[8, depth])
     metrics = dict(mean_abs_P_star_log_error=0.231, mean_shape_r2=0.872, blind_r2_norm=0.912,
@@ -292,14 +329,23 @@ def test_natural_matrix_and_two_blind_rows_have_separate_labels(full_matrix, sid
     intra_fit = dict(status="refused_bound_pinned", P_base=1e5, C=5e6, n_half=5120, gamma=16)
     fits = dict(continuous=surfaces, inter_cluster={"1": inter_fit},
                 intra_cluster={str(m): intra_fit for m in config["grid"]["depth_widths"]})
-    summary = dict(saturation=items, n_receipts=1, fits=fits, blind_predictions=predictions)
+    track = dict(cells=[], plateau_fit={})
+    if populated:
+        track["cells"] = [dict(dataset=r["dataset"], M=r["M"], role=r["role"], status=r["status"],
+                               P_star_global=5e6, ci_lo=4e6, ci_hi=7e6, P_sat_upper_bound=56256,
+                               P_sat_lower_bound=4.36e8, delta_tail_L_F_cal=0.04)
+                          for r in items if r.get("n") == 1]
+        track["plateau_fit"] = dict(status="ok", scope="large_M", n_cells=5, P_star_global_inf=5e6,
+                                    ci_lo=4e6, ci_hi=7e6, alpha_global=0.002, alpha_global_se=0.025)
+    summary = dict(saturation=items, n_receipts=1, fits=fits, blind_predictions=predictions,
+                   singleton_global_track=track)
     with plot.rc_context(plot.STYLE):
         fig = plot.build_figure(config, inventory, summary, plot.STUDIES[-1][2], full_matrix=full_matrix)
         canvas = FigureCanvasAgg(fig)
         canvas.draw()
-    matrix = [a for a in fig.axes if a.get_xlim() == plot.GRID_X]
+    matrix = [a for a in fig.axes if a.get_xlim() == plot.GRID_X and a.get_label() != "singleton-ladder"]
     assert len(matrix) == side**2
-    marginals = [a for a in fig.axes if a.get_xscale() == a.get_yscale() == "log"]
+    marginals = [a for a in fig.axes if a.get_xscale() == a.get_yscale() == "log" and a.get_label() != "singleton-scales"]
     assert len(marginals) == side + 3 + 1
     inter, intra, collapse = marginals[:side], marginals[side:-1], marginals[-1]
     assert [a.get_subplotspec().colspan.start for a in intra] == ([10, 12, 14] if full_matrix else [6, 7, 8])
@@ -327,6 +373,30 @@ def test_natural_matrix_and_two_blind_rows_have_separate_labels(full_matrix, sid
     assert [a.get_title(loc="left") for a in cards[-3:]] == ["seq 16M", "seq 32M", "seq 64M"]
     assert cards[0].get_position().y0 == cards[4].get_position().y0 > cards[5].get_position().y0
 
+    ladders = [a for a in fig.axes if a.get_label() == "singleton-ladder"]
+    scales, = [a for a in fig.axes if a.get_label() == "singleton-scales"]
+    assert len(ladders) == 8 and ladders[0].get_position().y1 < cards[-1].get_position().y0
+    assert [a.get_title(loc="left") for a in ladders if "full" in a.get_title(loc="left")] == [
+        "M = 131k · full 436M", "M = 524k · full 436M",
+    ]
+    assert scales.get_xscale() == scales.get_yscale() == "log"
+    assert any(line.get_label() == "grid-limit" and line.get_xdata()[0] == 2048 for line in scales.lines)
+    for ax in ladders:
+        assert {"uniform-prior", "parameter-token-parity"} <= {line.get_label() for line in ax.lines}
+    if populated:
+        lines = {line.get_label(): line for line in ladders[-1].lines}
+        assert lines["unseen-cluster-loss"].get_ydata()[-1] == pytest.approx(3.97)
+        assert "observed-knee" in lines and "loss-envelope" not in lines
+        assert {"scale-ci95", "se3-f-band"} <= {c.get_label() for c in ladders[-1].collections}
+        assert "16/16" in [t.get_text() for t in ladders[-1].texts]
+        assert "16/16 (2/3s)" in [t.get_text() for t in ladders[0].texts]
+        assert {line.get_marker() for line in scales.lines} >= {"o", "^", "v"}
+        assert {line.get_xdata()[0] for line in scales.lines if line.get_marker() == "o"} >= {2048, 524288}
+        assert any(line.get_label() == "global-plateau" for line in scales.lines)
+    else:
+        assert all("Staged" in [t.get_text() for t in a.texts] for a in ladders)
+        assert not any(line.get_label() == "global-plateau" for line in scales.lines)
+
     # Include panel titles, score tables, per-card annotations and shared figure labels.
     labels = list(fig.texts)
     for ax in [*fig.axes, *(child for axis in fig.axes for child in axis.child_axes)]:
@@ -339,6 +409,9 @@ def test_natural_matrix_and_two_blind_rows_have_separate_labels(full_matrix, sid
         if ax.get_legend():
             labels.extend(ax.get_legend().get_texts())
     boxes = [(t.get_text(), t.get_window_extent(canvas.get_renderer())) for t in labels if t.get_text()]
+    assert any("Pure-singleton global control" in label for label, _ in boxes)
+    if populated:
+        assert any("0.0400 bits/res" in label and "0.002" in label for label, _ in boxes)
     assert {"0.592", "0.133", "-0.401", "0.812", "0.231", "75%", "0.872", "0.912", "0.0150"} <= {
         text for text, _ in boxes
     }

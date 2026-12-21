@@ -17,7 +17,9 @@ from scripts.capacity_scaling import analyze_capacity_scaling, run_spot_queue
 from scripts.capacity_scaling.analyze_capacity_scaling import analyze, write_summaries
 from scripts.capacity_scaling.run_spot_queue import acquire_lease, run_queue
 from src.infosd.capacity_scaling.backbones import LADDER_RUNGS
+from src.infosd.capacity_scaling.data import H_0
 from src.infosd.capacity_scaling.scaling_law import (
+    aggregate_multiseed_rungs,
     estimate_saturation_scale,
     evaluate_regret_bracket,
     fit_clustered_scaling_law,
@@ -182,6 +184,60 @@ def test_saturation_after_precise_overcapacity_rebound():
     assert fit["P_sat"] == pytest.approx(expected, rel=0.1)
     assert fit["L_inf"] == pytest.approx(3, abs=0.003)
     assert fit["regret"][-1] > 0.16
+
+
+def test_global_ladder_uses_paired_f_folds_and_f_optimum():
+    rows = []
+    for i, rung in enumerate(_ladder(noise=0)):
+        f = rung["L_H_cal"] + (0.12 if i >= 11 else 0)
+        folds = [dict(L_F_test_cal=f + offset) for offset in (-0.1, 0, 0.1)]
+        rows.append(dict(P_total=rung["P_total"], L_H_cal=H_0, L_F_cal=f,
+                         cluster_counts={"1": 4096}, selected_folds=folds))
+    fit = estimate_saturation_scale(rows, bootstrap_draws=25, loss_key="L_F_cal")
+    assert fit["status"] == "ok" and fit["P_sat"] == pytest.approx(3e6, rel=0.05)
+    assert fit["L_F_cal_hat"] == fit["predictions"]
+    assert fit["delta_h_global_max"] == pytest.approx(H_0 - rows[10]["L_F_cal"])
+    assert fit["delta_h_reuse_max"] is fit["delta_h_cluster_at_max"] is fit["rho_cluster"] is None
+    assert fit["P_opt_low"] <= rows[10]["P_total"] <= fit["P_opt_high"] < rows[11]["P_total"]
+    assert fit["regret"][-1] > 0.11
+    assert estimate_saturation_scale(rows[:7], loss_key="L_F_cal")["L_F_cal_hat"] is None
+    with pytest.raises(ValueError, match="loss_key"):
+        estimate_saturation_scale(rows, loss_key="L_T")
+
+
+def test_global_ladder_aggregates_seed_errors_and_aligns_partial_rungs_independently():
+    offsets = [-0.03, 0.01, 0.02]
+    errors = [0.001, 0.002, 0.003]
+    ladder = _ladder(noise=0)
+    rows = [
+        dict(P_total=r["P_total"], seed=s, L_H_cal=4.1 + 0.1 * s, SE_3=0.02,
+             L_F_cal=r["L_H_cal"] + offsets[s], L_F_cal_se=errors[s])
+        for i, r in enumerate(ladder) for s in range(3 if i < 5 else 1)
+    ]
+    merged = aggregate_multiseed_rungs(rows, loss_key="L_F_cal")
+    assert [r["L_F_cal"] for r in merged] == pytest.approx([r["L_H_cal"] for r in ladder])
+    assert merged[-1]["SE_3_F"] == errors[0]
+    h_rows = aggregate_multiseed_rungs(rows)
+    assert [r["L_H_cal"] for r in h_rows] == pytest.approx([4.2] * len(ladder))
+    assert h_rows[-1]["L_F_cal"] == rows[-1]["L_F_cal"]
+    for rung in (merged[0], h_rows[0]):
+        assert rung["L_F_cal_se"] == pytest.approx(np.mean(errors))
+        assert rung["SEM_F"] == pytest.approx(np.std(offsets, ddof=1) / math.sqrt(3))
+        assert rung["SE_3_F"] == pytest.approx(math.sqrt((np.var(offsets, ddof=1) + np.mean(np.square(errors))) / 3))
+    fit = estimate_saturation_scale(rows, bootstrap_draws=0, loss_key="L_F_cal")
+    assert fit["status"] == "ok" and fit["P_sat"] == pytest.approx(3e6, rel=0.05)
+    assert fit == estimate_saturation_scale(merged, bootstrap_draws=0, loss_key="L_F_cal")
+    assert estimate_saturation_scale(rows, bootstrap_draws=0)["status"] == "saturated_below_grid"
+
+
+def test_global_ladder_error_priority_and_f_only_receipts():
+    keys = ("SE_3_F", "L_F_cal_se", "SE_3", "SE")
+    fits = []
+    for i, key in enumerate(keys):
+        errors = {key: 0.0005, **dict.fromkeys(keys[i+1:], -1)}
+        rows = [dict(P_total=r["P_total"], L_F_cal=r["L_H_cal"], **errors) for r in _ladder()]
+        fits.append(estimate_saturation_scale(rows, bootstrap_draws=0, loss_key="L_F_cal"))
+    assert fits[0]["status"] == "ok" and all(fit == fits[0] for fit in fits)
 
 
 def test_normalized_saturation_and_analytical_crossings_with_mixed_seeds():

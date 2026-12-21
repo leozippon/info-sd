@@ -62,7 +62,11 @@ The three-tier likelihood benchmark measures training loss $L_T$, calibrated see
 
 The synthetic and MMseqs2 natural studies use $15\times15$ grids. CATH/Pfam remains at $9\times9$. Calibration uses three paired seeds with at least one million residues each. Smaller historical cells remain visible in gray. The synthetic study also retains its 18 completed cells at depths 1,024 and 2,048. The 11 MMseqs2 blind targets include whole-cluster draws, capped and pruned controls, and three sequence-random draws.
 
-Each cohort fits a Hill surface using effective depth $n_{\mathrm{eff},m}=1+M_+^{1-\alpha}(n_m-1)$, where $M_+$ counts clusters with more than one sample. The fitted transition width, capped at 0.25, is shared across the cohort’s individual ladder fits. The joint fleet schedules only synthetic and MMseqs2 work. It prioritizes refinements in $[0.45P^*,2.2P^*]$, then base ladders at depths 12, 24, 48 and 96, starting with the widest cells. A queued Spot worker pauses new submissions. CATH/Pfam receipt syncing and summary updates continue for Figure 8.
+Each cohort fits a Hill surface using effective depth $n_{\mathrm{eff},m}=1+M_+^{1-\alpha}(n_m-1)$, where $M_+$ counts clusters with more than one sample. Calibration and blind ladders share the fitted transition width, capped at 0.25.
+
+The joint fleet schedules dense synthetic and MMseqs2 models from small to large parameter counts, refining $[0.45P^*,2.2P^*]$ as knees resolve. At each size, blind targets lead, followed by singleton controls and calibration cells. Once all three seeds confirm saturation, eligible ladders can skip remaining rungs of 107M parameters and above. A queued Spot worker pauses new submissions. CATH/Pfam stays frozen while receipt syncing and summary updates continue for Figure 8.
+
+The MMseqs2 pure-singleton control draws one sequence per cluster ($n=1$) in eight nested sets from $M=4{,}096$ to $524{,}288$. With $K_{\mathrm{cluster}}=0$, Figure 9c estimates $P^*_{\mathrm{global}}(M)$ directly from $L_F^{\mathrm{cal}}(P)$, independently of the calibration surface. The $M=131{,}072$ and $524{,}288$ controls always run the full ladder through 436.3M parameters.
 
 Figures 7–9 show a $9\times9$ matrix of anchor curves. The slices and collapse plots include midpoint measurements, and the surface fits use all eligible cells. Run `python scripts/capacity_scaling/plot_scaling_grids.py --full-matrix` to export the synthetic and MMseqs2 diagnostic grids as PDF and PNG.
 

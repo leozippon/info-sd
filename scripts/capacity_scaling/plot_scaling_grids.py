@@ -105,11 +105,16 @@ def load_study(name, *, synthetic_root=None, truth=None):
         summary = study.read_sealed_json(path)
         groups = ([summary["fits"].get(str(a), {}) for a in config["alphas"]]
                   if "alphas" in config else [summary["fits"]])
-        refresh = any("w_shared" not in g or "constant_p_star" not in g["continuous"] for g in groups)
+        refresh = (study.SINGLETON_CONTROL in config and "singleton_global_track" not in summary
+                   or any("w_shared" not in g or "constant_p_star" not in g["continuous"] for g in groups))
     elif not refresh:
-        if name != SYNTHETIC or not root.is_dir():
+        if name == SYNTHETIC and root.is_dir():
+            summary = dict(benchmark=name, saturation=[], fits={}, n_receipts=0)
+        elif study.SINGLETON_CONTROL in config:
+            summary = dict(benchmark=name, saturation=[], fits={"continuous": {}}, n_receipts=0,
+                           blind_predictions=[], singleton_global_track={"cells": [], "plateau_fit": {}})
+        else:
             raise FileNotFoundError(f"No summary or run receipts in {root}")
-        summary = dict(benchmark=name, saturation=[], fits={}, n_receipts=0)
     if refresh:
         summary = analyzer.analyze(analyzer.load_receipts([root]), config=config, truth=truth)
     if summary["benchmark"] != name:
@@ -207,6 +212,12 @@ def plot_status(ax, item, p, envelope, *, blind=False):
     return label
 
 
+def parity_tick(ax, d):
+    if ax.get_xlim()[0] < d < ax.get_xlim()[1]:
+        ax.plot([d, d], [0, 0.06], color=MUTED, lw=0.75, alpha=0.7,
+                transform=ax.get_xaxis_transform(), label="parameter-token-parity")
+
+
 def plot_loss(ax, item, *, blind=False):
     ax.axhline(H_0, ls=":", color=MUTED, lw=0.8, label="uniform-prior")
     rows = item["rungs"]
@@ -231,10 +242,8 @@ def plot_loss(ax, item, *, blind=False):
         # Join only adjacent suppressed rungs to make a dotted tail where present.
         ax.plot(p, np.where(rebound, raw, np.nan), "o:", color=MUTED, alpha=0.55, mfc="none",
                 lw=0.65, ms=3, mew=0.65, label="raw-rebound", zorder=5)
-    d = item["D"]
-    if not blind and ax.get_xlim()[0] < d < ax.get_xlim()[1]:
-        ax.plot([d, d], [0, 0.06], color=MUTED, lw=0.75, alpha=0.7,
-                transform=ax.get_xaxis_transform(), label="parameter-token-parity")
+    if not blind:
+        parity_tick(ax, item["D"])
     return plot_status(ax, item, p, envelope, blind=blind)
 
 
@@ -270,12 +279,12 @@ def marginal_axes(ax, xlim, x_ticks, label):
     style_axes(ax)
 
 
-def plot_scales(ax, items, coordinates, color=KNEE):
+def plot_scales(ax, items, coordinates, color=KNEE, *, scale_key="P_sat"):
     for item, x in zip(items, coordinates, strict=True):
-        active = item.get("role") == "blind" or is_calibration_cell(item)
+        active = scale_key == "P_star_global" or item.get("role") == "blind" or is_calibration_cell(item)
         style = dict(color=color, zorder=4) if active else dict(color=MUTED, alpha=0.28, zorder=1)
         if item["status"] == "ok":
-            p, lo, hi = (item.get(k) for k in ("P_sat", "ci_lo", "ci_hi"))
+            p, lo, hi = (item.get(k) for k in (scale_key, "ci_lo", "ci_hi"))
             if lo is not None:
                 ax.vlines(x, lo, hi, color=style["color"], alpha=0.65 if active else 0.28, lw=0.7)
             ax.plot(x, p, "o", ms=3, **style)
@@ -705,6 +714,123 @@ def plot_blind_row(fig, strip, cells, inventory, items, predictions):
                             label="blind-scores")
 
 
+def singleton_width(m):
+    return f"{int(m) // 1000}k" if m >= 4096 else f"{m:,.0f}"
+
+
+def plot_singleton_scales(fig, slot, track):
+    """Compare all singleton scales, including calibration widths below the 2D token floor."""
+    strip = slot.subgridspec(2, 1, height_ratios=[1, 0.22], hspace=0.40)
+    ax = fig.add_subplot(strip[0], label="singleton-scales")
+    marginal_axes(ax, (6, 750000), [8 * 4**i for i in range(9)], r"Clusters $M$")
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _: singleton_width(value)))
+    ax.set_ylabel(r"$P^*_{\mathrm{global}}$ (parameters)", fontsize=8)
+    ax.axvline(2048, color=PARENT, lw=0.9, ls=":", label="grid-limit")
+    rows = track["cells"]
+    fit = track["plateau_fit"]
+    plateau = fit.get("P_star_global_inf")
+    ax.set_ylim(scale_limits(rows, plateau))
+    if plateau is not None:
+        if fit.get("ci_lo") is not None:
+            ax.axhspan(fit["ci_lo"], fit["ci_hi"], color=GAIN, alpha=0.45, label="plateau-ci95")
+        ax.axhline(plateau, ls="--", color=TEAL, lw=1.1, label="global-plateau")
+    for role, color in (("calibration", TOKEN), (study.SINGLETON_CONTROL, KNEE)):
+        group = [r for r in rows if r["role"] == role]
+        plot_scales(ax, group, [r["M"] for r in group], color, scale_key="P_star_global")
+    if not rows:
+        ax.text(0.75, 0.5, "No singleton measurements", transform=ax.transAxes, ha="center", color=MUTED)
+    ax.legend(handles=[
+        Line2D([], [], color=TOKEN, marker="o", ls="", ms=4, label=r"Grid $n=1$"),
+        Line2D([], [], color=KNEE, marker="o", ls="", ms=4, label=r"Large $M$"),
+        Line2D([], [], color=MUTED, marker="v", mfc="none", ls="", ms=4, label="Upper bound"),
+        Line2D([], [], color=MUTED, marker="^", mfc="none", ls="", ms=4, label="Lower bound"),
+        Line2D([], [], color=TEAL, ls="--", label=r"$O(1)$ plateau"),
+    ], loc="lower left", bbox_to_anchor=(0, 1.02), frameon=False, ncols=5, fontsize=7,
+        borderaxespad=0, handlelength=1.5, columnspacing=1.0)
+
+    note = fig.add_subplot(strip[1])
+    note.set_axis_off()
+    if plateau is None:
+        line = r"$O(1)$ plateau unresolved"
+    else:
+        scope = r"large $M$" if fit["scope"] == "large_M" else r"all $n=1$"
+        line = rf"$P^*_{{\mathrm{{global}},\infty}}={compact(plateau)}$"
+        if fit.get("ci_lo") is not None:
+            line += f"   (95% CI {compact(fit['ci_lo'])}–{compact(fit['ci_hi'])})"
+        line += f"   ·   {fit['n_cells']} cells, {scope}"
+    note.text(0, 0.72, line, transform=note.transAxes, fontsize=8.5, color=TEAL)
+    slope = fit.get("alpha_global")
+    line = r"$\alpha_{\mathrm{global}}$ unresolved" if slope is None else rf"$\alpha_{{\mathrm{{global}}}}={slope:+.3f}$"
+    if fit.get("alpha_global_se") is not None:
+        line += f"   (SE {fit['alpha_global_se']:.3f})"
+    tails = [r["delta_tail_L_F_cal"] for r in rows
+             if r["role"] == study.SINGLETON_CONTROL and r.get("delta_tail_L_F_cal") is not None]
+    tail = f"{np.median(tails):.4f} bits/res" if tails else "n/a"
+    line += r"    ·    Large-$M$ median $\Delta_{\mathrm{tail}} L_F^{\mathrm{cal}}$ " + tail
+    note.text(0, 0.15, line, transform=note.transAxes, fontsize=7.8, color=MUTED)
+
+
+def plot_singletons(fig, slot, cells, inventory, items, track):
+    """Show measured F loss and its rebound directly, without the H envelope or a shared width."""
+    cells = sorted(cells, key=lambda c: c["M"])
+    panel = slot.subgridspec(2, 1, height_ratios=[0.4, 3.5], hspace=0.34)
+    widths = f"{singleton_width(cells[0]['M'])}–{singleton_width(cells[-1]['M'])}"
+    header = fig.add_subplot(panel[0])
+    heading(header, r"c   Pure-singleton global control    $n=1$   ·   $K_{\mathrm{cluster}}=0$"
+            rf"   ·   $M=$ {widths}", r"$P^*_{\mathrm{global}}(M)$    ·    256× beyond $M=2{,}048$")
+    header.legend(handles=[
+        Line2D([], [], color=TEAL, marker=".", label=r"Measured $L_F^{\mathrm{cal}}$"),
+        Patch(facecolor=UNCERTAINTY, label=r"$\mathrm{SE}_{3,F}$ band"),
+        Line2D([], [], color=KNEE, marker="o", ms=4, label=r"$P^*_{\mathrm{global}}$ and 95% CI"),
+        Line2D([], [], color=MUTED, marker="|", ls="", label=r"$P=D$ tick"),
+    ], loc="upper left", bbox_to_anchor=(0, 0), frameon=False, ncols=4, fontsize=7.5, borderaxespad=0)
+    split = panel[1].subgridspec(1, 2, width_ratios=[0.62, 0.38], wspace=0.14)
+    cards = split[0].subgridspec(2, 4, hspace=0.77, wspace=0.23)
+    curves = {}
+    low, high = 3.8, 4.37
+    for cell in cells:
+        name = cell["name"]
+        rows = [r for r in items.get(name, {}).get("rungs", []) if r.get("L_F_cal") is not None]
+        if rows:
+            p = np.array([r["P_total"] for r in rows])
+            y = np.array([r["L_F_cal"] for r in rows])
+            se = np.array([r.get("SE_3_F", r.get("L_F_cal_se")) for r in rows], float)
+            curves[name] = p, y, se
+            low = min(low, np.min(y - np.nan_to_num(se)) - 0.03)
+            high = max(high, np.max(y + np.nan_to_num(se)) + 0.03)
+    for i, cell in enumerate(cells):
+        name = cell["name"]
+        ax = fig.add_subplot(cards[i], label="singleton-ladder")
+        loss_axes(ax, GRID_X, (low, high), DECADES, np.arange(np.ceil(5 * low), 5 * high, 1) / 5)
+        ax.tick_params(labelleft=i % 4 == 0)
+        if i % 4 == 0:
+            ax.set_ylabel(r"$L_F^{\mathrm{cal}}$ (bits/res)", fontsize=7.5)
+        if i >= 4:
+            ax.set_xlabel(P_LABEL, fontsize=7.5)
+        title = f"M = {singleton_width(cell['M'])}" + (" · full 436M" if cell["full_spine"] else "")
+        ax.set_title(title, loc="left", fontsize=8.2, pad=19, fontweight="bold")
+        ax.axhline(H_0, ls=":", color=MUTED, lw=0.8, label="uniform-prior")
+        item = items.get(name)
+        if item is None:
+            ax.set_facecolor(PALE)
+            label = ("Insufficient clusters" if name in inventory.get(study.UNSTAGEABLE, {})
+                     else "Staged" if name in inventory else "Unstaged")
+            ax.text(0.5, 0.5, label, transform=ax.transAxes, ha="center", va="center", color=MUTED)
+            if sizes := inventory.get(name):
+                parity_tick(ax, np.mean(list(sizes.values())))
+            continue
+        parity_tick(ax, item["D"])
+        if name in curves:
+            p, y, se = curves[name]
+            ax.fill_between(p, y - se, y + se, color=UNCERTAINTY, alpha=0.7, linewidth=0, label="se3-f-band")
+            ax.plot(p, y, color=TEAL, lw=1.15, marker=".", ms=2.6, label="unseen-cluster-loss")
+            status = plot_status(ax, item, p, y)
+        else:
+            status = STATUS_LABELS[item["status"]]
+        cell_notes(ax, status, *completion_badge(cell, item, inventory.get(name)))
+    plot_singleton_scales(fig, split[1], track)
+
+
 def truth_axis(ax, xlabel, ylabel, *, log_y=True):
     ax.set(xscale="log", yscale="log" if log_y else "linear", xlabel=xlabel, ylabel=ylabel)
     style_axes(ax, fontsize=7)
@@ -780,6 +906,7 @@ def build_figure(config, inventory, summary, title, *, truth_doc=None, truth=Non
     cells = list(study.study_cells(config))
     grid = [cell for cell in cells if cell["role"] == "calibration"]
     blind = [cell for cell in cells if cell["role"] == "blind"]
+    singletons = [cell for cell in cells if cell["role"] == study.SINGLETON_CONTROL]
     items = {item["dataset"]: item for item in summary["saturation"]}
     alphas = config.get("alphas", [])
     widths, depths = matrix_coordinates(grid, full_matrix)
@@ -790,6 +917,8 @@ def build_figure(config, inventory, summary, title, *, truth_doc=None, truth=Non
         row_heights.append(2.9)
     if blind:
         row_heights.append(7.4)
+    if singletons:
+        row_heights.append(4.8)
     footer = 0.46
     height = sum(row_heights) + 0.29 + footer
     fig = Figure(figsize=(width, height), facecolor="white")
@@ -813,7 +942,9 @@ def build_figure(config, inventory, summary, title, *, truth_doc=None, truth=Non
                   summary["fits"], config, "a   Calibration grid" if blind else "Calibration grid",
                   full_matrix=full_matrix)
         if blind:
-            plot_blind(fig, layout[-1], blind, inventory, items, summary)
+            plot_blind(fig, layout[2], blind, inventory, items, summary)
+        if singletons:
+            plot_singletons(fig, layout[-1], singletons, inventory, items, summary["singleton_global_track"])
     return fig
 
 
