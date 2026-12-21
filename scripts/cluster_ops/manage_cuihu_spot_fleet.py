@@ -25,7 +25,7 @@ from scripts.capacity_scaling.build_scaling_manifest import build_joint_manifest
 from scripts.capacity_scaling.run_capacity_scaling import read_manifest
 from scripts.capacity_scaling.run_spot_queue import find_slots, task_resources
 from src.infosd.capacity_scaling.study import (
-    CONFIGS, INDEX, JOINT_STUDIES, ROOT, TRUTH, is_priority_task, load_config,
+    CONFIGS, FROZEN_STUDIES, INDEX, JOINT_STUDIES, ROOT, TRUTH, is_priority_task, load_config,
 )
 from src.infosd.capacity_scaling.trainer import valid_receipt
 from src.infosd.core.io import write_json_with_sha256
@@ -243,15 +243,15 @@ def worker_command(repo, python, manifest, count, slots_per_gpu, log_dir, name):
 
 
 def current_priority(tasks):
-    return [task for task in tasks if is_priority_task(task)] or tasks
+    eligible = [task for task in tasks if task.get("benchmark") not in FROZEN_STUDIES]
+    return [task for task in eligible if is_priority_task(task)] or eligible
 
 
 def reconcile(client, tasks, prefix, args, stopped, blocked_until=None):
     """Size the fleet against synced receipts and drain managed workers on completion."""
-    pending = []
-    for relative, task in tasks:
-        if not valid_receipt(args.local_receipts / relative):
-            pending.append(task)
+    pending = current_priority(
+        task for relative, task in tasks if not valid_receipt(args.local_receipts / relative)
+    )
     jobs = [job for job in client.jobs(FLEET_PREFIX) if job.get("resource_type") == 1]
     if not pending:
         owned = [job for job in jobs if (job.get("job_name") or "").startswith(prefix)]
@@ -259,7 +259,6 @@ def reconcile(client, tasks, prefix, args, stopped, blocked_until=None):
         for job in active:
             client.stop(job)
         return not active and not any(job["status"] in STOPPING for job in owned)
-    pending = current_priority(pending)
     now = time.time()
     active, blocked = fleet_capacity(jobs, now, blocked_until)
     # A queued job can start between listing and an unconditional stop.
@@ -319,14 +318,16 @@ def file_stamp(paths):
 def synced_inputs(local, inventory_root):
     receipts = {}
     stamps = {}
-    inventories = []
     for benchmark in JOINT_STUDIES:
         root = local / benchmark
-        inventories.append(inventory_root / benchmark / INDEX)
+        inventory = inventory_root / benchmark / INDEX
         receipts[benchmark] = sorted(root.glob("seed_*/*/*/*/*.json"))
         seals = sorted(root.glob("seed_*/*/*/*/*.json.sha256"))
-        stamps[benchmark] = file_stamp([*receipts[benchmark], *seals])
-    return receipts, stamps, file_stamp(inventories)
+        paths = [*receipts[benchmark], *seals]
+        if benchmark not in FROZEN_STUDIES or inventory.is_file():
+            paths.append(inventory)
+        stamps[benchmark] = file_stamp(paths)
+    return receipts, stamps
 
 
 def summary_truth_path(root, benchmark, inventory_dir):
@@ -360,24 +361,21 @@ def run_fleet(client, args, stopped):
             if checkpoint_root is None:
                 checkpoint_root = configured_checkpoint_root(args)
             client.sync_receipts(args.remote_receipts, args.local_receipts)
-            receipts, receipt_stamps, inventory_stamp = synced_inputs(args.local_receipts, args.inventory_root)
-            current = (receipt_stamps, inventory_stamp)
+            receipts, current = synced_inputs(args.local_receipts, args.inventory_root)
             if current != stamp:
                 manifest = build_joint_manifest(
                     output_root=args.remote_receipts, checkpoint_root=checkpoint_root,
                     receipts=args.local_receipts, inventory_root=args.inventory_root,
                     stage="refine", slots_per_gpu=args.slots_per_gpu,
                 )
-                updated = list(receipt_mapping(manifest["tasks"], args.repo, args.remote_receipts))
+                ready = current_priority(manifest["tasks"])
+                updated = list(receipt_mapping(ready, args.repo, args.remote_receipts))
                 if any(task_resources(task, args.slots_per_gpu)[0] > max(SPOT_SPECS) for _, task in updated):
                     raise ValueError("Manifest task cannot fit the largest Spot worker")
-                # Workers can finish a spine before the next sync discovers its
-                # refinements. Release CATH only after a fresh build clears both.
-                ready = current_priority(manifest["tasks"])
                 published = write_json_with_sha256(args.manifest, dict(manifest, tasks=ready))
                 if published != digest:
                     client.upload_manifest(args.manifest, args.remote_manifest, published)
-                    LOG.info("Published %d tasks out of %d remaining", len(ready), len(updated))
+                    LOG.info("Published %d tasks out of %d remaining", len(ready), len(manifest["tasks"]))
                 tasks, stamp, digest = updated, current, published
             done = reconcile(client, tasks, args.job_prefix, args, stopped, blocked_until)
         except RETRYABLE:
@@ -394,7 +392,7 @@ def run_fleet(client, args, stopped):
                         [path for path in (truth_path, Path(f"{truth_path}.sha256")) if path.is_file()]
                         if truth_path is not None else []
                     )
-                    inputs = receipt_stamps[benchmark], file_stamp([inventory / INDEX, *truth])
+                    inputs = current[benchmark], file_stamp(truth)
                     if receipts[benchmark] and inputs != summaries.get(benchmark):
                         refresh_summary(root, benchmark, receipts[benchmark], inventory)
                         summaries[benchmark] = inputs

@@ -256,6 +256,27 @@ def test_surface_guard_keeps_resolved_short_ladders_and_full_unsaturated_spines(
         assert fit["datasets"] == ["full", "gate", "flat"]
 
 
+def test_unfinished_checks_token_parity_without_a_ladder_status():
+    rows = [dict(P_total=p, D=1.2e6, SE_3=0.018,
+                 L_H_cal=canonical_loss(p, 6e5, 0.25, 4.06, 3.9, 1e5) - 0.02 * max(0, math.log(p / 1.2e6)))
+            for p in np.geomspace(1e5, 4e8, 16)]
+    assert not law._unfinished({}, rows, 1e9)
+    assert law._unfinished({}, [dict(r, D=1e9) for r in rows], 1e9)
+
+
+def test_comparison_refits_hill_when_a_partial_ladder_becomes_unsaturated():
+    rows = [dict(P_total=p, SE=0.002, L_H_cal=canonical_loss(p, 1e6, 0.5, 4.2, 3.4))
+            for p in np.geomspace(P_MIN, 4e8, 16)]
+    cells = [dict(dataset=str(m), D=m * 1e6, cluster_counts=[8] * m, status="ok", rungs=rows[:10] if m == 1 else rows)
+             for m in (1, 2, 3)]
+    initial = law.fit_continuous_capacity_surface(cells)
+    assert initial["datasets"] == ["1", "2", "3"]
+    cells[0]["status"] = "refused_unsaturated"
+    fits = law.compare_capacity_surfaces(cells, [], clustered_hill=initial)
+    assert all(fit["datasets"] == ["2", "3"] and fit["status"] == "refused_insufficient_data"
+               for fit in fits.values())
+
+
 def test_token_exponent_and_global_scale_bounds():
     cells = []
     for d in np.geomspace(1e6, 1e9, 10):
@@ -543,13 +564,22 @@ def test_sparse_brackets_and_slice_intervals(tmp_path, monkeypatch):
     assert law._global_loss_bracket(ladders, widths) is None
 
 
+def test_shared_width_requires_an_accepted_collapse_and_positive_finite_width():
+    assert law.shared_width({}) is None
+    assert law.shared_width({"collapse": {"params": {"w": 0.2}}}) is None
+    assert law.shared_width({"collapse": {"status": "refused_unidentified", "params": {"w": 0.2}}}) is None
+    for params in ({}, {"w": 0}, {"w": -1}, {"w": math.inf}, {"w": math.nan}):
+        assert law.shared_width({"collapse": {"status": "ok", "params": params}}) is None
+    assert law.shared_width({"collapse": {"status": "ok", "params": {"w": 0.2}}}) == 0.2
+
+
 def test_analysis_shares_calibrated_width_with_context_and_blind_ladders(tmp_path):
     from scripts.capacity_scaling.analyze_capacity_scaling import analyze
     from src.infosd.capacity_scaling.study import study_cells
 
-    grid = dict(breadth_depths=[4, 8, 16, 32], depth_widths=[1024],
-                breadth=dict(coarse_anchor=[512, 1024, 2048], fine_fill=[]),
-                depth=dict(coarse_anchor=[4, 8, 16, 32], fine_fill=[]))
+    grid = dict(breadth_depths=[4, 8, 12, 32], depth_widths=[1024],
+                breadth=dict(coarse_anchor=[512], fine_fill=[1024, 1536]),
+                depth=dict(coarse_anchor=[8, 32], fine_fill=[4, 12]))
     config = dict(benchmark="mmseqs_natural", grid=grid, blind=dict(D_cal=1_000, multipliers=[8]),
                   arch="dense_transformer", objective="mlm_15", data_root=str(tmp_path), seed=1)
     receipts = []
@@ -566,9 +596,9 @@ def test_analysis_shares_calibrated_width_with_context_and_blind_ladders(tmp_pat
     fits = summary["fits"]
     surface = fits["continuous"]["clustered_hill"]
     assert surface["collapse"]["params"]["w"] == pytest.approx(0.45)
-    assert fits["w_shared"] == 0.25 and law.shared_width({}) is None
-    assert law.shared_width({"collapse": {"params": {"w": 0.2}}}) == 0.2
+    assert fits["w_shared"] == 0.25
     assert fits["intra_cluster"][1024]["alpha"] == pytest.approx(0.7)
+    assert "mmseqs_natural_M1536_n12" in surface["datasets"]
     assert surface["collapse"]["n_resolved_p_star"] == len(surface["datasets"]) == 11
     assert len(fits["joint"]["predictions"]) == 11
     assert len(summary["saturation"]) == 13 and len(surface["blind"]) == 1
@@ -593,7 +623,7 @@ def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(t
         config.pop(section)
     config["moe_sweep"] = dict(config["moe_sweep"], anchors={"M2048_n32": "rung1"})
     config["grid"] = dict(breadth_depths=[32], depth_widths=[4096],
-                          breadth=dict(coarse_anchor=[8, 128, 512, 2048], fine_fill=[]),
+                          breadth=dict(coarse_anchor=[8, 128, 512, 2048], fine_fill=[256, 1024]),
                           depth=dict(coarse_anchor=[1, 8], fine_fill=[]))
     receipts, truth = [], {}
     for cell in study_cells(config):
@@ -601,6 +631,11 @@ def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(t
         s = {1: 0.0, 8: 0.3, 32: 0.8}[n]
         k = 4 * m * prior * s
         scale, level = 7e4 + k / 0.03, 3.9 - 1.1 * s
+        sizes = np.geomspace(5.6e4, 4e8, 14)
+        if m == 256:  # A flat tail alone would admit this unfinished ladder.
+            sizes, scale = sizes[:7], 1e5
+        if m == 1024:  # Shallow plateau despite high analytical saturation.
+            scale, level = 1e5, 3.95
         truth[1.0, m, n] = {0: dict(D_tokens=m * n * length, K_cluster_true_bits=k, K_reuse_true_bits=k + 80,
                                     delta_h_reuse_star=1.4, distinct_motif_tables=4 * m,
                                     archetype_prior_bits=prior)}
@@ -609,7 +644,7 @@ def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(t
                  P_total=p, D=m * n * length, seed=config["seed"], cluster_counts=[n] * m, SE_3=0.002, L_F_cal=4.1,
                  L_T=2.0, L_H_cal=canonical_loss(p, scale, 0.45, 4.2, level, 5.6e4),
                  config=dict(role="calibration"))
-            for i, p in enumerate(np.geomspace(5.6e4, 4e8, 14))
+            for i, p in enumerate(sizes)
         )
     # Fixed-active expert receipts on the anchor stay out of the dense ladder and feed the sweep table.
     anchor = next(r for r in receipts if r["dataset"].endswith("M2048_n32") and r["rung"] == "rung1")
@@ -620,7 +655,7 @@ def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(t
         ))
     summary = analyze(receipts, config=config, truth=truth, bootstrap_draws=25)
     statuses = {row["dataset"]: row["status"] for row in summary["saturation"]}
-    assert "refused_unsaturated" in statuses.values() and len(statuses) == 6
+    assert "refused_unsaturated" in statuses.values() and len(statuses) == 8
     sweep, = summary["moe_sweep"]
     assert sweep["dataset"] == anchor["dataset"] and sweep["n_experts"] == [2, 4, 8, 16, 32, 64]
     # The anchor's dense ladder stops below its knee here, so there is no matched scale to exchange against.
@@ -630,10 +665,20 @@ def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(t
             "mdl_tracking"} <= summary.keys()
     assert {"L_F_cal", "L_T"} <= summary["saturation"][0]["rungs"][0].keys()
     demand = summary["demand_surface"]
-    # The smallest cell remains visible but cannot influence any calibration or score.
-    active = {name for name in statuses if not name.endswith("M8_n32")}
-    assert set(demand["linear"]["datasets"]) == active
-    assert len(summary["mdl_tracking"]["cells"]) == sum(statuses[name] == "ok" for name in active) < 5
+    # The small, partial and pre-ignition ladders remain visible outside the comparison.
+    partial, = [name for name in statuses if name.endswith("M256_n32")]
+    stalled, = [name for name in statuses if name.endswith("M1024_n32")]
+    assert statuses[partial] == "refused_insufficient_rungs"
+    assert demand["free"]["excluded_pre_ignition"] == [stalled]
+    measurable = [name for name in statuses if not name.endswith("M8_n32")]
+    active = [name for name in measurable if name not in (partial, stalled)]
+    surfaces = list(summary["fits"]["1.0"]["continuous"].values())
+    for group in (demand, demand["by_alpha"]["1.0"]):
+        surfaces.extend([group["free"], group["linear"]])
+    for fit in surfaces:
+        assert fit["datasets"] == active and fit["n_rungs"] == 14 * len(active)
+        assert set(fit["collapse"]["L_inf"]) == set(active)
+    assert len(summary["mdl_tracking"]["cells"]) == sum(statuses[name] == "ok" for name in measurable)
     assert demand["linear"]["collapse"]["params"]["c"] == pytest.approx(0.03, rel=1e-3)
     assert demand["eta_test"]["collapse"]["eta"] == pytest.approx(1, rel=1e-3)
     assert set(demand["by_alpha"]) == {"1.0"}

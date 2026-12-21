@@ -14,6 +14,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from src.infosd.capacity_scaling.scaling_law import (
+    MAX_SLICE_BASELINE,
     aggregate_multiseed_rungs,
     compare_capacity_surfaces,
     compare_demand_capacity_surfaces,
@@ -186,15 +187,26 @@ def average_truth(groups, measurements):
     return truth
 
 
-def demand_surfaces(items, truth, alphas):
-    """Fit the analytical-demand surface to every rung of every cell, then to each alpha alone."""
+def _surface_records(items, truth):
+    """Use the same measured cells and analytical inputs for all compared surfaces."""
+    calibration = [r for r in items if is_calibration_cell(r) and r["rungs"]]
+    if not truth:
+        return calibration
     records = []
-    for item in items:
+    for item in calibration:
         cell = truth.get((item["alpha"], item["M"], item["n"]))
-        if cell and item["rungs"]:
+        if cell:
             prior = cell["distinct_motif_tables"] * cell["archetype_prior_bits"]
             records.append(dict(item, K_cluster_true_bits=cell["K_cluster_true_bits"],
                                 saturation_true=cell["K_cluster_true_bits"] / prior))
+    return records
+
+
+def demand_surfaces(items, truth, alphas):
+    """Fit the analytical-demand surface to the pooled calibration cells and each alpha alone."""
+    if not truth:
+        return None
+    records = _surface_records(items, truth)
     if not records:
         return None
     return dict(**compare_demand_capacity_surfaces(records), by_alpha={
@@ -281,24 +293,33 @@ def ladder_metadata(rows, cell, config):
                 D_by_seed={i: seeds[i][1] for i in indices})
 
 
-def study_fits(items, config, *, clustered_hill=None):
-    calibration = [r for r in items if is_calibration_cell(r) and r["rungs"]]
+def study_fits(items, config, *, clustered_hill=None, truth=None):
+    calibration = _surface_records(items, truth)
     blind = [r for r in items if r["role"] == "blind" and r["rungs"]]
     continuous = compare_capacity_surfaces(calibration, blind, clustered_hill=clustered_hill)
     surface = continuous["clustered_hill"]
-    alpha = surface.get("collapse", {}).get("params", {}).get("alpha", 1.0)
+    collapse = surface.get("collapse", {})
+    params = collapse.get("params", {})
+    alpha = params.get("alpha", 1.0)
+    max_baseline = MAX_SLICE_BASELINE
+    if collapse.get("status") == "ok" and params.get("K_global_over_c") is not None:
+        max_baseline = max(max_baseline, 1.25 * params["K_global_over_c"])
     accepted = [r for r in calibration if r["status"] == "ok" and r["se_ln_p_sat"] is not None and "M" in r]
     grid = config["grid"]
     inter = {
-        n: fit_inter_cluster_slice_power_law([r for r in accepted if r["n"] == n and r["breadth"]])
+        n: fit_inter_cluster_slice_power_law(
+            [r for r in accepted if r["n"] == n and r["breadth"]], max_baseline=max_baseline
+        )
         for n in grid["breadth_depths"]
     }
     intra = {
-        m: fit_intra_cluster_slice_hill([r for r in accepted if r["M"] == m and r["depth"]], alpha=alpha)
+        m: fit_intra_cluster_slice_hill(
+            [r for r in accepted if r["M"] == m and r["depth"]], alpha=alpha, max_baseline=max_baseline
+        )
         for m in grid["depth_widths"]
     }
     return dict(inter_cluster=inter, intra_cluster=intra, joint=fit_clustered_scaling_law(accepted),
-                continuous=continuous, w_shared=shared_width(surface))
+                continuous=continuous, w_shared=shared_width(clustered_hill if clustered_hill is not None else surface))
 
 
 def blind_contrasts(items):
@@ -377,15 +398,21 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
                            **{k: v for k, v in cell.items() if k != "name"}, **metadata,
                            rungs=aggregate_multiseed_rungs(rows))
 
+    synthetic = [r for r in items.values() if "alpha" in r and is_calibration_cell(r)]
+    cell_truth = average_truth(truth or {}, synthetic)
+
     def fit_cohort(cohort):
-        surface = fit_continuous_capacity_surface([r for r in cohort if is_calibration_cell(r)])
+        for item in cohort:
+            preliminary = estimate_saturation_scale(item["rungs"], bootstrap_draws=0, min_rungs=min_rungs)
+            item["status"] = preliminary["status"]
+        surface = fit_continuous_capacity_surface(_surface_records(cohort, cell_truth))
         width = shared_width(surface)
         for item in cohort:
             item.update(estimate_saturation_scale(item["rungs"], fixed_width=width, bootstrap_draws=bootstrap_draws,
                                                   min_rungs=min_rungs))
             item["rungs"] = [{k: r[k] for k in ("rung", "P_total", "L_H_cal", "L_F_cal", "L_T", "SE_3", "SEM",
                                                 "n_seeds", "seeds") if k in r} for r in item["rungs"]]
-        return study_fits(cohort, config, clustered_hill=surface)
+        return study_fits(cohort, config, clustered_hill=surface, truth=cell_truth)
 
     alpha_values = config.get("alphas", [])
     if alpha_values:
@@ -393,8 +420,6 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
                 for alpha in alpha_values}
     else:
         fits = fit_cohort(list(items.values()))
-    synthetic = [r for r in items.values() if "alpha" in r and is_calibration_cell(r)]
-    cell_truth = average_truth(truth or {}, synthetic)
     demand = demand_surfaces(synthetic, cell_truth, alpha_values)
     surfaces, predictions = surface_tables(fits, demand)
     return dict(

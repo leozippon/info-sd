@@ -23,11 +23,11 @@ from src.infosd.capacity_scaling.scaling_law import (
     shared_width,
 )
 from src.infosd.capacity_scaling.study import (
-    DEFAULT_CONFIG,
     CONFIGS,
+    DEFAULT_CONFIG,
+    FROZEN_STUDIES,
     INDEX,
     JOINT_STUDIES,
-    MAX_SEQUENCE_LENGTH,
     MIN_CALIBRATION_TOKENS,
     MOE_SWEEP,
     P0_STUDIES,
@@ -40,6 +40,7 @@ from src.infosd.capacity_scaling.study import (
     moe_sweep_variants,
     read_sealed_json,
     seed_count,
+    seed_token_bound,
     select_cells,
     staged_cells,
     study_cells,
@@ -50,6 +51,7 @@ from src.infosd.core.io import write_json_with_sha256
 
 
 TOP_RUNGS = LADDER_RUNGS[-3:]
+HILL_SLOPE_DEPTHS = (12, 24, 48, 96)
 
 
 def rung_counts(config):
@@ -154,11 +156,25 @@ def turning_tasks(config, cell, measured, root, spine, *, fixed_width=None, rows
 
 
 def large_refinement(cell):
-    return cell.get("M") in (512, 1024, 2048) and 16 <= cell["n"] <= 256
+    return cell.get("n") in HILL_SLOPE_DEPTHS or (cell.get("M", 0) >= 512 and 12 <= cell["n"] <= 384)
+
+
+def refinement_order(cell):
+    return cell.get("n") not in HILL_SLOPE_DEPTHS, -cell.get("M", 0)
+
+
+def hill_midpoint(cell):
+    return cell["role"] == "calibration" and cell["n"] in HILL_SLOPE_DEPTHS
+
+
+def base_order(cell, task):
+    if hill_midpoint(cell):
+        return 0, -cell["M"], cell["n"], LADDER_RUNGS.index(task["rung"]), task["seed_idx"]
+    return 3 - completes_right_edge(cell) - (task["rung"] in TOP_RUNGS), -cell.get("M", 0)
 
 
 def prioritize_early_spine(config, cells, tasks, inventory, root, spine):
-    """Finish CATH right-edge and censored ladders first within Priority 2."""
+    """Finish right-edge and censored ladders first in an explicit CATH study."""
     policy = config["early_spine"]
     upper = spine[policy["from_rung"]]
     threshold = spine[policy["censoring_rung"]]
@@ -247,9 +263,7 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
         measured = inventory.get(name, {})
         if any(value < 1 for value in measured.values()):
             raise ValueError(f"Invalid staged residue count for {name}")
-        # A calibration ladder needs three eligible seeds. For an unstaged
-        # cell the longest possible sequence gives a safe upper bound.
-        d = min(measured.values()) if measured else cell.get("M", 0) * cell.get("n", 0) * MAX_SEQUENCE_LENGTH
+        d = seed_token_bound(cell, inventory)
         if cell["role"] == "calibration" and d < MIN_CALIBRATION_TOKENS:
             continue
         expected = {str(i) for i in range(seed_count(cell, d)) if i in seeds}
@@ -276,20 +290,21 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
             task = make_task(config, cell, i, rung, p, measured[str(i)], slots_per_gpu)
             if not valid_receipt(receipt_path(root, config, name, i, rung)):
                 tasks.append(task)
+    by_name = {c["name"]: c for c in cells}
     if stage == "refine":
-        front = {c["name"] for c in cells if large_refinement(c)}
-        tasks.sort(key=lambda task: task["dataset"] not in front)
+        order = {name: (not large_refinement(c), *refinement_order(c)) for name, c in by_name.items()}
+        tasks.sort(key=lambda task: order[task["dataset"]])
     elif "early_spine" in config:
         prioritize_early_spine(config, cells, tasks, inventory, root, spine)
-    elif edge := {c["name"] for c in cells if completes_right_edge(c)}:
-        tasks.sort(key=lambda task: 2 - (task["dataset"] in edge) - (task["rung"] in TOP_RUNGS))
+    else:
+        tasks.sort(key=lambda task: base_order(by_name[task["dataset"]], task))
     return dict(benchmark=config["benchmark"], wave=wave or "all", stage=stage,
                 tasks=tasks, saturated_depth_cells=[], unrefined_cells=waiting, unstageable_cells=excluded,
                 pending_staging=sorted(pending))
 
 
 def interleave(*groups):
-    """Distribute each study's tasks across the wave in proportion to its remaining ladder."""
+    """Distribute each study's tasks across a tied priority in proportion to its remaining ladder."""
     ranked = [
         ((i + 0.5) / len(tasks), task)
         for tasks in groups
@@ -298,33 +313,42 @@ def interleave(*groups):
     return [task for _, task in sorted(ranked, key=lambda entry: entry[0])]
 
 
-def joint_waves(config, base, refined, options):
-    """Interleave large and other refinements, early and late base tasks, then CATH."""
-    if config["benchmark"] not in P0_STUDIES:
-        return [], [], [], [], [*refined, *base]
+def merge_wave(*groups):
+    """Respect width and rung order across studies, interleaving only equal priorities."""
+    return [
+        task
+        for key in sorted(set().union(*groups))
+        for task in interleave(*(group.get(key, ()) for group in groups))
+    ]
 
+
+def joint_waves(config, base, refined, options, *, grouped=False):
+    """Prioritize refinements, Hill midpoints, early base tasks and remaining fine fills."""
+    waves = tuple(defaultdict(list) for _ in range(5))
+    if config["benchmark"] not in P0_STUDIES or config["benchmark"] in FROZEN_STUDIES:
+        return waves if grouped else ([], [], [], [], [])
+
+    large, other, midpoints, early, late = waves
     cells = {cell["name"]: cell for cell in study_cells(config)}
-    large, other = [], []
     for task in refined:
-        (large if large_refinement(cells[task["dataset"]]) else other).append(task)
-    ignition = []
-    if "ignition_gate" in config:
-        ignition = build_manifest(config, "ignition_gate", **options)["tasks"]
-    covered = {task["output_path"] for task in ignition}
-    early, late = [], []
-    for task in base:
-        if task["output_path"] in covered:
-            continue
         cell = cells[task["dataset"]]
-        finish_edge = completes_right_edge(cell) or (
-            config["benchmark"] == "mmseqs_natural" and task["rung"] in TOP_RUNGS
-        )
-        if finish_edge or "coarse_anchor" in cell["waves"] or cell["role"] == "blind":
-            early.append(task)
+        group = large if large_refinement(cell) else other
+        group[refinement_order(cell)].append(task)
+
+    ignition = set()
+    if "ignition_gate" in config:
+        ignition = {t["output_path"] for t in build_manifest(config, "ignition_gate", **options)["tasks"]}
+    for task in base:
+        cell = cells[task["dataset"]]
+        if hill_midpoint(cell):
+            midpoints[base_order(cell, task)].append(task)
+        elif cell["role"] == "blind" or task["output_path"] in ignition:
+            early[0, 0].append(task)
+        elif cell["M"] >= 512 or "coarse_anchor" in cell["waves"]:
+            early[1, -cell["M"]].append(task)
         else:
-            late.append(task)
-    early.sort(key=lambda task: task["role"] != "blind")
-    return large, other, ignition + early, late, []
+            late[-cell["M"]].append(task)
+    return waves if grouped else tuple(merge_wave(wave) for wave in waves)
 
 
 def build_joint_manifest(
@@ -339,29 +363,38 @@ def build_joint_manifest(
     for benchmark in JOINT_STUDIES:
         config = load_config(CONFIGS / f"{benchmark}_study.json")
         config.update(output_root=str(output_root / benchmark), checkpoint_root=str(checkpoint_root / benchmark))
-        inventory = (
-            json.loads((Path(inventory_root) / benchmark / INDEX).read_text())
-            if inventory_root is not None else staged_cells(config)
-        )
+        index = Path(inventory_root) / benchmark / INDEX if inventory_root is not None else None
+        if index is None:
+            inventory = staged_cells(config)
+        elif benchmark in FROZEN_STUDIES and not index.exists():
+            inventory = {}
+        else:
+            inventory = json.loads(index.read_text())
+        if benchmark in FROZEN_STUDIES:
+            milestones[benchmark] = {
+                "frozen": True, "saturated_depth_cells": [], "unrefined_cells": [],
+                "unstageable_cells": inventory.get(UNSTAGEABLE, {}), "pending_staging": [],
+            }
+            continue
         options = dict(receipts=receipts / benchmark, slots_per_gpu=slots_per_gpu, inventory=inventory,
                        defer_unstaged=True)
         base = build_manifest(config, **options)
         refined = build_manifest(config, stage="refine", **options) if stage == "refine" else {"tasks": []}
-        waves.append(joint_waves(config, base["tasks"], refined["tasks"], options))
+        waves.append(joint_waves(config, base["tasks"], refined["tasks"], options, grouped=True))
         milestones[benchmark] = {
             "saturated_depth_cells": base["saturated_depth_cells"],
             "unrefined_cells": refined.get("unrefined_cells", []),
             "unstageable_cells": base["unstageable_cells"],
             "pending_staging": base["pending_staging"],
         }
-    tasks = list(chain.from_iterable(interleave(*wave) for wave in zip(*waves, strict=True)))
+    tasks = list(chain.from_iterable(merge_wave(*wave) for wave in zip(*waves, strict=True)))
     return dict(benchmark="joint", wave="all", stage=stage, studies=milestones, tasks=tasks)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--study", "--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--joint", action="store_true", help="Build both P0 studies and the P1 study")
+    parser.add_argument("--joint", action="store_true", help="Schedule active studies and report frozen study milestones")
     parser.add_argument("--data-root", type=Path)
     parser.add_argument("--output-root", type=Path)
     parser.add_argument("--checkpoint-root", type=Path)

@@ -60,9 +60,11 @@ The three-tier likelihood benchmark measures training loss $L_T$, calibrated see
 
 ## Clustered capacity benchmarks
 
-The synthetic, curated CATH/Pfam, and MMseqs2 natural studies share a $9\times9$ grid. Calibration uses three paired seeds with at least one million residues each. Smaller historical cells remain visible in gray. The synthetic study also retains its 18 completed cells at depths 1,024 and 2,048. The 11 MMseqs2 blind targets include whole-cluster draws, capped and pruned controls, and three sequence-random draws.
+The synthetic and MMseqs2 natural studies use $15\times15$ grids. CATH/Pfam remains at $9\times9$. Calibration uses three paired seeds with at least one million residues each. Smaller historical cells remain visible in gray. The synthetic study also retains its 18 completed cells at depths 1,024 and 2,048. The 11 MMseqs2 blind targets include whole-cluster draws, capped and pruned controls, and three sequence-random draws.
 
-Each cohort fits a Hill surface using effective depth $n_{\mathrm{eff},m}=1+M_+^{1-\alpha}(n_m-1)$, where $M_+$ counts clusters with more than one sample. The fitted transition width, capped at 0.25, is shared across the cohort’s individual ladder fits. The joint fleet completes synthetic and MMseqs2 ladders and their refinements in $[0.45P^*,2.2P^*]$ before starting CATH/Pfam. A queued Spot worker pauses new submissions.
+Each cohort fits a Hill surface using effective depth $n_{\mathrm{eff},m}=1+M_+^{1-\alpha}(n_m-1)$, where $M_+$ counts clusters with more than one sample. The fitted transition width, capped at 0.25, is shared across the cohort’s individual ladder fits. The joint fleet schedules only synthetic and MMseqs2 work. It prioritizes refinements in $[0.45P^*,2.2P^*]$, then base ladders at depths 12, 24, 48 and 96, starting with the widest cells. A queued Spot worker pauses new submissions. CATH/Pfam receipt syncing and summary updates continue for Figure 8.
+
+Figures 7–9 show a $9\times9$ matrix of anchor curves. The slices and collapse plots include midpoint measurements, and the surface fits use all eligible cells. Run `python scripts/capacity_scaling/plot_scaling_grids.py --full-matrix` to export the synthetic and MMseqs2 diagnostic grids as PDF and PNG.
 
 The synthetic pool has 384-residue chains in eight 48-site domains. Each domain holds two universal header anchors, eight rooted directed conditional stars of one root and four leaves, and six family signature sites. Its analytical demand and Bayes losses are exact and are sealed with the Gate 1 audit by `stage_clustered_benchmarks.py --truth-output`.
 

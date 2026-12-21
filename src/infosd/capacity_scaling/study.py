@@ -16,9 +16,11 @@ MMSEQS_CONFIG = CONFIGS / "mmseqs_natural_study.json"
 MIN_CALIBRATION_TOKENS = 1_000_000
 MAX_SEQUENCE_LENGTH = 384
 P0_STUDIES = ("mmseqs_natural", "synthetic_benchmark")
+FROZEN_STUDIES = ("cath_pfam_benchmark",)
 JOINT_STUDIES = (*P0_STUDIES, "cath_pfam_benchmark")
 INDEX = "staged_datasets.json"
 UNSTAGEABLE = "unstageable_cells"
+BELOW_FLOOR = "below_floor_cells"
 TRUTH = "synthetic_domain_true_demand.json"
 GRID_WAVES = ("coarse_anchor", "fine_fill")
 PILOT_WAVE = "gate2_pilot"
@@ -134,10 +136,20 @@ def cell_directory(name, seed_idx):
 def staged_cells(config):
     path = Path(config["data_root"]) / INDEX
     inventory = json.loads(path.read_text()) if path.exists() else {}
-    if excluded := inventory.get(UNSTAGEABLE):
+    if UNSTAGEABLE in inventory or BELOW_FLOOR in inventory:
         names = {cell["name"] for cell in study_cells(config)}
-        inventory[UNSTAGEABLE] = {k: v for k, v in excluded.items() if k in names}
+        for key in (UNSTAGEABLE, BELOW_FLOOR):
+            if key in inventory:
+                inventory[key] = {k: v for k, v in inventory[key].items() if k in names}
     return inventory
+
+
+def seed_token_bound(cell, inventory):
+    """Bound the smallest seed by measured counts, or by sequence length before sampling."""
+    name = cell["name"]
+    upper = cell.get("M", 0) * cell.get("n", 0) * MAX_SEQUENCE_LENGTH
+    measured = inventory.get(name, {})
+    return inventory.get(BELOW_FLOOR, {}).get(name, min(measured.values(), default=upper))
 
 
 def read_sealed_json(path):

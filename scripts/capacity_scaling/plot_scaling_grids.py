@@ -29,7 +29,6 @@ from src.infosd.capacity_scaling.scaling_law import (
     is_calibration_cell,
     saturation_curve,
 )
-from src.infosd.capacity_scaling.study import MAX_SEQUENCE_LENGTH, MIN_CALIBRATION_TOKENS
 from src.infosd.synthetic_pool.true_demand import domain_information_bits
 
 RESULTS = ROOT / "results/capacity_scaling"
@@ -60,6 +59,8 @@ SURFACE_STYLES = {
 }
 ALPHA_COLORS = (TOKEN, HILL, TEAL)
 
+ANCHOR_WIDTHS = (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
+ANCHOR_DEPTHS = (1, 4, 8, 16, 32, 64, 128, 256, 512)
 GRID_X = (3.5e4, 6.5e8)
 BLIND_X = (3.5e4, 2.8e9)
 BLIND_Y = (3.22, 4.38)
@@ -452,18 +453,27 @@ def heading(ax, title, detail=""):
     ax.text(1, 0.52, detail, transform=ax.transAxes, fontsize=8, ha="right", color=MUTED, va="center")
 
 
-def plot_grid(fig, slot, cells, inventory, items, fits, config, title):
-    """Arrange the planned cells and the canonical fixed-depth and fixed-width slices."""
-    widths = sorted({c["M"] for c in cells})
-    depths = sorted({c["n"] for c in cells})
+def matrix_coordinates(cells, full_matrix):
+    """Keep retained depth-only measurements out of the rectangular matrix."""
+    widths = sorted({c["M"] for c in cells if c["breadth"]})
+    depths = sorted({c["n"] for c in cells if c["breadth"]})
+    if not full_matrix:
+        widths = [m for m in widths if m in ANCHOR_WIDTHS] or widths
+        depths = [n for n in depths if n in ANCHOR_DEPTHS] or depths
+    return widths, depths
+
+
+def plot_grid(fig, slot, cells, inventory, items, fits, config, title, *, full_matrix=False):
+    """Restrict only the mini-curves to anchors. All measurements still inform the slices and collapse."""
+    all_widths = sorted({c["M"] for c in cells})
+    all_depths = sorted({c["n"] for c in cells})
+    widths, depths = matrix_coordinates(cells, full_matrix)
     n_rows, n_cols = len(depths), len(widths)
     facet = slot.subgridspec(n_rows + 4, n_cols + 1, hspace=0.77, wspace=0.37,
                             height_ratios=[0.43, 0.27, *([1] * n_rows), 0.07, 2.70],
                             width_ratios=[1] * n_cols + [2.25])
     heading(fig.add_subplot(facet[0, :]), title)
     by_coord = {(c["M"], c["n"]): c for c in cells}
-    row_first = {n: min(c["M"] for c in cells if c["n"] == n) for n in depths}
-    column_last = {m: max(c["n"] for c in cells if c["M"] == m) for m in widths}
     plotted_rungs = [rung for item in items.values() for rung in item["rungs"]]
     low = min([2.95] + [r["L_H_cal"] - r["SE_3"] - 0.05 for r in plotted_rungs])
     high = max([4.48] + [r["L_H_cal"] + r["SE_3"] + 0.04 for r in plotted_rungs]
@@ -476,8 +486,8 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title):
 
     ax = fig.add_subplot(facet[1, -1])
     ax.set_axis_off()
-    ax.text(0, 0.85, r"Inter-cluster $P^*(M)$" + "\n" + r"$(K_{\mathrm{global}}+A\,[M\,s(n_{\mathrm{eff}})]^{\alpha})/c$",
-            transform=ax.transAxes, weight="bold", va="top", linespacing=1.25)
+    ax.text(0, 0.5, r"Inter-cluster $P^*(M)$" + "\n" + r"$(K_{\mathrm{global}}+A\,[M\,s(n_{\mathrm{eff}})]^{\alpha})/c$",
+            transform=ax.transAxes, weight="bold", va="center", linespacing=1.25)
 
     for i, n in enumerate(depths, start=2):
         box = facet[i, 0].get_position(fig)
@@ -489,7 +499,7 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title):
             name = cell["name"]
             ax = fig.add_subplot(facet[i, j])
             loss_axes(ax, GRID_X, (low, high), DECADES, (2.5, 3, 3.5, 4))
-            ax.tick_params(labelleft=m == row_first[n], labelbottom=n == column_last[m])
+            ax.tick_params(labelleft=m == widths[0], labelbottom=n == depths[-1])
             item = items.get(name)
             if item is not None:
                 below_floor = not is_calibration_cell(item)
@@ -499,8 +509,7 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title):
                     status = "D < 1M"
                 cell_notes(ax, status, badge, complete)
             else:
-                sizes = inventory.get(name, {})
-                below_floor = min(sizes.values(), default=MAX_SEQUENCE_LENGTH * m * n) < MIN_CALIBRATION_TOKENS
+                below_floor = study.seed_token_bound(cell, inventory) < study.MIN_CALIBRATION_TOKENS
                 ax.set_facecolor(PALE)
                 label = ("Insufficient clusters" if name in inventory.get(study.UNSTAGEABLE, {})
                          else "D < 1M" if below_floor
@@ -516,17 +525,20 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title):
             slab = [item for item in items.values() if item["n"] == n and item["breadth"]]
             fit = fits.get("inter_cluster", {})
             ax = fig.add_subplot(facet[i, -1])
-            plot_slice(ax, slab, widths, "M", fit.get(str(n), fit.get(n, {"status": "refused_insufficient_data"})))
-            if n != max(config["grid"]["breadth_depths"]):
+            plot_slice(ax, slab, all_widths, "M", fit.get(str(n), fit.get(n, {"status": "refused_insufficient_data"})))
+            if n != depths[-1]:
                 ax.set_xlabel("")
 
+    # Small custom grids still need room for the equation and calibration table.
+    bottom_row = facet if n_cols >= 9 else facet[-1, :-1].subgridspec(1, 9)
     for j, m in enumerate(widths):
         if m in config["grid"]["depth_widths"]:
             slab = [item for item in items.values() if item["M"] == m and item["depth"]]
             fit = fits.get("intra_cluster", {})
             # Center the lower plot under its column while adding room for log ticks.
-            ax = fig.add_subplot(facet[-1, j])
-            depth_range = [n for n in depths if (m, n) in by_coord and by_coord[m, n]["depth"]]
+            column = j if n_cols >= 9 else 6 + config["grid"]["depth_widths"].index(m)
+            ax = fig.add_subplot(bottom_row[-1, column])
+            depth_range = [n for n in all_depths if (m, n) in by_coord and by_coord[m, n]["depth"]]
             plot_slice(ax, slab, depth_range, "n", fit.get(str(m), fit.get(m, {"status": "refused_insufficient_data"})),
                        width=m)
 
@@ -540,15 +552,16 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title):
     space = facet[-2, 0].get_position(fig)
     fig.text((left.x0 + right.x1) / 2, (space.y0 + space.y1) / 2, P_LABEL, ha="center", va="center")
 
-    ax = fig.add_subplot(facet[-1, 0:2])
+    ax = fig.add_subplot(bottom_row[-1, 0:2])
     ax.set_axis_off()
     ax.text(0, 0.87, "Intra-cluster Hill", transform=ax.transAxes, weight="bold")
     ax.text(0, 0.61, r"$s(n_{\mathrm{eff}})=\frac{(n_{\mathrm{eff}}-1)^k}{(n_{\mathrm{eff}}-1)^k+(n_{50}-1)^k}$",
             transform=ax.transAxes, fontsize=8, color=MUTED)
     ax.text(0, 0.37, r"$n_{\mathrm{eff}}=1+M^{1-\alpha}(n-1)$", transform=ax.transAxes, fontsize=8, color=MUTED)
     ax.text(0, 0.15, STAR_LABEL, transform=ax.transAxes, fontsize=7, color=MUTED)
+    summary = bottom_row[-1, 3:8] if n_cols == 15 else bottom_row[-1, 2:5]
     plot_collapse(fig.add_subplot(facet[-1, -1]), list(items.values()),
-                  fits.get("continuous", {}), fig.add_subplot(facet[-1, 2:5]))
+                  fits.get("continuous", {}), fig.add_subplot(summary))
 
 
 def legend(ax, handles, *, ncol, location="lower left"):
@@ -761,13 +774,15 @@ def plot_demand(fig, slot, config, summary, truth_doc, truth):
         ax.set_title("Measured scales and demand surface", loc="left", fontsize=8)
 
 
-def build_figure(config, inventory, summary, title, *, truth_doc=None, truth=None):
+def build_figure(config, inventory, summary, title, *, truth_doc=None, truth=None, full_matrix=False):
     cells = list(study.study_cells(config))
     grid = [cell for cell in cells if cell["role"] == "calibration"]
     blind = [cell for cell in cells if cell["role"] == "blind"]
     items = {item["dataset"]: item for item in summary["saturation"]}
     alphas = config.get("alphas", [])
-    grid_height = 3.0 + len({cell["n"] for cell in grid})
+    widths, depths = matrix_coordinates(grid, full_matrix)
+    width = 17 + 1.5 * max(0, len(widths) - len(ANCHOR_WIDTHS))
+    grid_height = 3.0 + len(depths)
     row_heights = [0.86, *([grid_height] * (len(alphas) or 1))]
     if alphas:
         row_heights.append(2.9)
@@ -775,7 +790,7 @@ def build_figure(config, inventory, summary, title, *, truth_doc=None, truth=Non
         row_heights.append(7.4)
     footer = 0.46
     height = sum(row_heights) + 0.29 + footer
-    fig = Figure(figsize=(17, height), facecolor="white")
+    fig = Figure(figsize=(width, height), facecolor="white")
     layout = fig.add_gridspec(len(row_heights), 1, height_ratios=row_heights, hspace=0.08,
                              left=0.062, right=0.986, bottom=footer / height, top=1 - 0.24 / height)
     ax = fig.add_subplot(layout[0])
@@ -789,20 +804,22 @@ def build_figure(config, inventory, summary, title, *, truth_doc=None, truth=Non
             group = [c for c in grid if c["alpha"] == alpha]
             ladders = {name: item for name, item in items.items() if item["alpha"] == alpha}
             plot_grid(fig, layout[i], group, inventory, ladders, summary["fits"].get(str(alpha), {}), config,
-                      rf"{'abc'[i - 1]}   Planted sharing exponent $\alpha={alpha:g}$")
+                      rf"{'abc'[i - 1]}   Planted sharing exponent $\alpha={alpha:g}$", full_matrix=full_matrix)
         plot_demand(fig, layout[-1], config, summary, truth_doc, truth)
     else:
         plot_grid(fig, layout[1], grid, inventory, {n: r for n, r in items.items() if r["role"] == "calibration"},
-                  summary["fits"], config, "a   Calibration grid" if blind else "Calibration grid")
+                  summary["fits"], config, "a   Calibration grid" if blind else "Calibration grid",
+                  full_matrix=full_matrix)
         if blind:
             plot_blind(fig, layout[-1], blind, inventory, items, summary)
     return fig
 
 
-def export_figure(fig, stem, out_dir):
-    """Publish each format by atomic rename after all three render successfully."""
+def export_figure(fig, stem, out_dir, *, full_matrix=False):
+    """Publish by atomic rename after all requested formats render successfully."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    outputs = [out_dir / f"{stem}.{format}" for format in ("pdf", "png", "svg")]
+    formats = ("pdf", "png") if full_matrix else ("pdf", "png", "svg")
+    outputs = [out_dir / f"{stem}.{format}" for format in formats]
     with rc_context(STYLE), TemporaryDirectory(prefix=f".{stem}-", dir=out_dir) as staging:
         for output in outputs:
             pending = Path(staging) / output.name
@@ -818,15 +835,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, default=RESULTS / "figures")
     parser.add_argument("--synthetic-root", type=Path, help="override the synthetic receipt directory")
+    parser.add_argument("--full-matrix", action="store_true", help="render the 15×15 diagnostic grids as PDF and PNG")
     args = parser.parse_args()
     truth_doc = study.read_sealed_json(TRUTH_PATH)
     config = study.load_config(study.CONFIGS / f"{SYNTHETIC}_study.json")
     truth = analyzer.load_truth(TRUTH_PATH, master_seed=config["seed"])
     with rc_context(STYLE):
         for name, stem, title in STUDIES:
+            if args.full_matrix:
+                if name in study.FROZEN_STUDIES:
+                    continue
+                stem = stem.replace("figure-", "diagnostic-").replace("-scaling-grid", "-15x15-scaling-grid")
             config, inventory, summary = load_study(name, synthetic_root=args.synthetic_root, truth=truth)
-            fig = build_figure(config, inventory, summary, title, truth_doc=truth_doc, truth=truth)
-            outputs = export_figure(fig, stem, args.out_dir)
+            fig = build_figure(config, inventory, summary, title, truth_doc=truth_doc, truth=truth,
+                               full_matrix=args.full_matrix)
+            outputs = export_figure(fig, stem, args.out_dir, full_matrix=args.full_matrix)
             del fig
             print(f"{stem} · {summary['n_receipts']:,} run receipts · {', '.join(p.suffix for p in outputs)}", flush=True)
 

@@ -108,9 +108,13 @@ def _bound_mask(fit, bounds, exponent_index=None):
     return mask
 
 
-def _pinned(fit, bounds, indices=None, *, exponent_index=None):
+def _pinned(fit, bounds, *, exponent_index=None, free_baseline=False):
     mask = _bound_mask(fit, bounds, exponent_index)
-    return bool(np.any(mask if indices is None else mask[list(indices)]))
+    if free_baseline:
+        # A zero intercept is physical. Only the upper limit constrains the fit.
+        lower, upper = bounds[:, -1]
+        mask[-1] &= fit.x[-1] - lower >= upper - fit.x[-1]
+    return bool(np.any(mask))
 
 
 def _suppress_overcapacity_rebound(y, sigma, *, min_rebound=0.008):
@@ -174,6 +178,11 @@ def _slope_scale(params, x_min):
     return math.exp(crossing) if crossing >= x_min else None
 
 
+def _token_parity(rows, default=None):
+    tokens = np.median([r["D"] for r in rows]) if all(r.get("D") for r in rows) else default
+    return math.log(tokens) if tokens else None
+
+
 def _tail_gate(x, y, weights, parity=None):
     iso = _pav(y, weights)
     gain = H_0 - iso
@@ -195,7 +204,7 @@ def _tail_gate(x, y, weights, parity=None):
         return "refused_unsaturated"
     # Tiny corpora can pass token parity during the first two steps. A flat
     # last doubling can then hide substantial slow drift after the initial drop.
-    if unresolved and x[2] >= parity:
+    if unresolved and len(x) > 3 and x[2] >= parity:
         early = (gain[2] - gain[0]) / (x[2] - x[0])
         late = (gain[-1] - gain[2]) / (x[-1] - x[2])
         if 0.015 < late < 0.5 * early:
@@ -396,7 +405,7 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
     y_env, sigma_env = _suppress_overcapacity_rebound(y_raw, sigma, min_rebound=min_rebound)
     weights_env = 1.0 / sigma_env**2
     iso = _pav(y_env, weights_env)
-    parity = math.log(np.median([r["D"] for r in rows])) if all(r.get("D") for r in rows) else None
+    parity = _token_parity(rows)
     # Singleton clusters cannot reveal shared within-family rules (s(1) = 0).
     # Keep a measurable global knee only when F itself resolves a gain.
     singleton = all(r.get("cluster_counts") and cluster_histogram(r["cluster_counts"])[0].max() == 1 for r in rows)
@@ -746,7 +755,9 @@ def _measurements(rows):
     return p, np.maximum(se, 1e-6)
 
 
-def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0):
+def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0, max_baseline=MAX_SLICE_BASELINE):
+    if not 0 < max_baseline < math.inf:
+        raise ValueError("Expected a positive finite max_baseline")
     inter = axis == "M"
     rows = [r for r in rows if is_calibration_cell(r) and r.get("status", "ok") == "ok" and r.get("P_sat") is not None]
     fixed = "n" if inter else "M"
@@ -786,7 +797,7 @@ def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0):
         starts = [[y.max(), 0, math.log(h)] for h in (1, 16, 128)]
     if p_global_fixed is None:
         # A larger intercept would overshoot every scale even at zero cluster gain.
-        upper_theta = min(p.max(), MAX_SLICE_BASELINE) / p.min()
+        upper_theta = min(p.max(), max_baseline) / p.min()
         lower_theta = 0.0 if inter else min(1e-10, 0.1 * upper_theta)
         bounds.append((lower_theta, upper_theta))
         for start in starts:
@@ -795,7 +806,7 @@ def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0):
     fit = _fit_scale_parameters(residual, starts, limits)
     if fit is None:
         return dict(status="refused_fit_failed", **coordinates)
-    pinned = _pinned(fit, limits, (0, 1) if inter else (0, 1, 2), exponent_index=1 if inter else None)
+    pinned = _pinned(fit, limits, exponent_index=1 if inter else None, free_baseline=p_global_fixed is None)
     if np.linalg.matrix_rank(fit.jac) < len(fit.x):
         return dict(status="refused_unidentified", **coordinates)
     predicted, params = unpack(fit.x)
@@ -810,6 +821,7 @@ def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0):
         params["ols_slope_raw"] = float(np.polyfit(np.log(x), y, 1)[0])
     return dict(
         status="refused_bound_pinned" if pinned else "ok",
+        pinned=pinned,
         uncertainty=uncertainty,
         **params,
         r2_log=_r2(y, np.log(predicted), sigma),
@@ -819,16 +831,16 @@ def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0):
     )
 
 
-def fit_inter_cluster_slice_power_law(rows, *, p_global_fixed=None):
+def fit_inter_cluster_slice_power_law(rows, *, p_global_fixed=None, max_baseline=MAX_SLICE_BASELINE):
     """Fit a fixed-depth offset power law and report shifted and raw OLS slopes."""
     if p_global_fixed is not None and not 0 <= p_global_fixed < math.inf:
         raise ValueError("Invalid fixed global scale")
-    return _fit_slice(rows, "M", p_global_fixed)
+    return _fit_slice(rows, "M", p_global_fixed, max_baseline=max_baseline)
 
 
-def fit_intra_cluster_slice_hill(rows, alpha=1.0):
+def fit_intra_cluster_slice_hill(rows, alpha=1.0, *, max_baseline=MAX_SLICE_BASELINE):
     """Fit the Hill curve in effective depth at a fixed cohort exponent."""
-    return _fit_slice(rows, "n", alpha=alpha)
+    return _fit_slice(rows, "n", alpha=alpha, max_baseline=max_baseline)
 
 
 def _tracking_stats(rows):
@@ -1161,7 +1173,7 @@ def _unfinished(item, rows, cohort_top):
     if len(rows) < 3:
         return True
     _, x, y, sigma = _surface_rows(rows)
-    return _tail_gate(x, y, sigma**-2) == "refused_unsaturated"
+    return _tail_gate(x, y, sigma**-2, _token_parity(rows, item.get("D"))) == "refused_unsaturated"
 
 
 def _calibration_ladders(dataset_records):
@@ -1175,10 +1187,21 @@ def _calibration_ladders(dataset_records):
         raise ValueError("Fit one architecture and objective at a time")
     if len({item["dataset"] for item, _ in eligible}) != len(eligible):
         raise ValueError("Expected distinct calibration datasets")
-    cohort_top = max((rows[-1]["P_total"] for _, rows in eligible), default=0)
-    eligible = [(item, rows) for item, rows in eligible if not _unfinished(item, rows, cohort_top)]
-    datasets = [item for item, _ in eligible]
-    return eligible, datasets, [item["dataset"] for item in datasets]
+    # The pooled demand fit must use the union of the individual alpha cohorts.
+    cohorts = {}
+    for item, rows in eligible:
+        cohorts.setdefault(item.get("alpha"), []).append((item, rows))
+    active, excluded = set(), []
+    for cohort in cohorts.values():
+        top = max(rows[-1]["P_total"] for _, rows in cohort)
+        complete = [(item, rows) for item, rows in cohort if not _unfinished(item, rows, top)]
+        if any("saturation_true" in item for item, _ in complete):
+            # Apply the analytical plateau guard to every form in a synthetic comparison.
+            skip = _pre_ignition_mask(complete, *_demand_inputs(complete))
+            excluded.extend(item["dataset"] for (item, _), flag in zip(complete, skip) if flag)
+        active.update(item["dataset"] for item, _ in complete)
+    active.difference_update(excluded)
+    return [(item, rows) for item, rows in eligible if item["dataset"] in active], excluded
 
 
 def _stack_ladders(eligible, variance=0.0):
@@ -1246,9 +1269,11 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
     """
     if form not in SURFACE_FORMS:
         raise ValueError(f"Unknown capacity surface {form}")
-    eligible, datasets, names = _calibration_ladders(dataset_records)
+    eligible, _ = _calibration_ladders(dataset_records)
+    datasets = [item for item, _ in eligible]
+    names = [item["dataset"] for item in datasets]
     if len(names) < 3:
-        return dict(form=form, status="refused_insufficient_data")
+        return dict(form=form, datasets=names, status="refused_insufficient_data")
     inputs = _surface_inputs(datasets, form)
     variance = _seed_variance(rows for _, rows in eligible)
     index, x, y, sigma, anchor, p_min = _stack_ladders(eligible, variance)
@@ -1357,7 +1382,10 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
 
 def shared_width(surface):
     """Use the cohort collapse width for cell fits, capped at 0.25 log units."""
-    width = surface.get("collapse", {}).get("params", {}).get("w")
+    collapse = surface.get("collapse", {})
+    if collapse.get("status") != "ok":
+        return None
+    width = collapse.get("params", {}).get("w")
     return min(width, 0.25) if width is not None and 0 < width < math.inf else None
 
 
@@ -1454,6 +1482,11 @@ def compare_capacity_surfaces(calibration, blind, *, clustered_hill=None):
     calibration, blind = list(calibration), list(blind)
     if {r["dataset"] for r in calibration}.intersection(r["dataset"] for r in blind):
         raise ValueError("Blind dataset in calibration")
+    if clustered_hill is not None:
+        # Fixed-width fits can change which partial ladders are still falling.
+        eligible, _ = _calibration_ladders(calibration)
+        if clustered_hill.get("datasets") != [item["dataset"] for item, _ in eligible]:
+            clustered_hill = None
     results = {}
     for form in SURFACE_FORMS:
         if form == "clustered_hill" and clustered_hill is not None:
@@ -1494,6 +1527,14 @@ def compare_capacity_surfaces(calibration, blind, *, clustered_hill=None):
 DEMAND_SURFACE_SCALES = ("K_global_over_c", "c", "eta", "w")
 
 
+def _demand_inputs(eligible):
+    demand = np.array([item["K_cluster_true_bits"] for item, _ in eligible], float)
+    saturation = np.array([item["saturation_true"] for item, _ in eligible], float)
+    if np.any(~np.isfinite(demand) | (demand < 0)) or np.any(~np.isfinite(saturation) | (saturation < 0) | (saturation > 1)):
+        raise ValueError("Expected nonnegative cluster demand and saturation in [0, 1]")
+    return demand, saturation
+
+
 def _pre_ignition_mask(eligible, demand, saturation):
     """Screen for a low plateau relative to the drop at analytical saturation."""
     active = (demand > 0) & np.array([item.get("n") != 1 for item, _ in eligible], dtype=bool)
@@ -1509,7 +1550,7 @@ def _pre_ignition_mask(eligible, demand, saturation):
         drops[i] = env[0] - env.min()
         status = item.get("status")
         if not status and len(rows) >= 3:
-            status = _tail_gate(x, env, sigma**-2)
+            status = _tail_gate(x, env, sigma**-2, _token_parity(rows, item.get("D")))
         censored[i] = status in ("refused_unsaturated", "refused_bootstrap_censored")
     full_drop = np.quantile(drops[reference] / saturation[reference], 0.75)
     threshold = 0.5 * full_drop * saturation
@@ -1530,15 +1571,8 @@ def fit_demand_capacity_surface(dataset_records, *, linear=False):
     and keeps only ``L_0`` free. Both fits exclude pre-ignition plateaus before pooling seed
     variance and keep full spines even if the measured loss never flattens.
     """
-    eligible, datasets, names = _calibration_ladders(dataset_records)
-    demand = np.array([item["K_cluster_true_bits"] for item in datasets], float)
-    saturation = np.array([item["saturation_true"] for item in datasets], float)
-    if np.any(~np.isfinite(demand) | (demand < 0)) or np.any(~np.isfinite(saturation) | (saturation < 0) | (saturation > 1)):
-        raise ValueError("Expected nonnegative cluster demand and saturation in [0, 1]")
-    pre_ignition = _pre_ignition_mask(eligible, demand, saturation)
-    eligible = [pair for pair, skip in zip(eligible, pre_ignition) if not skip]
-    demand, saturation = demand[~pre_ignition], saturation[~pre_ignition]
-    excluded = [name for name, skip in zip(names, pre_ignition) if skip]
+    eligible, excluded = _calibration_ladders(dataset_records)
+    demand, saturation = _demand_inputs(eligible)
     names = [item["dataset"] for item, _ in eligible]
     result = dict(linear=linear, datasets=names, excluded_pre_ignition=excluded)
     if len(names) < 3:

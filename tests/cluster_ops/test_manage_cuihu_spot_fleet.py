@@ -108,6 +108,18 @@ def test_stalled_tiers_fall_back_and_scale_beyond_64():
     assert fleet.scale_plan([small] * 12, [], {4}, 3) == [2, 2]
 
 
+def test_frozen_tasks_never_launch_or_keep_the_fleet_alive(tmp_path):
+    cath = dict(benchmark="cath_pfam_benchmark", gpus_per_task=8)
+    active = dict(benchmark="synthetic_benchmark", gpus_per_task=1)
+    assert fleet.current_priority([cath, active]) == [active]
+    assert fleet.current_priority([cath]) == []
+    write_json_with_sha256(tmp_path / "complete.json", {"complete": True})
+    tasks = [("frozen.json", cath), ("complete.json", active)]
+    client = SimpleNamespace(jobs=lambda _: [])
+    args = SimpleNamespace(local_receipts=tmp_path)
+    assert fleet.reconcile(client, tasks, fleet.FLEET_PREFIX, args, threading.Event())
+
+
 def test_reconcile_keeps_fallbacks_across_long_ticks(tmp_path, monkeypatch):
     args = SimpleNamespace(
         local_receipts=tmp_path, slots_per_gpu=3, repo=tmp_path, python=tmp_path / "python",
@@ -315,11 +327,12 @@ def test_fleet_recovers_and_republishes_after_new_receipt(tmp_path, monkeypatch,
     local = args.local_receipts
     for benchmark in fleet.JOINT_STUDIES:
         (local / benchmark).mkdir(parents=True)
-        (local / benchmark / fleet.INDEX).write_text("{}")
+        if benchmark not in fleet.FROZEN_STUDIES:
+            (local / benchmark / fleet.INDEX).write_text("{}")
     relative = Path("mmseqs_natural/seed_0/cell/dense_transformer/mlm_15/p0056k.json")
     first = dict(output_path=str(args.remote_receipts / relative), benchmark="mmseqs_natural")
     refined = dict(first, output_path=str(Path(first["output_path"]).with_name("p0217k.json")))
-    cath = dict(first, benchmark="cath_pfam_benchmark", output_path=str(args.remote_receipts / "cath.json"))
+    cath = dict(benchmark="cath_pfam_benchmark", gpus_per_task=16, output_path=str(args.remote_receipts / "cath.json"))
     updates, analyses = [], []
 
     def build(**kwargs):
@@ -338,6 +351,7 @@ def test_fleet_recovers_and_republishes_after_new_receipt(tmp_path, monkeypatch,
                 write_json_with_sha256(local / relative, {"complete": True})
             if self.syncs == 4:
                 write_json_with_sha256(local / relative.with_name("p0217k.json"), {"complete": True})
+                write_json_with_sha256(local / "cath_pfam_benchmark" / relative.relative_to("mmseqs_natural"), {})
 
         def upload_manifest(self, local, remote, digest):
             updates.append(fleet.read_manifest(local))
@@ -363,9 +377,10 @@ def test_fleet_recovers_and_republishes_after_new_receipt(tmp_path, monkeypatch,
         lambda root, benchmark, receipts, inventory: analyses.append((benchmark, inventory)),
     )
     fleet.run_fleet(Client(), args, Stop())
-    # A worker cannot start CATH between sealing the base rung and the next refresh.
-    assert updates == [[first], [refined], [cath]]
-    assert analyses == [("mmseqs_natural", local / "mmseqs_natural")] * 2
+    assert updates == [[first], [refined], []]
+    assert analyses == [("mmseqs_natural", local / "mmseqs_natural")] * 2 + [
+        ("cath_pfam_benchmark", local / "cath_pfam_benchmark"),
+    ]
     assert any(record.exc_info and record.exc_info[1] is error for record in caplog.records)
 
 

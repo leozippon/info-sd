@@ -206,7 +206,7 @@ def test_hill_slice_allows_zero_intercept():
     assert fit["n_half"] == pytest.approx(16)
 
 
-def test_slice_baselines_are_capped_without_refusing_the_fit():
+def test_slice_upper_bounds_refuse_fits_but_keep_predictions():
     sizes = (4, 8, 16, 32, 64, 128, 256, 512)
     inter = [dict(M=m, n=32, P_sat=8e5 + 1e5*m**0.75, se_ln_p_sat=0.01) for m in sizes]
     intra = [dict(M=64, n=n, P_sat=8e5 + 8e6 / (1 + (32 / (n - 1))**1.2), se_ln_p_sat=0.01) for n in sizes]
@@ -215,11 +215,41 @@ def test_slice_baselines_are_capped_without_refusing_the_fit():
     vertical = law.fit_intra_cluster_slice_hill([excluded, *intra], alpha=0.5)
     assert vertical["alpha"] == 0.5 and vertical["n_eff"] == [1 + 8*(n - 1) for n in sizes]
     for fit, key in ((horizontal, "P_0"), (vertical, "P_base")):
-        assert fit["status"] == "ok" and fit[key] == pytest.approx(150_000)
-        assert fit[key] <= law.MAX_SLICE_BASELINE
+        assert fit["status"] == "refused_bound_pinned" and fit[key] == pytest.approx(150_000)
+        assert len(fit["predictions"]) == len(sizes) and np.isfinite(fit["predictions"]).all()
         assert fit["uncertainty"][key]["ci95"][1] == pytest.approx(150_000)
     fixed = law.fit_inter_cluster_slice_power_law(inter, p_global_fixed=8e5)
-    assert fixed["P_0"] == 8e5 and fixed["alpha_hat"] == pytest.approx(0.75)
+    assert fixed["status"] == "ok" and fixed["P_0"] == 8e5 and fixed["alpha_hat"] == pytest.approx(0.75)
+    for cap in (0, -1, math.inf, math.nan):
+        with pytest.raises(ValueError, match="baseline"):
+            law.fit_inter_cluster_slice_power_law(inter, max_baseline=cap)
+        with pytest.raises(ValueError, match="baseline"):
+            law.fit_intra_cluster_slice_hill(intra, max_baseline=cap)
+
+
+@pytest.mark.parametrize("status,scale,expected", [
+    ("refused_unidentified", 7e5, 1.5e5),
+    ("ok", 4e5, 5e5),
+    ("ok", 7e5, 8e5),
+])
+def test_study_slices_use_global_scale_only_from_an_accepted_collapse(monkeypatch, status, scale, expected):
+    from scripts.capacity_scaling import analyze_capacity_scaling as analyzer
+
+    sizes = (4, 8, 16, 32, 64, 128, 256, 512)
+    grid = dict(breadth_depths=[32], depth_widths=[64])
+    items = [
+        dict(dataset=f"M{m}_n{n}", M=m, n=n, breadth=n == 32, depth=m == 64, role="calibration", status="ok",
+             cluster_counts={str(n): m}, rungs=ladder(), se_ln_p_sat=0.01,
+             P_sat=8e5 + 1e5 * m**0.75 / (1 + (32 / (n - 1))**1.2))
+        for m in sizes for n in sizes if m == 64 or n == 32
+    ]
+    collapse = dict(status=status, params=dict(K_global_over_c=scale))
+    surfaces = dict(clustered_hill=dict(collapse=collapse))
+    monkeypatch.setattr(analyzer, "compare_capacity_surfaces", lambda *args, **kwargs: surfaces)
+    fits = analyzer.study_fits(items, dict(grid=grid))
+    for fit, key in ((fits["inter_cluster"][32], "P_0"), (fits["intra_cluster"][64], "P_base")):
+        assert fit[key] == pytest.approx(expected)
+        assert fit["status"] == ("ok" if expected == 8e5 else "refused_bound_pinned")
 
 
 def test_weighted_slices_and_joint_uncertainty():
@@ -238,6 +268,8 @@ def test_weighted_slices_and_joint_uncertainty():
         steep = [dict(r, P_sat=1e5 + 4e4 * r["M"]**1.11) for r in breadth]
         ceiling = law.fit_inter_cluster_slice_power_law(steep, p_global_fixed=fixed)
         assert ceiling["status"] == "ok" and ceiling["alpha_at_upper_bound"]
+        if fixed is None:
+            assert ceiling["P_0"] < 1
         assert ceiling["alpha_hat"] == pytest.approx(1) and ceiling["alpha_ci95"][1] == 1
         assert ceiling["predictions"] == pytest.approx(
             [ceiling["P_0"] + ceiling["B"] * r["M"] for r in breadth])
@@ -345,9 +377,17 @@ def test_synthetic_staging_records_paired_draws_and_reuses_completed_cells(tmp_p
     assert len(used_seeds) == count
     # New cells never rewrite a published training set or its holdouts.
     existing = {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*.npz")}
-    expanded = dict(config, grid=dict(config["grid"], breadth_depths=[4, 512], depth_widths=[4]))
-    assert set(staging.stage_synthetic(expanded)) == {name, "synthetic_benchmark_alpha_0p5_M8_n512"}
+    expanded = dict(config, grid=dict(config["grid"], breadth_depths=[4, 12, 384, 512], depth_widths=[4]))
+    staged = staging.stage_synthetic(expanded)
+    assert set(staged) == {name, "synthetic_benchmark_alpha_0p5_M8_n384", "synthetic_benchmark_alpha_0p5_M8_n512"}
+    assert used_seeds[count:] == [
+        (config["seed"] + i, int(np.random.SeedSequence([config["seed"], i, 8, n]).generate_state(1)[0]))
+        for i in range(3) for n in (384, 512)
+    ]
     assert all(p.stat().st_mtime_ns == stamp for p, stamp in existing.items())
+    count = len(used_seeds)
+    assert staging.stage_synthetic(expanded) == staged
+    assert len(used_seeds) == count
     # Moving the fitted width leaves every archive byte unchanged on regeneration.
     replay = tmp_path / "replay"
     staging.stage_synthetic(dict(expanded, data_root=str(replay)), cells=["M8_n4"], min_tokens=0)

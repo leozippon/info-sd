@@ -255,18 +255,25 @@ def test_blind_panel_uses_calibrated_scale_and_width_and_marks_bounds():
     assert "Right-censored" in scores and r"\geq 0.015" in scores and r"\ln r" not in scores
 
 
-def test_natural_matrix_and_two_blind_rows_have_separate_labels():
+@pytest.mark.parametrize("full_matrix, side", [(False, 9), (True, 15)])
+def test_natural_matrix_and_two_blind_rows_have_separate_labels(full_matrix, side):
     config = study.load_config(study.MMSEQS_CONFIG)
     cells = list(study.study_cells(config))
     rungs = [dict(rung=rung, n_seeds=2, P_total=p, L_H_cal=y, SE_3=0.003, L_F_cal=4.15)
              for rung, p, y in zip(LADDER_RUNGS, np.geomspace(56256, 4.36e8, 16), np.linspace(4.1, 3.7, 16), strict=True)]
     items = [dict(cell, dataset=cell["name"], D=32000000, rungs=rungs, status="ok", P_sat=5e6, ci_lo=None,
                   cluster_counts={str(cell.get("n", 16)): cell.get("M", 32)}) for cell in cells]
-    items[0].update(status="saturated_below_grid", P_sat_upper_bound=56256, D=1000)
-    items[1].update(status="refused_no_signal", D=3000)
-    items[3].update(D=study.MIN_CALIBRATION_TOKENS - 1)
-    items.pop(4)
-    inventory = {study.UNSTAGEABLE: {items.pop(2)["dataset"]: "Insufficient clusters"}}
+    by_coord = {(r["M"], r["n"]): r for r in items if r["role"] == "calibration"}
+    by_coord[8, 1].update(status="saturated_below_grid", P_sat_upper_bound=56256, D=1000)
+    by_coord[8, 4].update(status="refused_no_signal", D=3000)
+    for coord in ((8, 16), (768, 128), (512, 48)):
+        by_coord[coord].update(D=study.MIN_CALIBRATION_TOKENS - 1)
+    inventory = {
+        study.UNSTAGEABLE: {by_coord[8, 8]["dataset"]: "Insufficient clusters"},
+        study.BELOW_FLOOR: {by_coord[8, 512]["dataset"]: study.MIN_CALIBRATION_TOKENS - 1},
+    }
+    for depth in (8, 32, 512):
+        items.remove(by_coord[8, depth])
     metrics = dict(mean_abs_P_star_log_error=0.231, mean_shape_r2=0.872, blind_r2_norm=0.912,
                    mean_regret_bits_per_res=0.015, censored_consistent_fraction=0.75)
     params = dict(K_global_over_c=1e4, A_over_c=4e4, alpha=1, n_50=8, k=2, w=0.4)
@@ -274,28 +281,47 @@ def test_natural_matrix_and_two_blind_rows_have_separate_labels():
         form: dict(metrics=metrics, collapse=dict(status="ok", params=params, r2_log_p_star=score, r2_norm=0.812))
         for form, score in zip(plot.SURFACE_STYLES, (0.592, 0.133, -0.401), strict=True)
     }
+    surfaces["clustered_hill"]["collapse"].update(status="refused_bound_pinned", at_bound=["alpha"])
     predictions = [
         dict(dataset=c["name"], form=form, P_min=56256, w=0.5, L_0=4.1, L_inf=3.7, P_star_pred=1e7,
              P_star_emp=5e6, P_star_log_error=np.log(2), P_star_log10_error=np.log10(2), shape_r2=0.9,
              shape_rmse=0.1, regret_bits_per_res=0.015, regret_status="ok")
         for c in cells if c["role"] == "blind" for form in surfaces
     ]
-    summary = dict(saturation=items, n_receipts=1, fits={"continuous": surfaces}, blind_predictions=predictions)
+    inter_fit = dict(status="refused_bound_pinned", P_0=1e5, B=4e4, alpha_hat=1.0, alpha_at_upper_bound=True)
+    intra_fit = dict(status="refused_bound_pinned", P_base=1e5, C=5e6, n_half=5120, gamma=16)
+    fits = dict(continuous=surfaces, inter_cluster={"1": inter_fit},
+                intra_cluster={str(m): intra_fit for m in config["grid"]["depth_widths"]})
+    summary = dict(saturation=items, n_receipts=1, fits=fits, blind_predictions=predictions)
     with plot.rc_context(plot.STYLE):
-        fig = plot.build_figure(config, inventory, summary, plot.STUDIES[-1][2])
+        fig = plot.build_figure(config, inventory, summary, plot.STUDIES[-1][2], full_matrix=full_matrix)
         canvas = FigureCanvasAgg(fig)
         canvas.draw()
     matrix = [a for a in fig.axes if a.get_xlim() == plot.GRID_X]
-    assert len(matrix) == 81
-    assert sum(a.get_xscale() == a.get_yscale() == "log" for a in fig.axes) == 9 + 3 + 1
-    intra = [a for a in fig.axes if a.get_xlabel().startswith("Effective depth")]
-    assert [a.get_subplotspec().colspan.start for a in intra] == [6, 7, 8]
-    assert matrix[0].get_facecolor() == matrix[9].get_facecolor() == matrix[18].get_facecolor()
-    assert matrix[0].get_facecolor() != matrix[1].get_facecolor()
-    for ax in (matrix[0], matrix[9], matrix[27]):
-        assert all(line.get_alpha() < 0.5 for line in ax.lines)
-    for index, label in ((0, "≤56k"), (9, "No resolved gain"), (27, "D < 1M"), (36, "D < 1M")):
-        assert label in [t.get_text() for t in matrix[index].texts]
+    assert len(matrix) == side**2
+    marginals = [a for a in fig.axes if a.get_xscale() == a.get_yscale() == "log"]
+    assert len(marginals) == side + 3 + 1
+    inter, intra, collapse = marginals[:side], marginals[side:-1], marginals[-1]
+    assert [a.get_subplotspec().colspan.start for a in intra] == ([10, 12, 14] if full_matrix else [6, 7, 8])
+    depths = config["grid"]["breadth_depths"] if full_matrix else list(plot.ANCHOR_DEPTHS)
+    first_col = dict(zip(depths, matrix[::side], strict=True))
+    assert first_col[1].get_facecolor() == first_col[4].get_facecolor() == first_col[8].get_facecolor()
+    assert first_col[1].get_facecolor() != matrix[1].get_facecolor()
+    for depth in (1, 4, 16):
+        assert all(line.get_alpha() < 0.5 for line in first_col[depth].lines)
+    for depth, label in ((1, "≤56k"), (4, "No resolved gain"), (16, "D < 1M"), (32, "D < 1M"), (512, "D < 1M")):
+        assert label in [t.get_text() for t in first_col[depth].texts]
+
+    # Midpoint measurements are present even when only the anchors have mini-curves.
+    widths = sorted({m for m, _ in by_coord})
+    breadth = inter[depths.index(128)]
+    assert [line.get_xdata()[0] for line in breadth.lines] == widths
+    assert breadth.lines[widths.index(768)].get_alpha() == 0.28
+    for ax in intra:
+        assert [line.get_xdata()[0] for line in ax.lines if line.get_marker() == "o"] == config["grid"]["breadth_depths"]
+    assert intra[0].lines[config["grid"]["breadth_depths"].index(48)].get_alpha() == 0.28
+    assert sum(line.get_marker() in ("o", "v") for ax in [collapse, *collapse.child_axes]
+               for line in ax.lines) == 225 - 3 - 1
     cards = [a for a in fig.axes if a.get_xlim() == plot.BLIND_X]
     assert len(cards) == 11 and all(set(surfaces) <= {line.get_label() for line in a.lines} for a in cards)
     assert [a.get_title(loc="left") for a in cards[-3:]] == ["seq 16M", "seq 32M", "seq 64M"]
@@ -307,12 +333,47 @@ def test_natural_matrix_and_two_blind_rows_have_separate_labels():
         labels.extend(t for t in ax.get_children() if isinstance(t, Text))
         if ax.axison:
             labels.extend([ax.xaxis.label, ax.yaxis.label])
+            for axis in (ax.xaxis, ax.yaxis):
+                lo, hi = axis.get_view_interval()
+                labels.extend(t.label1 for t in axis.get_major_ticks() if lo <= t.get_loc() <= hi and t.label1.get_visible())
+        if ax.get_legend():
+            labels.extend(ax.get_legend().get_texts())
     boxes = [(t.get_text(), t.get_window_extent(canvas.get_renderer())) for t in labels if t.get_text()]
     assert {"0.592", "0.133", "-0.401", "0.812", "0.231", "75%", "0.872", "0.912", "0.0150"} <= {
         text for text, _ in boxes
     }
     for i, (name, box) in enumerate(boxes):
         assert not [other for other, extent in boxes[:i] if box.overlaps(extent)], name
+
+
+def test_synthetic_matrix_omits_retained_depth_only_rows_and_supports_custom_grids():
+    cells = list(study.study_cells(study.load_config()))
+    assert plot.matrix_coordinates(cells, False) == (list(plot.ANCHOR_WIDTHS), list(plot.ANCHOR_DEPTHS))
+    widths, depths = plot.matrix_coordinates(cells, True)
+    assert len(widths) == len(depths) == 15 and max(depths) == 512
+    assert plot.matrix_coordinates([dict(M=3, n=5, breadth=True)], False) == ([3], [5])
+
+
+def test_full_matrix_cli_exports_only_active_diagnostics(tmp_path, monkeypatch):
+    monkeypatch.setattr("sys.argv", ["plot_scaling_grids", "--full-matrix", "--out-dir", str(tmp_path)])
+    monkeypatch.setattr(study, "read_sealed_json", lambda path: {})
+    monkeypatch.setattr(plot.analyzer, "load_truth", lambda *args, **kwargs: {})
+
+    def load(name, **kwargs):
+        assert name in study.P0_STUDIES
+        return {}, {}, {"n_receipts": 0}
+
+    def build(*args, **kwargs):
+        assert kwargs["full_matrix"]
+        return Figure(figsize=(1, 1))
+
+    monkeypatch.setattr(plot, "load_study", load)
+    monkeypatch.setattr(plot, "build_figure", build)
+    plot.main()
+    assert {p.name for p in tmp_path.iterdir()} == {
+        f"diagnostic-{study_id}-15x15-scaling-grid.{extension}"
+        for study_id in ("7-synthetic", "9-mmseqs") for extension in ("pdf", "png")
+    }
 
 
 def test_atomic_figure_export(tmp_path, monkeypatch):

@@ -182,13 +182,14 @@ def test_rectangular_grid_preserves_staged_draws(study, fingerprints):
     cells = list(study_cells(config))
     grid = [c for c in cells if c["role"] == "calibration"]
     blind = [c for c in cells if c["role"] == "blind"]
-    assert len(grid) == 81 and len(blind) == (11 if study == "mmseqs_natural" else 0)
     assert config["grid"]["depth_widths"] == [512, 1024, 2048]
     assert config["grid"]["staging_depth_widths"] == [64, 256]
-    assert {(c["M"], c["n"]) for c in grid} == {
-        (m, n) for m in (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
-        for n in (1, 4, 8, 16, 32, 64, 128, 256, 512)
-    }
+    if study == "mmseqs_natural":
+        assert len(grid) == 225 and len(blind) == 11
+        assert config["grid"]["staging_depths"] == [1, 4, 8, 16, 32, 64, 128, 256, 512]
+        grid = [c for c in grid if c["M"] in (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
+                and c["n"] in config["grid"]["staging_depths"]]
+    assert len(grid) == 81
     # Reproduce the recorded eligibility cutoffs. Only 48 families qualify at n=1024,
     # so deleting the two deepest levels preserves the M=64 and M=256 anchors at 512 and 256.
     sizes = np.repeat([2048, 1024, 512, 256, 128, 32], np.diff([0, 9, 48, 238, 700, 2035, 2200]))
@@ -206,6 +207,18 @@ def test_rectangular_grid_preserves_staged_draws(study, fingerprints):
             digest.update(cell["name"].encode())
             digest.update(ids.astype("<i8", copy=False).tobytes())
         assert digest.hexdigest() == expected
+
+
+def test_mmseqs_midpoint_does_not_move_reachable_family_prefix():
+    config = load_config(MMSEQS_CONFIG)
+    # Exactly 256 families reach 384, but the original M=256 cohort sampled all 512 at n=256.
+    families = {k: np.arange(k * 512, k * 512 + (512 if k < 64 else 384 if k < 256 else 256))
+                for k in range(512)}
+    cells = [c for c in study_cells(config) if c.get("M") == 256 and c["n"] in (256, 384)]
+    original, midpoint = [ids // 512 for _, ids in sampled_grid(config, cells, families, 0, unstageable_cells={})]
+    assert set(original[:64 * 256]) == set(range(64))
+    assert max(original) >= 256
+    assert set(midpoint) == set(range(256))
 
 
 def test_cath_retired_depths_still_anchor_the_original_prefix():
@@ -327,6 +340,44 @@ def test_pruning_preserves_parent_membership_and_resume():
         list(stage.blind_draws(dict(seed=41), [child], families, lengths, 0))
 
 
+def test_natural_floor_checks_all_seeds_before_publishing_and_remembers_exclusions(tmp_path, monkeypatch):
+    config = dict(load_config(MMSEQS_CONFIG), data_root=str(tmp_path), fold_size=8)
+    config.pop("blind")
+    config["grid"] = dict(breadth_depths=[1], depth_widths=[8],
+                          breadth=dict(coarse_anchor=[1, 8, 9], fine_fill=[]),
+                          depth=dict(coarse_anchor=[1], fine_fill=[]))
+    # M=1 cannot reach 408 tokens even at maximum length. M=8 fails only on the final seed.
+    labels = np.tile(np.arange(8), 8)
+    lengths = np.full(len(labels), 51)
+    lengths[8:16] = 50
+    held = np.arange(16, 40).reshape(3, 8)
+    folds = np.arange(40, 64).reshape(3, 8)
+    pool = (None, labels, None, folds, None)
+
+    def splits(config, db, root, pool, seed_idx):
+        return np.arange(8) + (8 if seed_idx == 2 else 0), held, folds
+
+    monkeypatch.setattr(stage, "sequence_splits", splits)
+    cells = list(study_cells(config))
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE pool (id INTEGER PRIMARY KEY, tokens BLOB)")
+        db.executemany("INSERT INTO pool VALUES (?, ?)", ((i, bytes(int(n))) for i, n in enumerate(lengths)))
+        inventory = stage.materialize(config, db, tmp_path, lengths, pool, cells, min_tokens=408)
+        name = "mmseqs_natural_M8_n1"
+        assert inventory == {
+            stage.BELOW_FLOOR: {name: 400},
+            stage.UNSTAGEABLE: {"mmseqs_natural_M9_n1": {"available_families": 8, "required": 9}},
+        }
+        assert not list(tmp_path.rglob("*.npz"))
+        # No ingest or sequence splitting is needed to decide that the same wave is done.
+        assert stage.stage(config, min_tokens=408) == inventory
+        assert not (tmp_path / "01_ingest.sqlite").exists()
+        inventory = stage.materialize(config, db, tmp_path, lengths, pool, cells, min_tokens=400)
+    assert inventory[name] == {"0": 408, "1": 408, "2": 400}
+    assert stage.BELOW_FLOOR not in inventory
+    assert stage.stage(config, min_tokens=400) == inventory
+
+
 def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
     from src.infosd.capacity_scaling.data import load_dataset_bundle
 
@@ -367,10 +418,10 @@ def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
     monkeypatch.setattr(stage, "run", fake_run)
     inventory = stage.stage(config)
     root = tmp_path / "staged"
-    assert inventory["unstageable_cells"] == {"mmseqs_natural_M8_n8": {"available_families": 0, "required": 8}}
-    assert set(inventory) == {"blind_natural_8x", "unstageable_cells"}
+    assert set(inventory) == {"blind_natural_8x"}
     assert not list(root.glob("seed_*/mmseqs_natural_*"))
     inventory = stage.stage(config, min_tokens=0)
+    assert inventory["unstageable_cells"] == {"mmseqs_natural_M8_n8": {"available_families": 0, "required": 8}}
     assert inventory["mmseqs_natural_M8_n4"] == dict.fromkeys(("0", "1", "2"), 8 * 4 * 50)
     timestamps = {p: p.stat().st_mtime_ns for p in root.rglob("*.npz")}
     # Adding a sequence draw to an already published grid must leave all ready cells alone.
@@ -409,6 +460,7 @@ def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
                    "05_subcluster50.tsv", "06_splits_ready.json")
     assert all((root / name).is_file() for name in checkpoints)
     n_calls = len(calls)
+    monkeypatch.setattr(stage, "pool_metadata", lambda db: pytest.fail("ready grid reopened"))
     assert stage.stage(config) == inventory
     assert len(calls) == n_calls
 

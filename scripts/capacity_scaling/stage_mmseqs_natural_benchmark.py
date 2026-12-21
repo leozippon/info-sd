@@ -31,6 +31,7 @@ from src.infosd.capacity_scaling.staging import (
     write_npz,
 )
 from src.infosd.capacity_scaling.study import (
+    BELOW_FLOOR,
     INDEX,
     MAX_SEQUENCE_LENGTH,
     MIN_CALIBRATION_TOKENS,
@@ -40,6 +41,7 @@ from src.infosd.capacity_scaling.study import (
     WAVES,
     cell_directory,
     load_config,
+    seed_token_bound,
     staged_cells,
     study_cells,
 )
@@ -760,31 +762,66 @@ def archive(path, db, ids, labels, lengths, names=None):
     write_archive(path, tokens, lengths[ids], cluster, seq_ids=ids)
 
 
+def can_stage(cell, inventory, min_tokens):
+    if cell["role"] == "blind":
+        return True
+    return cell["name"] not in inventory.get(UNSTAGEABLE, {}) and seed_token_bound(cell, inventory) >= min_tokens
+
+
+def plan_grid(config, db, root, lengths, pool, cells, inventory, min_tokens):
+    """Check all seeds before publishing a cell. Keep only sampled row IDs across seeds."""
+    labels = pool[1]
+    plans = {i: [] for i in SEED_INDICES}
+    missing, minima = {}, {}
+    for seed_idx, draws in plans.items():
+        pending = [c for c in cells if c["name"] not in missing and not cell_ready(config, c, seed_idx, inventory)]
+        if not pending:
+            continue
+        train, held, _ = sequence_splits(config, db, root, pool, seed_idx)
+        paired = set.intersection(*(set(labels[rows]) for rows in held))
+        families = {k: rows for k, rows in group_rows(train, labels) if k in paired}
+        for cell, ids in sampled_grid(config, pending, families, seed_idx, unstageable_cells=missing):
+            name = cell["name"]
+            d = int(lengths[ids].sum())
+            minima[name] = min(d, minima.get(name, d), *inventory.get(name, {}).values())
+            if minima[name] >= min_tokens:
+                draws.append((cell, ids))
+
+    # Remember measured exclusions separately so a lower floor can retry them.
+    below = {name: d for name, d in inventory.get(BELOW_FLOOR, {}).items() if name not in minima}
+    below.update({name: d for name, d in minima.items() if d < min_tokens})
+    for name in missing:
+        below.pop(name, None)
+    if missing or below != inventory.get(BELOW_FLOOR, {}):
+        if missing:
+            inventory.setdefault(UNSTAGEABLE, {}).update(missing)
+        if below:
+            inventory[BELOW_FLOOR] = below
+        else:
+            inventory.pop(BELOW_FLOOR, None)
+        write_json(root / INDEX, inventory)
+    return {i: [(c, ids) for c, ids in draws if c["name"] not in missing and c["name"] not in below]
+            for i, draws in plans.items()}
+
+
 def materialize(config, db, root, lengths, pool, cells, *, min_tokens=MIN_CALIBRATION_TOKENS):
     _, labels, names, _, _ = pool
     inventory = staged_cells(config)
-    unstageable = inventory.get(UNSTAGEABLE, {})
-    for seed_idx in SEED_INDICES:
-        selected = [c for c in cells if c["name"] not in unstageable]
-        done = {c["name"] for c in selected if cell_ready(config, c, seed_idx, inventory)}
-        if len(done) == len(selected):
+    grid = [c for c in cells if c["role"] == "calibration" and can_stage(c, inventory, min_tokens)]
+    plans = plan_grid(config, db, root, lengths, pool, grid, inventory, min_tokens)
+    blind = [c for c in cells if c["role"] == "blind"]
+    for seed_idx, draws in plans.items():
+        done = {c["name"] for c in blind if cell_ready(config, c, seed_idx, inventory)}
+        if not draws and len(done) == len(blind):
             continue
         train, held, folds = sequence_splits(config, db, root, pool, seed_idx)
         seed_root = root / f"seed_{seed_idx}"
         by_fold = [dict(group_rows(rows, labels)) for rows in held]
-        paired = set.intersection(*(set(fold) for fold in by_fold))
-        families = dict(group_rows(train, labels))
-        paired_families = {k: rows for k, rows in families.items() if k in paired}
+        families = dict(group_rows(train, labels)) if len(done) != len(blind) else {}
         for i, ids in enumerate(folds):
             archive(seed_root / f"holdout_F_set{i}.npz", db, ids, labels, lengths, names)
-        grid = [c for c in selected if "M" in c and c["name"] not in done]
-        blind = [c for c in selected if c["role"] == "blind"]
-        missing = {}
-        for cell, ids in chain(sampled_grid(config, grid, paired_families, seed_idx, unstageable_cells=missing),
-                               blind_draws(config, blind, families, lengths, seed_idx, skip=done)):
+        for cell, ids in chain(draws, blind_draws(config, blind, families, lengths, seed_idx, skip=done)):
             d = int(lengths[ids].sum())
-            if cell["role"] == "calibration" and d < min_tokens:
-                continue
             folder = root / cell_directory(cell["name"], seed_idx)
             keys = np.unique(labels[ids])
             archive(folder / "train.npz", db, ids, labels, lengths, names)
@@ -797,10 +834,6 @@ def materialize(config, db, root, lengths, pool, cells, *, min_tokens=MIN_CALIBR
                 archive(folder / f"holdout_H_set{i}.npz", db, subset, labels, lengths, names)
                 linked_archive(seed_root / f"holdout_F_set{i}.npz", folder / f"holdout_F_set{i}.npz")
             publish_cell(config, cell, seed_idx, inventory, d)
-        if missing:
-            unstageable.update(missing)
-            inventory[UNSTAGEABLE] = unstageable
-            write_json(root / INDEX, inventory)
     return inventory
 
 
@@ -810,16 +843,16 @@ def stage(config, *, wave=None, chunk_source=None, curated=False, proxy=None, mi
     if chunk_source is not None:
         chunk_source = str(chunk_source)
     with staging_lock(root, dict(config, chunk_source=chunk_source)):
-        pool_path = root / "01_ingest.sqlite"
-        if not pool_path.exists():
-            ingest(prepare_inputs(config, root, chunk_source, proxy=proxy, curated=curated), pool_path, curated=curated)
         cells = [c for c in study_cells(config) if wave is None or wave in c["waves"]]
         if not cells:
             raise ValueError("No dataset cells in the selected wave")
         inventory = staged_cells(config)
-        if all(cell["name"] in inventory.get(UNSTAGEABLE, {}) or cell_ready(config, cell, i, inventory)
+        if all(not can_stage(cell, inventory, min_tokens) or cell_ready(config, cell, i, inventory)
                for cell in cells for i in SEED_INDICES):
             return inventory
+        pool_path = root / "01_ingest.sqlite"
+        if not pool_path.exists():
+            ingest(prepare_inputs(config, root, chunk_source, proxy=proxy, curated=curated), pool_path, curated=curated)
         with closing(sqlite3.connect(f"{pool_path.resolve().as_uri()}?mode=ro", uri=True)) as db:
             lengths, structured = pool_metadata(db)
             partition_path = root / "partition.npz"

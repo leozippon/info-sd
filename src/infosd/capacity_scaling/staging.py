@@ -120,9 +120,11 @@ def sampled_grid(config, cells, families, seed_idx, *, unstageable_cells=None):
     available = {int(k): len(families[k]) for k in keys}
     choices = {}
     grid = config["grid"]
-    # Retired CATH depths still define the historical family prefix when reachable.
-    depths = sorted(set(grid["depth"]["coarse_anchor"] + grid["depth"]["fine_fill"]
-                        + grid.get("staging_extra_depths", [])))
+    # Pin cohort selection to the original anchors when the plotted grid gains midpoints.
+    depths = grid.get("staging_depths")
+    if depths is None:
+        depths = grid["depth"]["coarse_anchor"] + grid["depth"]["fine_fill"] + grid.get("staging_extra_depths", [])
+    depths = sorted(set(depths))
     sizes = np.sort(list(available.values()))
     breadth_width = max(grid["breadth"]["coarse_anchor"] + grid["breadth"]["fine_fill"])
     # A partial sweep reports unavailable cells individually through its inventory.
