@@ -25,6 +25,8 @@ from src.infosd.capacity_scaling.scaling_law import (
     _hill_share,
     _seed_histogram,
     _surface_rows,
+    _valid_hill_params,
+    effective_clusters,
     effective_depth,
     is_calibration_cell,
     pruned_top_rungs,
@@ -106,7 +108,9 @@ def load_study(name, *, synthetic_root=None, truth=None):
         groups = ([summary["fits"].get(str(a), {}) for a in config["alphas"]]
                   if "alphas" in config else [summary["fits"]])
         refresh = (study.SINGLETON_CONTROL in config and "singleton_global_track" not in summary
-                   or any("w_shared" not in g or "constant_p_star" not in g["continuous"] for g in groups))
+                   or any("w_shared" not in g or "constant_p_star" not in g["continuous"]
+                          or any("x_axis" not in f for f in g.get("inter_cluster", {}).values())
+                          for g in groups))
     elif not refresh:
         if name == SYNTHETIC and root.is_dir():
             summary = dict(benchmark=name, saturation=[], fits={}, n_receipts=0)
@@ -311,39 +315,73 @@ def scale_limits(items, baseline=None):
     return min([GRID_X[0], *(v / 1.5 for v in values)]), max([GRID_X[1], *(v * 1.3 for v in values)])
 
 
-def plot_slice(ax, items, coordinates, field, fit, *, width=None):
+def _collapse_hill_params(surfaces):
+    surface = (surfaces or {}).get("clustered_hill", {})
+    fit = surface.get("collapse", {})
+    status = fit.get("status", surface.get("status", "refused_insufficient_data"))
+    params = fit.get("params") if status in ("ok", "refused_bound_pinned") else None
+    return params, status
+
+
+def plot_slice(ax, items, coordinates, field, fit, *, width=None, hill_params=None):
     inter = field == "M"
-    points = [item[field] for item in items]
-    if not inter and (alpha := fit.get("alpha", 1.0)) != 1:
-        if width is None:
-            width = items[0]["M"]
-        coordinates = effective_depth(coordinates, width, alpha)
-        points = effective_depth(points, width, alpha)
-    x = np.geomspace(coordinates[0], coordinates[-1], 200)
-    xlim = (x[0] / 1.38, x[-1] * 1.38)
+    hill = _valid_hill_params(hill_params if hill_params is not None else fit.get("hill_params")) if inter else None
+    below_count = 0
+    if inter and hill is not None:
+        plotted_items, points = [], []
+        for item in items:
+            count = effective_clusters(item, **hill)
+            if count >= 1.0:
+                plotted_items.append(item)
+                points.append(count)
+            else:
+                below_count += 1
+        max_x = max([max(coordinates, default=1.0), *points])
+        xlim = (0.85, max(2600.0, max_x * 1.27) if max_x >= 1000 else max(10.0, max_x * 1.38))
+        if len(points) >= 2 and min(points) < max(points):
+            x_curve = np.geomspace(min(points), max(points), 200)
+        else:
+            x_curve = np.geomspace(1.0, xlim[1] / 1.27, 200)
+        xlabel = r"Effective clusters $M_{\mathrm{eff}}$"
+    else:
+        plotted_items = items
+        points = [item[field] for item in items]
+        if not inter and (alpha := fit.get("alpha", 1.0)) != 1:
+            if width is None:
+                width = items[0]["M"]
+            coordinates = effective_depth(coordinates, width, alpha)
+            points = effective_depth(points, width, alpha)
+        x_curve = np.geomspace(coordinates[0], coordinates[-1], 200)
+        xlim = (x_curve[0] / 1.38, x_curve[-1] * 1.38)
+        xlabel = r"Clusters $M$" if inter else r"Effective depth $n_{\mathrm{eff}}$"
     marginal_axes(ax, xlim, [v for v in (1, 10, 100, 1000, 10000, 100000, 1000000) if xlim[0] < v < xlim[1]],
-                  r"Clusters $M$" if inter else r"Effective depth $n_{\mathrm{eff}}$")
-    ax.set_ylim(scale_limits(items))
-    plot_scales(ax, items, points)
+                  xlabel)
+    ax.set_ylim(scale_limits(plotted_items or items))
+    plot_scales(ax, plotted_items, points)
     keys = ("P_0", "B", "alpha_hat") if inter else ("P_base", "C", "n_half", "gamma")
-    if all(fit.get(key) is not None for key in keys):
+    compatible_fit = not (inter and hill is not None and fit.get("x_axis") == "M")
+    if compatible_fit and all(fit.get(key) is not None for key in keys):
         if inter:
             alpha = fit["alpha_hat"]
-            y = fit["P_0"] + fit["B"] * x**alpha
+            y = fit["P_0"] + fit["B"] * x_curve**alpha
             label = rf"$\hat{{\alpha}}={alpha:.2f}$"
             if fit.get("alpha_at_upper_bound"):
                 label += " (linear)"
         else:
             half, gamma = fit["n_half"], fit["gamma"]
-            y = fit["P_base"] + fit["C"] * _hill_share(x, half, gamma)
-            half_label = f"={half:.1f}" if half <= x[-1] else r">n_{\mathrm{eff,max}}"
+            y = fit["P_base"] + fit["C"] * _hill_share(x_curve, half, gamma)
+            half_label = f"={half:.1f}" if half <= x_curve[-1] else r">n_{\mathrm{eff,max}}"
             label = rf"$n_{{50}}{half_label},\ k={gamma:.2f}$"
         if fit["status"] == "refused_bound_pinned":
             label += " (bound)"
-        ax.plot(x, y, color=TEAL, lw=1.15)
+        ax.plot(x_curve, y, color=TEAL, lw=1.15)
+    elif inter and hill is not None and not plotted_items and below_count:
+        label = r"$M_{\mathrm{eff}}<1$"
     else:
         label = STATUS_LABELS[fit["status"]]
     panel_note(ax, label)
+    if inter and hill is not None and below_count and plotted_items:
+        panel_note(ax, rf"{below_count} at $M_{{\mathrm{{eff}}}}<1$", 1, align="right")
 
 
 COLLAPSE_X = (1.0, 2500.0)
@@ -391,8 +429,7 @@ def plot_collapse(ax, items, surfaces, note=None):
     ax.set_ylabel(STAR_LABEL, fontsize=7)
     surface = surfaces.get("clustered_hill", {})
     fit = surface.get("collapse", {})
-    status = fit.get("status", surface.get("status", "refused_insufficient_data"))
-    params = fit.get("params") if status in ("ok", "refused_bound_pinned") else None
+    params, status = _collapse_hill_params(surfaces)
     if note is not None:
         note.set_axis_off()
         score_table(note.inset_axes([0, 0, 1, 0.48]), surfaces)
@@ -402,12 +439,11 @@ def plot_collapse(ax, items, surfaces, note=None):
     for item in items:
         if item["status"] not in RIGHT_CENSORED | {"ok", "saturated_below_grid"}:
             continue
-        depths, freq = _seed_histogram(item)
         if params:
-            pooled = effective_depth(depths, freq[depths > 1].sum(), params["alpha"])
-            count = freq @ _hill_share(pooled, params["n_50"], params["k"])
+            count = effective_clusters(item, params["alpha"], params["n_50"], params["k"])
         else:
-            count = freq.sum()
+            _, freq = _seed_histogram(item)
+            count = float(freq.sum())
         if count >= 1:
             points.append((item, count))
         else:
@@ -506,9 +542,10 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title, *, full_m
 
     ax = fig.add_subplot(facet[1, -1])
     ax.set_axis_off()
-    ax.text(0, 0.5, r"Inter-cluster $P^*(M)$" + "\n" + r"$(K_{\mathrm{global}}+A\,[M\,s(n_{\mathrm{eff}})]^{\alpha})/c$",
+    ax.text(0, 0.5, r"Inter-cluster $P^*(M_{\mathrm{eff}})$" + "\n" + r"$(K_{\mathrm{global}}+A\,M_{\mathrm{eff}}^{\alpha})/c$",
             transform=ax.transAxes, weight="bold", va="center", linespacing=1.25)
 
+    collapse_params, _ = _collapse_hill_params(fits.get("continuous"))
     for i, n in enumerate(depths, start=2):
         box = facet[i, 0].get_position(fig)
         fig.text(box.x0 - 0.013, (box.y0 + box.y1) / 2, f"{n:,}", ha="right", va="center", fontsize=7, weight="bold")
@@ -545,7 +582,14 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title, *, full_m
             slab = [item for item in items.values() if item["n"] == n and item["breadth"]]
             fit = fits.get("inter_cluster", {})
             ax = fig.add_subplot(facet[i, -1])
-            plot_slice(ax, slab, all_widths, "M", fit.get(str(n), fit.get(n, {"status": "refused_insufficient_data"})))
+            plot_slice(
+                ax,
+                slab,
+                all_widths,
+                "M",
+                fit.get(str(n), fit.get(n, {"status": "refused_insufficient_data"})),
+                hill_params=collapse_params,
+            )
             if n != depths[-1]:
                 ax.set_xlabel("")
 

@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from scripts.capacity_scaling import plot_scaling_grids as plot
+from src.infosd.capacity_scaling import scaling_law as law
 from src.infosd.capacity_scaling import study
 from src.infosd.capacity_scaling.backbones import LADDER_RUNGS
 from src.infosd.core.io import write_json_with_sha256
@@ -417,8 +418,10 @@ def test_natural_grid_blind_and_singleton_panels_have_separate_labels(full_matri
     # Midpoint measurements are present even when only the anchors have mini-curves.
     widths = sorted({m for m, _ in by_coord})
     breadth = inter[depths.index(128)]
-    assert [line.get_xdata()[0] for line in breadth.lines] == widths
+    expected_meff = [law.effective_clusters(dict(M=m, n=128), alpha=1, n_50=8, k=2) for m in widths]
+    assert [line.get_xdata()[0] for line in breadth.lines] == pytest.approx(expected_meff)
     assert breadth.lines[widths.index(768)].get_alpha() == 0.28
+    assert inter[-1].get_xlabel() == r"Effective clusters $M_{\mathrm{eff}}$"
     for ax in intra:
         assert [line.get_xdata()[0] for line in ax.lines if line.get_marker() == "o"] == config["grid"]["breadth_depths"]
     assert intra[0].lines[config["grid"]["breadth_depths"].index(48)].get_alpha() == 0.28
@@ -466,6 +469,8 @@ def test_natural_grid_blind_and_singleton_panels_have_separate_labels(full_matri
             labels.extend(ax.get_legend().get_texts())
     boxes = [(t.get_text(), t.get_window_extent(canvas.get_renderer())) for t in labels if t.get_text()]
     assert any("Pure-singleton global control" in label for label, _ in boxes)
+    assert any(r"Inter-cluster $P^*(M_{\mathrm{eff}})$" in label and r"M_{\mathrm{eff}}^{\alpha}" in label
+               for label, _ in boxes)
     if populated:
         assert any("0.0400 bits/res" in label and "0.002" in label for label, _ in boxes)
     assert {"0.592", "0.133", "-0.401", "0.812", "0.231", "75%", "0.872", "0.912", "0.0150"} <= {
@@ -503,6 +508,55 @@ def test_full_matrix_cli_exports_only_active_diagnostics(tmp_path, monkeypatch):
         f"diagnostic-{study_id}-15x15-scaling-grid.{extension}"
         for study_id in ("7-synthetic", "9-mmseqs") for extension in ("pdf", "png")
     }
+
+
+def test_inter_cluster_slice_plot_uses_meff_and_falls_back_to_raw_m():
+    hill = dict(alpha=0.5, n_50=200.0, k=3.0)
+    widths = (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
+    threshold = study.MIN_CALIBRATION_TOKENS
+    items = []
+    for m in widths:
+        meff = law.effective_clusters(dict(M=m, n=16), **hill)
+        items.append(
+            dict(
+                M=m,
+                n=16,
+                D=threshold - 1 if m == 32 else threshold,
+                cluster_counts={"16": m},
+                status="ok",
+                P_sat=5e4 + 1e5 * max(meff, 1e-3) ** 0.5,
+                ci_lo=None,
+                ci_hi=None,
+                se_ln_p_sat=0.01,
+            )
+        )
+    fit = law.fit_inter_cluster_slice_power_law(items, hill_params=hill)
+    ax_meff, ax_sub, ax_raw = Figure(figsize=(9, 2.5)).subplots(1, 3)
+
+    plot.plot_slice(ax_meff, items, list(widths), "M", fit, hill_params=hill)
+    assert ax_meff.get_xlabel() == r"Effective clusters $M_{\mathrm{eff}}$"
+    assert ax_meff.get_xlim()[0] == pytest.approx(0.85)
+    marker_lines = [line for line in ax_meff.lines if line.get_marker() == "o"]
+    expected_ge1 = [law.effective_clusters(it, **hill) for it in items if law.effective_clusters(it, **hill) >= 1.0]
+    assert [line.get_xdata()[0] for line in marker_lines] == pytest.approx(expected_ge1)
+    assert marker_lines[0].get_alpha() == 0.28  # M=32 has D < 1M and M_eff >= 1.0
+    curve, = [line for line in ax_meff.lines if len(line.get_xdata()) > 2]
+    np.testing.assert_allclose(curve.get_ydata(), fit["P_0"] + fit["B"] * curve.get_xdata() ** fit["alpha_hat"])
+    notes = [t.get_text() for t in ax_meff.texts]
+    assert any(r"\hat{\alpha}=0.50" in note for note in notes)
+    assert any(r"2 at $M_{\mathrm{eff}}<1$" in note for note in notes)
+
+    singletons = [dict(M=m, n=1, D=threshold, cluster_counts={"1": m}, status="ok", P_sat=1e5) for m in (8, 16, 32)]
+    plot.plot_slice(ax_sub, singletons, list(widths), "M", dict(status="refused_insufficient_data"), hill_params=hill)
+    assert ax_sub.get_xlabel() == r"Effective clusters $M_{\mathrm{eff}}$"
+    assert ax_sub.get_xlim()[0] == pytest.approx(0.85)
+    assert not ax_sub.lines
+    assert any(r"$M_{\mathrm{eff}}<1$" in t.get_text() for t in ax_sub.texts)
+
+    raw_fit = law.fit_inter_cluster_slice_power_law(items)
+    plot.plot_slice(ax_raw, items, list(widths), "M", raw_fit)
+    assert ax_raw.get_xlabel() == r"Clusters $M$"
+    assert [line.get_xdata()[0] for line in ax_raw.lines if line.get_marker() == "o"] == list(widths)
 
 
 def test_atomic_figure_export(tmp_path, monkeypatch):

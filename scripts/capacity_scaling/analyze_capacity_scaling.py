@@ -312,7 +312,8 @@ def study_fits(items, config, *, clustered_hill=None):
     continuous = compare_capacity_surfaces(calibration, blind, clustered_hill=clustered_hill)
     surface = continuous["clustered_hill"]
     collapse = surface.get("collapse", {})
-    params = collapse.get("params", {}) if collapse.get("status") == "ok" else {}
+    collapse_status = collapse.get("status", surface.get("status"))
+    params = collapse.get("params", {}) if collapse_status in ("ok", "refused_bound_pinned") else {}
     alpha = params.get("alpha", 1.0)
     max_baseline = MAX_SLICE_BASELINE
     if params.get("K_global_over_c") is not None:
@@ -321,7 +322,9 @@ def study_fits(items, config, *, clustered_hill=None):
     grid = config["grid"]
     inter = {
         n: fit_inter_cluster_slice_power_law(
-            [r for r in accepted if r["n"] == n and r["breadth"]], max_baseline=max_baseline
+            [r for r in accepted if r["n"] == n and r["breadth"]],
+            hill_params=params or None,
+            max_baseline=max_baseline,
         )
         for n in grid["breadth_depths"]
     }

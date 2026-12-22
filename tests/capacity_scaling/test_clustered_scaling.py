@@ -254,6 +254,101 @@ def test_study_slices_use_global_scale_only_from_an_accepted_collapse(monkeypatc
         assert fit["status"] == ("ok" if expected == 8e5 else "refused_bound_pinned")
 
 
+def test_inter_cluster_slice_aligns_unsaturated_rows_onto_effective_clusters():
+    hill = dict(alpha=0.5, n_50=200.0, k=3.0)
+    widths = (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
+    n = 16
+    rows = []
+    for m in widths:
+        meff = law.effective_clusters(dict(M=m, n=n), **hill)
+        rows.append(
+            dict(
+                M=m,
+                n=n,
+                D=max(m * n * 384, 1_000_000),
+                cluster_counts={str(n): m},
+                P_sat=5e4 + 1e5 * max(meff, 1e-3) ** 0.5,
+                se_ln_p_sat=0.01,
+            )
+        )
+    # Single-source helper consistency across histogram and (M, n) fallback, and singleton zero.
+    assert law.effective_clusters(rows[-1], **hill) == pytest.approx(
+        law.effective_clusters(dict(M=2048, n=n), **hill)
+    )
+    assert law.effective_clusters(dict(M=64, n=1, cluster_counts={"1": 64}), **hill) == 0.0
+    assert law.effective_clusters(dict(M=64, n=1), **hill) == 0.0
+    seeded = dict(cluster_counts_by_seed=[{"1": 4, "16": 60}, {"1": 8, "16": 56}])
+    assert law.effective_clusters(seeded, **hill) == pytest.approx(
+        law.effective_clusters(dict(M=58, n=16), **hill)
+    )
+
+    raw_fit = law.fit_inter_cluster_slice_power_law(rows)
+    assert raw_fit["x_axis"] == "M" and raw_fit["n_points"] == len(rows)
+    assert raw_fit["alpha_hat"] > 0.75
+
+    meff_fit = law.fit_inter_cluster_slice_power_law(rows, hill_params=hill)
+    assert meff_fit["status"] == "ok"
+    assert meff_fit["x_axis"] == "M_eff"
+    assert meff_fit["hill_params"] == hill
+    assert all(v >= 1.0 for v in meff_fit["M_eff"])
+    assert meff_fit["n_points"] == len(meff_fit["M"]) == len(meff_fit["M_eff"]) == len(meff_fit["predictions"])
+    assert meff_fit["n_points"] < len(rows)
+    assert meff_fit["alpha_hat"] == pytest.approx(0.5, abs=1e-3)
+    assert meff_fit["P_0"] == pytest.approx(5e4, rel=1e-2)
+    assert meff_fit["r2_log"] == pytest.approx(1.0, abs=1e-5)
+
+    # Fewer than 4 points clearing M_eff >= 1.0 refuses cleanly with metadata intact.
+    sparse = law.fit_inter_cluster_slice_power_law(rows[:4], hill_params=hill)
+    assert sparse["status"] == "refused_insufficient_data"
+    assert sparse["predictions"] is None
+    assert sparse["x_axis"] == "M_eff" and sparse["hill_params"] == hill
+    assert sparse["n_points"] == len(sparse["M"]) == len(sparse["M_eff"]) == 2
+
+
+@pytest.mark.parametrize("collapse_status", ["ok", "refused_bound_pinned", "refused_unidentified"])
+def test_study_fits_forwards_hill_params_for_ok_and_bound_pinned_collapse(monkeypatch, collapse_status):
+    from scripts.capacity_scaling import analyze_capacity_scaling as analyzer
+
+    hill = dict(alpha=0.5, n_50=200.0, k=3.0)
+    widths = (32, 64, 128, 256, 512, 1024, 2048)
+    grid = dict(breadth_depths=[16], depth_widths=[128])
+    items = []
+    for m in widths:
+        meff = law.effective_clusters(dict(M=m, n=16), **hill)
+        items.append(
+            dict(
+                dataset=f"M{m}_n16",
+                M=m,
+                n=16,
+                D=2_000_000,
+                breadth=True,
+                depth=m == 128,
+                role="calibration",
+                status="ok",
+                cluster_counts={"16": m},
+                rungs=ladder(),
+                se_ln_p_sat=0.01,
+                P_sat=5e4 + 1e5 * meff**0.5,
+            )
+        )
+    collapse = dict(status=collapse_status, params=dict(K_global_over_c=5e4, w=0.2, **hill))
+    monkeypatch.setattr(
+        analyzer, "compare_capacity_surfaces", lambda *args, **kwargs: dict(clustered_hill=dict(collapse=collapse))
+    )
+    fits = analyzer.study_fits(items, dict(grid=grid))
+    inter = fits["inter_cluster"][16]
+    if collapse_status in ("ok", "refused_bound_pinned"):
+        assert inter["x_axis"] == "M_eff"
+        assert inter["hill_params"] == hill
+        assert inter["status"] == "ok"
+        assert inter["alpha_hat"] == pytest.approx(0.5, abs=1e-3)
+        assert fits["intra_cluster"][128]["alpha"] == 0.5
+    else:
+        assert inter["x_axis"] == "M"
+        assert "M_eff" not in inter
+        assert fits["intra_cluster"][128]["alpha"] == 1.0
+
+
 def test_weighted_slices_and_joint_uncertainty():
     def point(m, n):
         s = (n - 1) ** 1.3 / ((n - 1) ** 1.3 + 15**1.3)

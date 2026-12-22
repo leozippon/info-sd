@@ -582,6 +582,36 @@ def _hill_share(n, n_50, k):
     return np.where(n <= 1, 0.0, share)
 
 
+def _valid_hill_params(hill_params):
+    """Return validated ``{alpha, n_50, k}`` floats or ``None`` when incomplete or invalid."""
+    if not isinstance(hill_params, dict):
+        return None
+    try:
+        alpha = float(hill_params["alpha"])
+        n_50 = float(hill_params["n_50"])
+        k = float(hill_params["k"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (math.isfinite(alpha) and alpha > 0
+            and math.isfinite(n_50) and n_50 > 1.0
+            and math.isfinite(k) and k > 0):
+        return None
+    return dict(alpha=alpha, n_50=n_50, k=k)
+
+
+def effective_clusters(item, alpha, n_50, k):
+    """Compute a cell's effective cluster count ``M_eff = sum_m s(n_eff,m)``."""
+    if item.get("cluster_counts_by_seed") or item.get("cluster_counts"):
+        depths, freq = _seed_histogram(item)
+        pooled = effective_depth(depths, freq[depths > 1].sum(), alpha)
+        return float(freq @ _hill_share(pooled, n_50, k))
+    m = float(item["M"])
+    n = float(item["n"])
+    if n <= 1:
+        return 0.0
+    return float(m * _hill_share(effective_depth(n, m, alpha), n_50, k))
+
+
 def _prediction(params, form, inputs):
     if form == "passive":
         return params["P_global"] + params["B"] * inputs ** params["beta"]
@@ -805,7 +835,7 @@ def _measurements(rows, key="P_sat"):
     return p, np.maximum(se, 1e-6)
 
 
-def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0, max_baseline=MAX_SLICE_BASELINE):
+def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0, hill_params=None, max_baseline=MAX_SLICE_BASELINE):
     if not 0 < max_baseline < math.inf:
         raise ValueError("Expected a positive finite max_baseline")
     inter = axis == "M"
@@ -813,12 +843,30 @@ def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0, max_baseline=MAX_S
     fixed = "n" if inter else "M"
     if len({r.get(fixed) for r in rows}) > 1:
         raise ValueError(f"Expected fixed {fixed}")
-    x = np.array([r[axis] for r in rows], dtype=float)
-    if np.any(x < 1) or not np.isfinite(x).all():
+    raw_x = np.array([r[axis] for r in rows], dtype=float)
+    if np.any(raw_x < 1) or not np.isfinite(raw_x).all():
         raise ValueError("Invalid slice coordinates")
-    coordinates = {axis: x.tolist()}
-    if not inter:
-        x = effective_depth(x, [r.get("M", 1) for r in rows], alpha)
+    hill = _valid_hill_params(hill_params) if inter else None
+    if inter:
+        if hill is not None:
+            m_eff = np.array([effective_clusters(r, **hill) for r in rows], dtype=float)
+            keep = m_eff >= 1.0
+            rows = [r for r, flag in zip(rows, keep) if flag]
+            raw_m = raw_x[keep]
+            x = m_eff[keep]
+            coordinates = dict(
+                M=raw_m.tolist(),
+                M_eff=x.tolist(),
+                n_points=len(x),
+                x_axis="M_eff",
+                hill_params=hill,
+            )
+        else:
+            x = raw_x
+            coordinates = dict(M=x.tolist(), n_points=len(x), x_axis="M")
+    else:
+        coordinates = {axis: raw_x.tolist()}
+        x = effective_depth(raw_x, [r.get("M", 1) for r in rows], alpha)
         coordinates.update(alpha=alpha, n_eff=x.tolist())
     if len(np.unique(x)) < 4:
         return dict(status="refused_insufficient_data", predictions=None, **coordinates)
@@ -881,11 +929,11 @@ def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0, max_baseline=MAX_S
     )
 
 
-def fit_inter_cluster_slice_power_law(rows, *, p_global_fixed=None, max_baseline=MAX_SLICE_BASELINE):
-    """Fit a fixed-depth offset power law and report shifted and raw OLS slopes."""
+def fit_inter_cluster_slice_power_law(rows, *, p_global_fixed=None, hill_params=None, max_baseline=MAX_SLICE_BASELINE):
+    """Fit a fixed-depth offset power law in effective clusters ``M_eff`` (or raw ``M``) and report OLS slopes."""
     if p_global_fixed is not None and not 0 <= p_global_fixed < math.inf:
         raise ValueError("Invalid fixed global scale")
-    return _fit_slice(rows, "M", p_global_fixed, max_baseline=max_baseline)
+    return _fit_slice(rows, "M", p_global_fixed, hill_params=hill_params, max_baseline=max_baseline)
 
 
 def fit_intra_cluster_slice_hill(rows, alpha=1.0, *, max_baseline=MAX_SLICE_BASELINE):
