@@ -494,6 +494,42 @@ def test_demand_guard_distinguishes_pre_ignition_from_low_demand_and_censoring()
         law.fit_demand_capacity_surface([*cells, stalled])
 
 
+def test_wide_shallow_floor_does_not_bias_capacity_or_mdl():
+    cells, truth = [], {}
+    for m, n, saturation in [(m, 256, 0.9) for m in (8, 32, 64, 128, 256)] + [
+        (384, 96, 0.6), (1024, 12, 0.25), (2048, 8, 0.2)
+    ]:
+        k = 2e4 * m * saturation
+        scale = 1e5 + k / 0.25 if n == 256 else 6e5
+        rows = [dict(P_total=p, SE=0.002, L_H_cal=canonical_loss(p, scale, 0.45, 4.2, 3.0 if n == 256 else 3.7))
+                for p in np.geomspace(P_MIN, 4.36e8, 16)]
+        cells.append(dict(dataset=f"M{m}", alpha=1.0, M=m, n=n, D=m * n * 1024, K_cluster_true_bits=k,
+                          saturation_true=saturation, status="ok", P_sat=scale, se_ln_p_sat=0.02, rungs=rows))
+        truth[1.0, m, n] = dict(K_reuse_true_bits=k + 2.5e4, K_cluster_true_bits=k)
+    analytical = law.fit_demand_capacity_surface(cells, post_ignition=True)
+    assert analytical["sub_ignition_by_reason"] == {"below_analytical_n50": 2}
+    assert "ignition_regime" not in cells[0]
+    law.annotate_ignition_regimes(cells, {1.0: dict(alpha=1.0, n_50=256, k=2)})
+    assert cells[0]["saturation_empirical"] == 0.5
+    assert cells[-1]["n_eff_analytical"] == cells[-1]["n_eff_empirical"] == 8
+    assert cells[-1]["saturation_empirical"] < 0.5
+    reasons = dict(below_analytical_n50=2, below_empirical_n50=1)
+    demand = law.compare_demand_capacity_surfaces(cells)
+    assert demand["eta_test"]["collapse"]["eta"] == pytest.approx(1, rel=1e-4)
+    for fit in (demand["free"], demand["linear"]):
+        assert fit["sub_ignition_by_reason"] == reasons
+        assert fit["sub_ignition_datasets"] == ["M1024", "M2048", "M384"]
+        assert fit["collapse"]["r2_log_p_star"] == pytest.approx(1)
+        assert fit["all_cells"]["collapse"]["r2_log_p_star"] < 0.8
+    mdl = law.evaluate_synthetic_mdl_tracking(cells, truth)
+    assert mdl["global_fit"]["beta_K"] == pytest.approx(1)
+    assert mdl["by_alpha"]["1.0"]["n_cells"] == 5
+    assert mdl["regime_summary"]["sub_ignition_by_reason"] == reasons
+    assert mdl["regime_summary"]["sub_ignition_by_alpha"]["1.0"] == 3
+    assert mdl["sub_ignition_fit"]["by_alpha"]["1.0"]["n_cells"] == 3
+    assert mdl["all_cells_fit"]["global_fit"]["beta_K"] < 0.5
+
+
 def test_linear_demand_surface_is_accepted_when_capacity_scales_linearly():
     result = law.compare_demand_capacity_surfaces(_demand_cells(1.0, noise=0.002))
     for kind in ("collapse", "joint"):
@@ -540,7 +576,7 @@ def test_demand_surface_weights_single_seed_rungs_and_bounds_wald_intervals(tmp_
 
 def test_eta_test_skips_missing_or_invalid_standard_errors(monkeypatch):
     for uncertainty in (None, {"eta": {"se": 0}}, {"eta": {"se": math.inf}}):
-        def fit(records, *, linear=False):
+        def fit(records, *, linear=False, post_ignition=False):
             return dict(collapse=dict(status="ok", params=dict(eta=1), uncertainty=uncertainty))
 
         monkeypatch.setattr(law, "fit_demand_capacity_surface", fit)
@@ -693,15 +729,22 @@ def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(t
     partial, = [name for name in statuses if name.endswith("M256_n32")]
     stalled, = [name for name in statuses if name.endswith("M1024_n32")]
     assert statuses[partial] == "refused_insufficient_rungs"
-    assert demand["free"]["excluded_pre_ignition"] == [stalled]
     measurable = [name for name in statuses if not name.endswith("M8_n32")]
-    active = [name for name in measurable if name not in (partial, stalled)]
-    surfaces = list(summary["fits"]["1.0"]["continuous"].values())
+    complete = [name for name in measurable if name != partial]
+    sub = sorted(name for name in complete if name == stalled or "M4096_" in name)
+    active = [name for name in complete if name not in sub]
+    reasons = dict(singleton=1, below_analytical_n50=1, stalled_plateau=1)
+    for fit in summary["fits"]["1.0"]["continuous"].values():
+        # Hill and both baselines must still see the entire eligible depth sweep.
+        assert fit["datasets"] == complete and fit["n_rungs"] == 14 * len(complete)
+        assert set(fit["collapse"]["L_inf"]) == set(complete)
     for group in (demand, demand["by_alpha"]["1.0"]):
-        surfaces.extend([group["free"], group["linear"]])
-    for fit in surfaces:
-        assert fit["datasets"] == active and fit["n_rungs"] == 14 * len(active)
-        assert set(fit["collapse"]["L_inf"]) == set(active)
+        for fit in (group["free"], group["linear"]):
+            assert fit["datasets"] == active and fit["n_rungs"] == 14 * len(active)
+            assert set(fit["collapse"]["L_inf"]) == set(active)
+            assert fit["ignition_regime"] == "post_ignition"
+            assert fit["sub_ignition_datasets"] == sub and fit["sub_ignition_by_reason"] == reasons
+            assert fit["all_cells"]["n_datasets"] == len(complete)
     assert len(summary["mdl_tracking"]["cells"]) == sum(statuses[name] == "ok" for name in measurable)
     assert demand["linear"]["collapse"]["params"]["c"] == pytest.approx(0.03, rel=1e-3)
     assert demand["eta_test"]["collapse"]["eta"] == pytest.approx(1, rel=1e-3)
@@ -714,6 +757,15 @@ def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(t
         assert valid_receipt(tmp_path / "out" / name)
     table = json.loads((tmp_path / "out" / "surface_fits.json").read_text())
     assert _is_companion(table) and table["rows"] == json.loads(json.dumps(summary["surface_fits"]))
+    saved = json.loads((tmp_path / "out" / "summary.json").read_text())
+    assert all(set(law.IGNITION_FIELDS) <= row.keys() for row in saved["saturation"] + saved["mdl_tracking"]["cells"])
+    assert saved["demand_surface"]["free"]["sub_ignition_by_reason"] == reasons
+    for row in table["rows"]:
+        if row["form"].startswith("true_demand_"):
+            assert row["ignition_regime"] == "post_ignition"
+            assert (row["n_post_ignition"], row["n_sub_ignition"]) == (len(active), len(sub))
+            assert row["sub_ignition_by_reason"] == reasons
+            assert row["all_cells"]["collapse"]["eta"] is not None
 
 
 def test_routed_capacity_ratio_is_the_iso_loss_exchange_rate():

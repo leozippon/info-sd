@@ -329,10 +329,36 @@ def test_mdl_tracking_triplets():
     assert all(t["P_ratio"] == t["K_ratio"] for t in result["triplets"])
     rows[0]["P_sat"] = rows[1]["P_sat"]
     assert law.evaluate_synthetic_mdl_tracking(rows, truth)["monotonic_fraction"] == 0.75
+    for row in rows:
+        row["saturation_true"] = 0.5
+    law.annotate_ignition_regimes(rows, {0.5: dict(alpha=0.7, n_50=240, k=1.5)})
+    result = law.evaluate_synthetic_mdl_tracking(rows, truth)
+    assert [t["all_post_ignition"] for t in result["triplets"]] == [False, True, True, True]
+    assert result["n_post_ignition_triplets"] == 3
+    assert result["post_ignition_monotonic_fraction"] == 1 and result["monotonic_fraction"] == 0.75
+    first, second = result["cells"][:2]
+    assert first["n_eff_analytical"] == pytest.approx(1 + 95 * 16**0.5)
+    assert first["n_eff_empirical"] == pytest.approx(1 + 95 * 16**0.3)
+    assert second["saturation_empirical"] is second["sub_ignition_reason"] is None
     rows[0]["D"] += 1
     with pytest.raises(ValueError, match="unequal"):
         law.evaluate_synthetic_mdl_tracking(rows, truth)
 
+
+def test_ignition_matches_prior_to_measured_seeds_and_ignores_refused_hill():
+    from scripts.capacity_scaling import analyze_capacity_scaling as analyzer
+
+    key = (0.5, 64, 32)
+    row = dict(alpha=0.5, M=64, n=32, D=1_000_000, seed_indices=[0, 1])
+    truth = {key: {i: dict(D_tokens=row["D"], distinct_motif_tables=count, archetype_prior_bits=100,
+                           K_cluster_true_bits=count * 90, K_reuse_true_bits=count * 90 + 300, delta_h_reuse_star=1)
+                   for i, count in enumerate((8, 12, 16))}}
+    collapse = dict(status="refused_unidentified", params=dict(alpha=1, n_50=100, k=1))
+    fits = {"0.5": dict(continuous=dict(clustered_hill=dict(collapse=collapse)))}
+    analyzer.annotate_synthetic_cells([row], analyzer.average_truth(truth, [row]), fits)
+    assert row["K_cluster_true_bits"] == 900 and row["saturation_true"] == pytest.approx(0.9)
+    assert row["ignition_regime"] == "post_ignition" and row["sub_ignition_reason"] is None
+    assert row["n_eff_empirical"] is row["saturation_empirical"] is None
 
 
 def test_synthetic_staging_records_paired_draws_and_reuses_completed_cells(tmp_path, monkeypatch):

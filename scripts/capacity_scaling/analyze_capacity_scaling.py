@@ -18,6 +18,7 @@ from src.infosd.capacity_scaling.scaling_law import (
     SINGLETON_CELL_FIELDS,
     aggregate_multiseed_rungs,
     analyze_singleton_global_track,
+    annotate_ignition_regimes,
     compare_capacity_surfaces,
     compare_demand_capacity_surfaces,
     cluster_histogram,
@@ -186,35 +187,41 @@ def average_truth(groups, measurements):
                 raise ValueError(f"Analytical token count mismatch for {key}")
             truth[key] = dict(rows[0], **{
                 field: mean(r[field] for r in rows)
-                for field in ("K_reuse_true_bits", "K_cluster_true_bits", "delta_h_reuse_star")
+                for field in ("K_reuse_true_bits", "K_cluster_true_bits", "delta_h_reuse_star", "distinct_motif_tables")
             })
     return truth
 
 
-def _surface_records(items, truth):
-    """Use the same measured cells and analytical inputs for all compared surfaces."""
-    calibration = [r for r in items if is_calibration_cell(r) and r["rungs"]]
-    if not truth:
-        return calibration
-    records = []
-    for item in calibration:
+def annotate_synthetic_cells(items, truth, fits):
+    """Attach analytical truth and ignition diagnostics to every matched synthetic cell."""
+    hill_by_alpha = {}
+    for alpha, group in fits.items():
+        collapse = group.get("continuous", {}).get("clustered_hill", {}).get("collapse", {})
+        if collapse.get("status") == "ok":
+            hill_by_alpha[float(alpha)] = collapse["params"]
+    matched = []
+    for item in items:
         cell = truth.get((item["alpha"], item["M"], item["n"]))
         if cell:
             prior = cell["distinct_motif_tables"] * cell["archetype_prior_bits"]
-            records.append(dict(item, K_cluster_true_bits=cell["K_cluster_true_bits"],
-                                saturation_true=cell["K_cluster_true_bits"] / prior))
-    return records
+            item.update(K_cluster_true_bits=cell["K_cluster_true_bits"], saturation_true=cell["K_cluster_true_bits"] / prior)
+            matched.append(item)
+    annotate_ignition_regimes(matched, hill_by_alpha)
 
 
 def demand_surfaces(items, truth, alphas):
     """Fit the analytical-demand surface to the pooled calibration cells and each alpha alone."""
     if not truth:
         return None
-    records = _surface_records(items, truth)
+    records = [r for r in items if is_calibration_cell(r) and r["rungs"] and (r["alpha"], r["M"], r["n"]) in truth]
     if not records:
         return None
+    if not any("ignition_regime" in r for r in records):
+        records = [r.copy() for r in records]
+        annotate_synthetic_cells(records, truth, {})
     return dict(**compare_demand_capacity_surfaces(records), by_alpha={
-        str(alpha): compare_demand_capacity_surfaces([r for r in records if r["alpha"] == alpha]) for alpha in alphas
+        str(alpha): compare_demand_capacity_surfaces([r for r in records if r["alpha"] == alpha], post_ignition=True)
+        for alpha in alphas
     })
 
 
@@ -259,7 +266,9 @@ def surface_tables(fits, demand):
         for form in ("free", "linear"):
             fit = group[form]
             common = dict(scope=scope, form=f"true_demand_{form}", n_datasets=len(fit["datasets"]),
-                          n_rungs=fit.get("n_rungs"), P_min=fit.get("P_min"))
+                          n_rungs=fit.get("n_rungs"), P_min=fit.get("P_min"),
+                          **{k: fit.get(k) for k in ("ignition_regime", "n_post_ignition", "n_sub_ignition",
+                                                    "sub_ignition_by_reason", "all_cells")})
             kinds = [kind for kind in ("collapse", "joint") if kind in fit]
             for kind in kinds:
                 report = fit[kind]
@@ -297,8 +306,8 @@ def ladder_metadata(rows, cell, config):
                 D_by_seed={i: seeds[i][1] for i in indices})
 
 
-def study_fits(items, config, *, clustered_hill=None, truth=None):
-    calibration = _surface_records(items, truth)
+def study_fits(items, config, *, clustered_hill=None):
+    calibration = [r for r in items if is_calibration_cell(r) and r["rungs"]]
     blind = [r for r in items if r["role"] == "blind" and r["rungs"]]
     continuous = compare_capacity_surfaces(calibration, blind, clustered_hill=clustered_hill)
     surface = continuous["clustered_hill"]
@@ -402,7 +411,7 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
                            **{k: v for k, v in cell.items() if k != "name"}, **metadata,
                            rungs=aggregate_multiseed_rungs(rows, loss_key=ladder_loss_key(cell)))
 
-    synthetic = [r for r in items.values() if "alpha" in r and is_calibration_cell(r)]
+    synthetic = [r for r in items.values() if "alpha" in r]
     cell_truth = average_truth(truth or {}, synthetic)
     singletons = []
 
@@ -411,7 +420,7 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
         for item in surface_cohort:
             preliminary = estimate_saturation_scale(item["rungs"], bootstrap_draws=0, min_rungs=min_rungs)
             item["status"] = preliminary["status"]
-        surface = fit_continuous_capacity_surface(_surface_records(surface_cohort, cell_truth))
+        surface = fit_continuous_capacity_surface([r for r in surface_cohort if is_calibration_cell(r)])
         width = shared_width(surface)
         for item in cohort:
             control = item["role"] == SINGLETON_CONTROL
@@ -426,15 +435,17 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
             item["rungs"] = [{k: r[k] for k in ("rung", "P_total", "L_H_cal", "L_F_cal", "L_T", "SE_3", "SEM",
                                                 "L_F_cal_se", "SE_3_F", "SEM_F",
                                                 "n_seeds", "seeds") if k in r} for r in item["rungs"]]
-        return study_fits(surface_cohort, config, clustered_hill=surface, truth=cell_truth)
+        return study_fits(surface_cohort, config, clustered_hill=surface)
 
     alpha_values = config.get("alphas", [])
     if alpha_values:
         fits = {str(alpha): fit_cohort([r for r in items.values() if r["alpha"] == alpha])
                 for alpha in alpha_values}
+        annotate_synthetic_cells(synthetic, cell_truth, fits)
     else:
         fits = fit_cohort(list(items.values()))
-    demand = demand_surfaces(synthetic, cell_truth, alpha_values)
+    calibration = [r for r in synthetic if is_calibration_cell(r)]
+    demand = demand_surfaces(calibration, cell_truth, alpha_values)
     surfaces, predictions = surface_tables(fits, demand)
     summary = dict(
         benchmark=config["benchmark"], min_calibration_tokens=MIN_CALIBRATION_TOKENS,
@@ -443,7 +454,7 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
         missing_ladders=sorted(specs.keys() - ladders.keys()), n_receipts=sum(map(len, ladders.values())),
         unstageable_cells=unstageable,
         blind_contrasts=blind_contrasts(items),
-        mdl_tracking=evaluate_synthetic_mdl_tracking(synthetic, cell_truth),
+        mdl_tracking=evaluate_synthetic_mdl_tracking(calibration, cell_truth),
         **({MOE_SWEEP: expert_sweeps(receipts, config, items)} if MOE_SWEEP in config else {}),
     )
     if singletons or SINGLETON_CONTROL in config:

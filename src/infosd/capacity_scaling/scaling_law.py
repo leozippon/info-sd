@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 import math
 
 import numpy as np
@@ -993,8 +994,23 @@ def _tracking_stats(rows):
     )
 
 
+def _tracking_fits(rows, alphas):
+    return dict(global_fit=_tracking_stats(rows),
+                by_alpha={str(a): _tracking_stats([r for r in rows if r["alpha"] == a]) for a in alphas})
+
+
+def _monotonic_fraction(triplets):
+    return sum(t["strict_monotonic"] for t in triplets) / len(triplets) if triplets else None
+
+
 def evaluate_synthetic_mdl_tracking(rows, true_demand_by_cell):
-    """Match accepted measurements to analytical cells keyed by (alpha, M, n)."""
+    """Regress accepted scales on demand, using post-ignition rows when annotated.
+
+    The original monotonic fraction covers all matched triplets. Report the
+    fraction for wholly post-ignition triplets alongside it.
+    """
+    rows = list(rows)
+    annotated = any("ignition_regime" in r for r in rows)
     matched, groups, missing = [], {}, []
     for row in rows:
         if row.get("status", "ok") != "ok" or row.get("P_sat") is None:
@@ -1017,9 +1033,12 @@ def evaluate_synthetic_mdl_tracking(rows, true_demand_by_cell):
             K_cluster_true_bits=truth.get("K_cluster_true_bits"),
             delta_h_reuse_star=truth.get("delta_h_reuse_star"),
         )
+        if "ignition_regime" in row:
+            point.update({k: row.get(k) for k in IGNITION_FIELDS})
         matched.append(point)
         group[alpha] = point
     alphas = (0.5, 0.7, 1.0)
+    summary = _regime_summary(matched) if annotated else None
     triplets = []
     for (m, n), group in sorted(groups.items()):
         if not all(a in group for a in alphas):
@@ -1041,22 +1060,23 @@ def evaluate_synthetic_mdl_tracking(rows, true_demand_by_cell):
                 delta_h_reuse_star=star,
                 delta_h_star_range=max(star) - min(star) if None not in star else None,
                 strict_monotonic=p[0] < p[1] < p[2],
+                all_post_ignition=all(r["ignition_regime"] == "post_ignition" for r in points) if annotated else None,
                 P_ratio=p[2] / p[0],
                 K_ratio=k[2] / k[0],
             )
         )
-    return dict(
-        global_fit=_tracking_stats(matched),
-        by_alpha={str(a): _tracking_stats([r for r in matched if r["alpha"] == a]) for a in alphas},
-        cells=matched,
-        missing_truth=missing,
-        triplet_alphas=list(alphas),
-        triplets=triplets,
-        n_triplets=len(triplets),
-        monotonic_fraction=sum(t["strict_monotonic"] for t in triplets) / len(triplets)
-        if triplets
-        else None,
-    )
+    result = dict(cells=matched, missing_truth=missing, triplet_alphas=list(alphas), triplets=triplets,
+                  n_triplets=len(triplets), monotonic_fraction=_monotonic_fraction(triplets))
+    if not annotated:
+        return dict(result, **_tracking_fits(matched, alphas))
+    post = [r for r in matched if r["ignition_regime"] == "post_ignition"]
+    sub = [r for r in matched if r["ignition_regime"] == "sub_ignition"]
+    summary["sub_ignition_by_alpha"] = {str(a): sum(r["alpha"] == a for r in sub) for a in alphas}
+    post_triplets = [t for t in triplets if t["all_post_ignition"]]
+    return dict(result, ignition_regime="post_ignition", **_tracking_fits(post, alphas), regime_summary=summary,
+                sub_ignition_fit=_tracking_fits(sub, alphas), all_cells_fit=_tracking_fits(matched, alphas),
+                n_post_ignition_triplets=len(post_triplets),
+                post_ignition_monotonic_fraction=_monotonic_fraction(post_triplets))
 
 
 SURFACE_FORMS = ("clustered_hill", "token_1d", "constant_p_star")
@@ -1355,20 +1375,11 @@ def _calibration_ladders(dataset_records):
     if len({item["dataset"] for item, _ in eligible}) != len(eligible):
         raise ValueError("Expected distinct calibration datasets")
     # The pooled demand fit must use the union of the individual alpha cohorts.
-    cohorts = {}
+    tops = defaultdict(float)
     for item, rows in eligible:
-        cohorts.setdefault(item.get("alpha"), []).append((item, rows))
-    active, excluded = set(), []
-    for cohort in cohorts.values():
-        top = max(rows[-1]["P_total"] for _, rows in cohort)
-        complete = [(item, rows) for item, rows in cohort if not _unfinished(item, rows, top)]
-        if any("saturation_true" in item for item, _ in complete):
-            # Apply the analytical plateau guard to every form in a synthetic comparison.
-            skip = _pre_ignition_mask(complete, *_demand_inputs(complete))
-            excluded.extend(item["dataset"] for (item, _), flag in zip(complete, skip) if flag)
-        active.update(item["dataset"] for item, _ in complete)
-    active.difference_update(excluded)
-    return [(item, rows) for item, rows in eligible if item["dataset"] in active], excluded
+        alpha = item.get("alpha")
+        tops[alpha] = max(tops[alpha], rows[-1]["P_total"])
+    return [(item, rows) for item, rows in eligible if not _unfinished(item, rows, tops[item.get("alpha")])]
 
 
 def _stack_ladders(eligible, variance=0.0):
@@ -1436,7 +1447,7 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
     """
     if form not in SURFACE_FORMS:
         raise ValueError(f"Unknown capacity surface {form}")
-    eligible, _ = _calibration_ladders(dataset_records)
+    eligible = _calibration_ladders(dataset_records)
     datasets = [item for item, _ in eligible]
     names = [item["dataset"] for item in datasets]
     if len(names) < 3:
@@ -1651,7 +1662,7 @@ def compare_capacity_surfaces(calibration, blind, *, clustered_hill=None):
         raise ValueError("Blind dataset in calibration")
     if clustered_hill is not None:
         # Fixed-width fits can change which partial ladders are still falling.
-        eligible, _ = _calibration_ladders(calibration)
+        eligible = _calibration_ladders(calibration)
         if clustered_hill.get("datasets") != [item["dataset"] for item, _ in eligible]:
             clustered_hill = None
     results = {}
@@ -1726,7 +1737,92 @@ def _pre_ignition_mask(eligible, demand, saturation):
     return active & ~censored & (threshold >= DROP_FLOOR) & (drops < threshold)
 
 
-def fit_demand_capacity_surface(dataset_records, *, linear=False):
+def _stalled_datasets(eligible):
+    cohorts = defaultdict(list)
+    for item, rows in eligible:
+        cohorts[item.get("alpha")].append((item, rows))
+    stalled = set()
+    for cohort in cohorts.values():
+        mask = _pre_ignition_mask(cohort, *_demand_inputs(cohort))
+        stalled.update(item["dataset"] for (item, _), flag in zip(cohort, mask) if flag)
+    return stalled
+
+
+IGNITION_FIELDS = ("ignition_regime", "sub_ignition_reason", "n_eff_analytical", "n_eff_empirical",
+                   "saturation_true", "saturation_empirical")
+
+
+def annotate_ignition_regimes(records, hill_by_alpha):
+    """Annotate synthetic cells in place after fitting the full depth sweep.
+
+    The analytical test uses exact table information. Only an accepted cohort
+    collapse supplies the second test, with its own fitted sharing exponent.
+    """
+    records = list(records)
+    stalled = _stalled_datasets(_calibration_ladders(r for r in records if is_calibration_cell(r)))
+    for row in records:
+        n, m, alpha = row["n"], row["M"], row["alpha"]
+        hill = hill_by_alpha.get(alpha) or hill_by_alpha.get(str(alpha))
+        empirical_depth = empirical = None
+        if hill:
+            empirical_depth = float(effective_depth(n, m, hill["alpha"]))
+            empirical = float(_hill_share(empirical_depth, hill["n_50"], hill["k"]))
+        reason = None
+        if n == 1:
+            reason = "singleton"
+        elif row["saturation_true"] < 0.5:
+            reason = "below_analytical_n50"
+        elif empirical is not None and empirical < 0.5:
+            reason = "below_empirical_n50"
+        elif row.get("dataset") in stalled:
+            reason = "stalled_plateau"
+        row.update(ignition_regime="sub_ignition" if reason else "post_ignition", sub_ignition_reason=reason,
+                   n_eff_analytical=float(effective_depth(n, m, alpha)), n_eff_empirical=empirical_depth,
+                   saturation_empirical=empirical)
+
+
+def _regime_summary(rows):
+    if any(r.get("ignition_regime") not in ("post_ignition", "sub_ignition") for r in rows):
+        raise ValueError("Expected a known ignition regime for every cell")
+    sub = [r for r in rows if r["ignition_regime"] == "sub_ignition"]
+    return dict(n_post_ignition=len(rows) - len(sub), n_sub_ignition=len(sub),
+                sub_ignition_by_reason=dict(Counter(r["sub_ignition_reason"] for r in sub)))
+
+
+def fit_demand_capacity_surface(dataset_records, *, linear=False, post_ignition=False):
+    """Fit post-ignition ladders when annotated, retaining a pooled diagnostic.
+
+    For unannotated inputs, request the analytical and plateau checks with
+    post_ignition=True. The default retains the historical plateau screen alone.
+    """
+    records = list(dataset_records)
+    annotated = any("ignition_regime" in r for r in records)
+    if post_ignition and not annotated:
+        records = [r.copy() for r in records]
+        annotate_ignition_regimes(records, {})
+    eligible = _calibration_ladders(records)
+    if not (annotated or post_ignition):
+        excluded = sorted(_stalled_datasets(eligible))
+        active = [(item, rows) for item, rows in eligible if item["dataset"] not in excluded]
+        return dict(_fit_demand_ladders(active, linear), ignition_regime="all", excluded_pre_ignition=excluded)
+
+    summary = _regime_summary([item for item, _ in eligible])
+    active = [(item, rows) for item, rows in eligible if item["ignition_regime"] == "post_ignition"]
+    excluded = sorted(item["dataset"] for item, _ in eligible if item["ignition_regime"] == "sub_ignition")
+    result = _fit_demand_ladders(active, linear)
+    pooled = _fit_demand_ladders(eligible, linear) if excluded else result
+    diagnostic = dict(status=pooled["status"], n_datasets=len(eligible))
+    for kind in ("collapse", "joint"):
+        if kind in pooled:
+            report = pooled[kind]
+            diagnostic[kind] = dict(status=report["status"], eta=report.get("params", {}).get("eta"),
+                                    r2_log_p_star=report.get("r2_log_p_star"), r2_norm=report.get("r2_norm"),
+                                    pinned=report.get("pinned"))
+    return dict(result, ignition_regime="post_ignition", **summary, sub_ignition_datasets=excluded,
+                excluded_pre_ignition=excluded, all_cells=diagnostic)
+
+
+def _fit_demand_ladders(eligible, linear):
     """Fit eligible rungs to the canonical saturation curve driven by analytical cluster demand.
 
     ``L_hat(P) = L_inf + (L_0 - L_inf) phi(P; P*, w, P_min)`` with ``P* = K_global / c + (K_cluster_true / c)^(1/eta)``.
@@ -1735,13 +1831,11 @@ def fit_demand_capacity_surface(dataset_records, *, linear=False):
     linear matched scale ``P* = (K_global + K_cluster_true) / c`` and ``linear=True`` fixes it. The collapse
     fit concentrates each cell's ``(L_0, L_inf)`` out by WLS. The joint fit predicts the floor from the
     cell's analytical saturation ``s = K_cluster_true / K_cluster_prior`` as ``L_inf = L_unsaturated - g_cluster s``
-    and keeps only ``L_0`` free. Both fits exclude pre-ignition plateaus before pooling seed
-    variance and keep full spines even if the measured loss never flattens.
+    and keeps only ``L_0`` free. Pool seed variance only within the selected cells.
     """
-    eligible, excluded = _calibration_ladders(dataset_records)
     demand, saturation = _demand_inputs(eligible)
     names = [item["dataset"] for item, _ in eligible]
-    result = dict(linear=linear, datasets=names, excluded_pre_ignition=excluded)
+    result = dict(linear=linear, datasets=names)
     if len(names) < 3:
         return dict(result, status="refused_insufficient_data")
     variance = _seed_variance(rows for _, rows in eligible)
@@ -1809,11 +1903,11 @@ def fit_demand_capacity_surface(dataset_records, *, linear=False):
                 collapse=collapse, joint=joint)
 
 
-def compare_demand_capacity_surfaces(dataset_records):
+def compare_demand_capacity_surfaces(dataset_records, *, post_ignition=False):
     """Fit the free and linear demand surfaces and test capacity-scaling linearity ``eta = 1``."""
     records = list(dataset_records)
-    free = fit_demand_capacity_surface(records)
-    linear = fit_demand_capacity_surface(records, linear=True)
+    free = fit_demand_capacity_surface(records, post_ignition=post_ignition)
+    linear = fit_demand_capacity_surface(records, linear=True, post_ignition=post_ignition)
     tests = {}
     for kind in ("collapse", "joint"):
         report, nested = free.get(kind, {}), linear.get(kind, {})

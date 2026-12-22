@@ -24,7 +24,9 @@ from src.infosd.capacity_scaling.study import (
     MMSEQS_CONFIG,
     MOE_SWEEP,
     P0_STUDIES,
+    SEED_INDICES,
     SINGLETON_CONTROL,
+    WAVES,
     cell_directory,
     gpu_allocation,
     is_priority_task,
@@ -36,6 +38,41 @@ from src.infosd.capacity_scaling.study import (
 from src.infosd.core.io import write_json_with_sha256
 
 ROLE_ORDER = ("blind", SINGLETON_CONTROL, "calibration")
+
+
+def test_studies_use_directed_contacts_and_exclude_preemption_sweeps():
+    def check_settings(value):
+        if isinstance(value, dict):
+            assert value.get("zero_marginal_bijective", False) is False
+            assert value.get("contact_mode", "directed_conditional") == "directed_conditional"
+            for key, child in value.items():
+                if key != "zero_marginal_bijective":
+                    check_settings(key)
+                check_settings(child)
+        elif isinstance(value, list):
+            for child in value:
+                check_settings(child)
+        elif isinstance(value, str):
+            name = value.lower().replace("-", "_").replace(" ", "")
+            assert "zero_marginal_bijective" not in name
+            assert "preemption" not in name and "overcapacity" not in name.replace("_", "")
+            assert "e_instance<e_cluster" not in name
+
+    assert set(WAVES) == {"ignition_gate", "gate2_pilot", "coarse_anchor", "fine_fill", "blind", "singleton_control"}
+    for path in CONFIGS.glob("*.json"):
+        config = load_config(path)
+        check_settings(config)
+        for cell in study_cells(config):
+            assert set(cell["waves"]) <= set(WAVES)
+            check_settings(cell)
+        for stage in ("zero_marginal_bijective", "overcapacity_preemption"):
+            with pytest.raises(ValueError, match="Unknown stage"):
+                build_manifest(config, stage=stage, inventory={})
+        for alpha in config.get("alphas", []):
+            for seed_idx in SEED_INDICES:
+                pool = synthetic_pool_config(config, alpha, seed_idx)
+                assert pool.contact_mode == "directed_conditional"
+                assert pool.zero_marginal_bijective is False
 
 
 def test_aligned_studies_and_rounding():
@@ -361,8 +398,9 @@ def test_pruned_synthetic_prefix_survives_cohort_and_pooled_surface_gating(tmp_p
         c = cells[name]
         publish_ladder(config, c, inventory[name], range(3), knee=2e6,
                        rungs=LADDER_RUNGS[:12] if name == short else LADDER_RUNGS)
+        # Keep both cells above half saturation to isolate the pruning and rung gates.
         truth[1.0, c["M"], c["n"]] = {
-            i: dict(D_tokens=inventory[name][str(i)], K_cluster_true_bits=1e4, K_reuse_true_bits=2e4,
+            i: dict(D_tokens=inventory[name][str(i)], K_cluster_true_bits=6e4, K_reuse_true_bits=7e4,
                     delta_h_reuse_star=0.4, distinct_motif_tables=10, archetype_prior_bits=1e4)
             for i in range(3)
         }

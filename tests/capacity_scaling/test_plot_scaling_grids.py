@@ -247,14 +247,70 @@ def test_pooled_depth_and_background_markers():
                     assert line.get_color() == plot.MUTED and line.get_alpha() == 0.28
 
 
+def synthetic_gate(config):
+    table = {f"M{m}": {f"n{n}": m * n for n in config["grid"]["breadth_depths"]} for m in (8, 2048)}
+    return dict(n_50=50, domain_prior_bits=study.synthetic_pool_config(config, 1.0).domain_prior_bits,
+                K_cluster_bits={str(alpha): table for alpha in config["alphas"]})
+
+
 def test_synthetic_demand_uses_representative_depths():
     config = study.load_config()
-    table = {f"M{m}": {f"n{n}": m * n for n in config["grid"]["breadth_depths"]} for m in (8, 2048)}
-    gate = dict(n_50=50, domain_prior_bits=study.synthetic_pool_config(config, 1.0).domain_prior_bits,
-                K_cluster_bits={str(alpha): table for alpha in config["alphas"]})
     fig = Figure()
-    plot.plot_demand(fig, fig.add_gridspec(1, 1)[0], config, dict(saturation=[]), dict(gate_one=gate), {})
+    plot.plot_demand(fig, fig.add_gridspec(1, 1)[0], config, dict(saturation=[]), dict(gate_one=synthetic_gate(config)), {})
     assert [line.get_ydata()[0] / 8 for line in fig.axes[2].lines] == [32, 128, 512] * 3
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_demand_panel_separates_ignition_regimes(legacy):
+    config = study.load_config()
+    items, truth = [], {}
+    # All three clear analytical half-saturation, but the first misses the empirical threshold.
+    for m, n, bits, scale in [(512, 128, 8e6, 6e5), (64, 256, 1e6, 2e6), (256, 256, 4e6, 9e6)]:
+        item = dict(dataset=f"M{m}_n{n}", M=m, n=n, alpha=1.0, seed_indices=[0], D=m * n * 384,
+                    status="ok", P_sat=scale, ci_lo=scale * 0.8, ci_hi=scale * 1.2, rungs=[])
+        if not legacy:
+            item["ignition_regime"] = "sub_ignition" if n == 128 else "post_ignition"
+        items.append(item)
+        truth[1.0, m, n] = {0: dict(D_tokens=item["D"], K_cluster_true_bits=bits, K_reuse_true_bits=bits + 80,
+                                     delta_h_reuse_star=1.0, distinct_motif_tables=m, archetype_prior_bits=2e4)}
+
+    def surface(eta):
+        params = dict(eta=eta, K_global_over_c=1e5, c=15)
+        return dict(ignition_regime="all" if legacy else "post_ignition", collapse=dict(status="ok", params=params))
+
+    hill = dict(collapse=dict(status="ok", params=dict(n_50=200, k=2, alpha=1.0)))
+    summary = dict(saturation=items, demand_surface=dict(free=surface(0.77), linear=surface(1)),
+                   fits={"1.0": dict(continuous=dict(clustered_hill=hill))})
+    fig = Figure(figsize=(17, 3))
+    canvas = FigureCanvasAgg(fig)
+    plot.plot_demand(fig, fig.add_gridspec(1, 1)[0], config, summary, dict(gate_one=synthetic_gate(config)), truth)
+    canvas.draw()
+    ax = fig.axes[-1]
+    shallow, deep, _ = [line for line in ax.lines if line.get_marker() == "o"]
+    assert shallow.get_markerfacecolor() == "none" and shallow.get_alpha() == 0.35
+    assert deep.get_markerfacecolor() == plot.ALPHA_COLORS[-1] and deep.get_alpha() == 1
+    assert shallow.get_markeredgewidth() < deep.get_markeredgewidth()
+    faint, solid, _ = ax.collections
+    assert faint.get_alpha() == 0.35 and solid.get_alpha() == 1
+    assert faint.get_linewidths()[0] < solid.get_linewidths()[0]
+    legend = ax.get_legend()
+    labels = [t.get_text() for t in legend.get_texts()]
+    assert labels[:2] == ["Post-ignition", "Sub-ignition"]
+    header_boxes = [fig.axes[0].texts[0].get_window_extent()]
+    for panel in fig.axes[2:]:
+        box = panel.get_legend().get_window_extent()
+        assert not box.overlaps(panel.get_tightbbox(canvas.get_renderer(), bbox_extra_artists=[]))
+        assert not any(box.overlaps(other) for other in header_boxes)
+        header_boxes.append(box)
+    curves = [line for line in ax.lines if len(line.get_xdata()) > 1]
+    if legacy:
+        # With no rungs to refit, the old pooled curves must disappear.
+        assert not curves and "ignition_regime" not in items[0]
+    else:
+        assert [line.get_linestyle() for line in curves] == ["-", "--"]
+        assert "0.77" in labels[2] and "1" in labels[3]
+        for line in curves:
+            assert line.get_xdata()[[0, -1]].tolist() == [1e6, 4e6]
 
 
 def test_blind_panel_uses_calibrated_scale_and_width_and_marks_bounds():

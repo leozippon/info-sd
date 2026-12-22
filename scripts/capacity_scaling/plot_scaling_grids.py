@@ -279,19 +279,28 @@ def marginal_axes(ax, xlim, x_ticks, label):
     style_axes(ax)
 
 
-def plot_scales(ax, items, coordinates, color=KNEE, *, scale_key="P_sat"):
+def plot_scales(ax, items, coordinates, color=KNEE, *, scale_key="P_sat", by_ignition=False):
     for item, x in zip(items, coordinates, strict=True):
-        active = scale_key == "P_star_global" or item.get("role") == "blind" or is_calibration_cell(item)
-        style = dict(color=color, zorder=4) if active else dict(color=MUTED, alpha=0.28, zorder=1)
+        if by_ignition:
+            post = item["ignition_regime"] == "post_ignition"
+            style = dict(color=color, mfc=color if post else "none", mew=0.85 if post else 0.5,
+                         alpha=1 if post else 0.35, zorder=4 if post else 1)
+            bars = dict(color=color, alpha=style["alpha"], lw=0.7 if post else 0.4, zorder=2 if post else 1)
+        else:
+            active = scale_key == "P_star_global" or item.get("role") == "blind" or is_calibration_cell(item)
+            style = dict(color=color, zorder=4) if active else dict(color=MUTED, alpha=0.28, zorder=1)
+            if item["status"] != "ok":
+                style["mfc"] = "none"
+            bars = dict(color=style["color"], alpha=0.65 if active else 0.28, lw=0.7)
         if item["status"] == "ok":
             p, lo, hi = (item.get(k) for k in (scale_key, "ci_lo", "ci_hi"))
             if lo is not None:
-                ax.vlines(x, lo, hi, color=style["color"], alpha=0.65 if active else 0.28, lw=0.7)
+                ax.vlines(x, lo, hi, **bars)
             ax.plot(x, p, "o", ms=3, **style)
         elif item["status"] == "saturated_below_grid":
-            ax.plot(x, item["P_sat_upper_bound"], "v", mfc="none", ms=3, **style)
+            ax.plot(x, item["P_sat_upper_bound"], "v", ms=3, **style)
         elif item["status"] in RIGHT_CENSORED:
-            ax.plot(x, item["P_sat_lower_bound"], "^", mfc="none", ms=3, **style)
+            ax.plot(x, item["P_sat_lower_bound"], "^", ms=3, **style)
 
 
 def scale_limits(items, baseline=None):
@@ -842,7 +851,8 @@ def plot_demand(fig, slot, config, summary, truth_doc, truth):
     empirical = analyzer.average_truth(truth, measurements)
     columns = 4 if empirical else 3
     strip = slot.subgridspec(2, columns, height_ratios=[0.3, 1], hspace=0.24, wspace=0.41)
-    heading(fig.add_subplot(strip[0, :]), "d   Synthetic MDL demand")
+    header = fig.add_subplot(strip[0, :])
+    heading(header, "d   Synthetic MDL demand")
     gate = truth_doc["gate_one"]
     half = gate["n_50"]
     exact = fig.add_subplot(strip[1, 0])
@@ -877,29 +887,56 @@ def plot_demand(fig, slot, config, summary, truth_doc, truth):
     truth_axis(width_plot, r"Clusters $M$", demand_label)
     truth_axis(depth_plot, r"Samples per cluster $n$", demand_label)
     depth_plot.set_title(rf"Fixed width $M={width}$", loc="left", fontsize=8)
-    legend(width_plot, [Line2D([], [], ls=ls, color=MUTED, label=rf"$n={n}$")
-                        for n, ls in zip(n_values, dash_styles, strict=True)], ncol=1, location="upper left")
-    depth_plot.legend(frameon=False, loc="lower right", fontsize=7.5)
+    # Keep the keys above the plots so neither the data nor the fitted curves can cross them.
+    key_style = dict(frameon=False, loc="center", fontsize=7.5, ncols=3, bbox_transform=header.transAxes)
+    width_key = [Line2D([], [], ls=ls, color=MUTED, label=rf"$n={n}$")
+                 for n, ls in zip(n_values, dash_styles, strict=True)]
+    width_plot.legend(handles=width_key, bbox_to_anchor=(0.34 if empirical else 0.5, 0.52), **key_style)
+    depth_plot.legend(bbox_to_anchor=(0.57 if empirical else 0.85, 0.52), **key_style)
     if empirical:
-        ax = fig.add_subplot(strip[1, 3])
-        for alpha, color in zip(config["alphas"], ALPHA_COLORS, strict=True):
-            rows = [r for r in measurements if r["alpha"] == alpha and (alpha, r["M"], r["n"]) in empirical]
-            plot_scales(ax, rows, [empirical[alpha, r["M"], r["n"]]["K_cluster_true_bits"] for r in rows], color)
-        demand = summary.get("demand_surface") or analyzer.demand_surfaces(measurements, empirical, config["alphas"])
-        measured = [r["K_cluster_true_bits"] for r in empirical.values()]
+        plot_demand_surface(fig.add_subplot(strip[1, 3]), header, config, summary, empirical, demand_label)
+
+
+def plot_demand_surface(ax, header, config, summary, empirical, demand_label):
+    rows = [r for r in summary["saturation"] if (r["alpha"], r["M"], r["n"]) in empirical]
+    demand = summary.get("demand_surface") or {}
+    if any("ignition_regime" not in r for r in rows):
+        # Older summaries pooled both regimes. Reclassify copies and discard the pooled curves.
+        rows = [r.copy() for r in rows]
+        analyzer.annotate_synthetic_cells(rows, empirical, summary.get("fits", {}))
+        demand = {}
+    if demand.get("free", {}).get("ignition_regime") != "post_ignition":
+        demand = analyzer.demand_surfaces(rows, empirical, config["alphas"]) or {}
+
+    def cluster_bits(row):
+        return empirical[row["alpha"], row["M"], row["n"]]["K_cluster_true_bits"]
+
+    for alpha, color in zip(config["alphas"], ALPHA_COLORS, strict=True):
+        cohort = [r for r in rows if r["alpha"] == alpha]
+        plot_scales(ax, cohort, map(cluster_bits, cohort), color, by_ignition=True)
+    handles = [
+        Line2D([], [], ls="none", marker="o", ms=4, color=INK, label="Post-ignition"),
+        Line2D([], [], ls="none", marker="o", ms=4, color=INK, mfc="none", alpha=0.35, label="Sub-ignition"),
+    ]
+    measured = [cluster_bits(r) for r in rows if r["ignition_regime"] == "post_ignition"]
+    for key, ls in (("free", "-"), ("linear", "--")):
+        fit = demand.get(key, {}).get("collapse", {})
+        if fit.get("status") != "ok":
+            continue
         k = np.geomspace(min(measured), max(measured), 200)
-        for key, ls, label in (("free", "-", "Free capacity exponent"), ("linear", "--", "Linear capacity")):
-            fit = demand.get(key, {}).get("collapse", {})
-            if fit.get("status") == "ok":
-                p = fit["params"]
-                ax.plot(k, p["K_global_over_c"] + (k / p["c"])**(1 / p["eta"]), color=INK, ls=ls, label=label)
-        truth_axis(ax, demand_label, STAR_LABEL)
-        if not ax.has_data():
-            ax.set(xlim=(k[0] / 1.25, k[-1] * 1.25), ylim=GRID_X)
-            ax.text(0.5, 0.5, "No resolved scales", transform=ax.transAxes, ha="center", color=MUTED)
-        if ax.get_legend_handles_labels()[0]:
-            ax.legend(frameon=False, fontsize=7)
-        ax.set_title("Measured scales and demand surface", loc="left", fontsize=8)
+        p = fit["params"]
+        label = rf"Free $\eta={p['eta']:.2f}$" if key == "free" else r"Linear $\eta=1$"
+        curve, = ax.plot(k, p["K_global_over_c"] + (k / p["c"])**(1 / p["eta"]), color=INK, ls=ls, label=label)
+        handles.append(curve)
+    truth_axis(ax, demand_label, STAR_LABEL)
+    if not ax.has_data():
+        values = list(map(cluster_bits, rows))
+        ax.set(xlim=(min(values) / 1.25, max(values) * 1.25), ylim=GRID_X)
+        ax.text(0.5, 0.5, "No resolved scales", transform=ax.transAxes, ha="center", color=MUTED)
+    else:
+        ax.legend(handles=handles, ncols=len(handles), loc="center right", bbox_to_anchor=(1, 0.52),
+                  bbox_transform=header.transAxes, borderaxespad=0, frameon=False, fontsize=7.5)
+    ax.set_title("Measured scales and demand surface", loc="left", fontsize=8)
 
 
 def build_figure(config, inventory, summary, title, *, truth_doc=None, truth=None, full_matrix=False):
