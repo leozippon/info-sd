@@ -1,5 +1,6 @@
 """Validate Spot scheduling and OpenAPI commands without submitting jobs."""
 
+from datetime import datetime, timezone
 import json
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -26,6 +27,8 @@ def test_gentle_fleet_settings():
     assert fleet.MAX_PENDING_JOBS == 3
     assert fleet.QUEUE_TIMEOUT == 900
     assert fleet.BACKOFF == 3600
+    assert fleet.PREEMPTION_WINDOW == 7200
+    assert fleet.SHORT_SURVIVAL_SECONDS == 1200
 
 
 def test_daemon_interval_and_cli_pacing(tmp_path, monkeypatch, capsys):
@@ -97,8 +100,8 @@ def test_stalled_tiers_fall_back_and_scale_beyond_64():
         job(8, fleet.QUEUED, 901), job(4, fleet.UNSCHEDULABLE, 20),
         job(2, fleet.QUEUED, 900), job(1, 10003, 100),
     ]
-    active, blocked = fleet.fleet_capacity(jobs, 2000)
-    assert active == [2, 1] and blocked == {8, 4}
+    active, blocked, deprioritized = fleet.fleet_capacity(jobs, 2000)
+    assert active == [2, 1] and blocked == {8, 4} and not deprioritized
     tasks = [dict(P_total=7_000_000, D=4_000_000)] * 207
     plan = fleet.scale_plan(tasks, active, blocked, 3)
     assert max(plan) == 2 and sum(plan) == 66
@@ -106,6 +109,57 @@ def test_stalled_tiers_fall_back_and_scale_beyond_64():
     assert fleet.scale_plan([dict(P_total=450_000_000, D=30_000_000)], [], {8}, 3) == [4]
     small = dict(P_total=7_000_000, D=4_000_000)
     assert fleet.scale_plan([small] * 12, [], {4}, 3) == [2, 2]
+
+
+def test_scale_plan_uses_the_first_runnable_task_after_packing_active_nodes():
+    single, pair, quad, full = (dict(gpus_per_task=size) for size in (1, 2, 4, 8))
+    assert fleet.scale_plan([single] * 14, [], set(), 3) == [4, 4, 4, 2]
+    assert fleet.scale_plan([single] * 8 + [full], [], set(), 3) == [4, 4, 8]
+    assert fleet.scale_plan([full] + [single] * 8, [], {8}, 3) == [4, 4]
+    assert fleet.scale_plan([single] * 8, [], {4, 2, 1}, 3) == [8]
+    assert fleet.scale_plan([single] * 4 + [pair] * 4, [4], set(), 3) == [8]
+    assert fleet.scale_plan([pair] * 4, [], {8}, 3) == [4, 4]
+    assert fleet.scale_plan([pair] * 4, [], set(), 3, deprioritized={8}) == [4, 4]
+    assert fleet.scale_plan([quad] * 2, [], set(), 3, deprioritized={8}) == [4, 4]
+    assert fleet.scale_plan([quad, pair], [], {4}, 3, deprioritized={8}) == [2]
+    assert fleet.scale_plan([quad], [], {4, 2, 1}, 3, deprioritized={8}) == [8]
+    assert fleet.scale_plan([full], [], set(), 3, deprioritized={8}) == [8]
+    assert fleet.scale_plan([pair] * 2 + [single] * 3, [], set(), 3, deprioritized={8, 4}) == [2, 2, 2, 1]
+    assert fleet.scale_plan([single] * 2, [], {2}, 3, deprioritized={4}) == [1, 1]
+
+
+def test_recent_short_survival_by_size_and_expiry():
+    now = 1_800_000_000
+
+    def iso(age):
+        return datetime.fromtimestamp(now - age, timezone.utc).isoformat()
+
+    jobs = [
+        dict(job(8, 10010, 60, now=now), current_status_ts=(now - 60) * 1000, created_at=iso(1259)),
+        dict(job(8, 10005, 90, now=now), elapsed=1200),
+        dict(job(4, 10005, 60, now=now), current_status_ts=None, stopped_at=iso(60), created_at=iso(120)),
+        dict(job(2, 10010, 7201, now=now), elapsed=10),
+        dict(job(2, 10005, 60, now=now), elapsed=1200),
+        dict(job(1, 10010, 60, now=now), elapsed=60),
+        job(8, 10005, 60, now=now),
+    ]
+    assert fleet.fleet_capacity(jobs, now) == ([], set(), {8, 4})
+    jobs.append(dict(job(8, 10005, 10, now=now), elapsed=7200))
+    assert fleet.fleet_capacity(jobs, now) == ([], set(), {4})
+    assert fleet.fleet_capacity(jobs, now + 7200) == ([], set(), set())
+
+
+def test_reconcile_uses_terminated_jobs_only_for_worker_preference(tmp_path, caplog):
+    args = SimpleNamespace(local_receipts=tmp_path, slots_per_gpu=3, repo=tmp_path, python=tmp_path / "python",
+                           remote_manifest=tmp_path / "manifest.json", remote_receipts=tmp_path)
+    tasks = [(f"{i}.json", dict(gpus_per_task=2)) for i in range(8)]
+    jobs = [dict(job(8, status, 20, now=fleet.time.time()), elapsed=600) for status in (10010, 10005)]
+    launches = []
+    client = SimpleNamespace(jobs=lambda _: jobs, submit=lambda name, size, command: launches.append(size))
+    with caplog.at_level("INFO", logger=fleet.LOG.name):
+        assert not fleet.reconcile(client, tasks, fleet.FLEET_PREFIX, args, threading.Event())
+    assert launches == [4, 4]
+    assert "workers=0 in_flight=0 queued=0 blocked_specs=[] deprioritized_specs=[8]" in caplog.text
 
 
 def test_frozen_tasks_never_launch_or_keep_the_fleet_alive(tmp_path):
@@ -144,7 +198,7 @@ def test_reconcile_keeps_fallbacks_across_long_ticks(tmp_path, monkeypatch):
     assert tick(5579, failed) == [2, 1]
     assert blocked_until == {8: 1980 + 3600, 4: 2700 + 3600}
     assert tick(5580, failed) == [8]
-    assert fleet.fleet_capacity(failed, 6300, blocked_until) == ([], set())
+    assert fleet.fleet_capacity(failed, 6300, blocked_until) == ([], set(), set())
 
     queued = dict(job(8, fleet.QUEUED, 901, now=7000), job_name=f"{fleet.FLEET_PREFIX}queued")
     assert tick(7000, [queued]) == []
@@ -199,6 +253,9 @@ def test_list_filters_pool_and_pages(monkeypatch):
         requests.append((endpoint, payload))
         if payload["status_list"] == [fleet.UNSCHEDULABLE]:
             return dict(job_info_list=[], result_total=-1)
+        if payload["status_list"] == [10005, 10010]:
+            return dict(job_info_list=[dict(job(8, 10010, i), job_name="infosd-test") for i in range(100)],
+                        result_total=500)
         items = [dict(job(2, 10003, i), job_name="infosd-test") for i in range(100)]
         if payload["offset"]:
             items = [dict(job(1, 10003, 1), job_name="infosd-test", pool_id="other"),
@@ -206,8 +263,9 @@ def test_list_filters_pool_and_pages(monkeypatch):
         return dict(job_info_list=items, result_total=-1)
 
     monkeypatch.setattr(client, "api", api)
-    assert len(list(client.jobs("infosd-"))) == 100
-    assert [req["offset"] for _, req in requests] == [0, 100, 0]
+    assert len(list(client.jobs("infosd-"))) == 200
+    assert [req["offset"] for _, req in requests] == [0, 100, 0, 0]
+    assert requests[-1][1]["limit"] == 100
     assert all(req["pool_id_list"] == [fleet.POOL] for _, req in requests)
 
 

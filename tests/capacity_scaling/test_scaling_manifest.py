@@ -175,7 +175,8 @@ def test_three_seed_base_and_refinement(tmp_path):
         cells[t["dataset"]].get("M", 0), cells[t["dataset"]].get("n", 0), t["seed_idx"],
     ))
     waves = build_scaling_manifest.joint_waves(config, tasks, [], dict(inventory=inventory))
-    assert [t for wave in waves for t in wave] == tasks
+    assert {t["output_path"] for wave in waves for t in wave} == {t["output_path"] for t in tasks}
+    assert sum(map(len, waves)) == len(tasks)
     assert {t["rung"] for t in waves[-1]} == {"p107m", "p184m", "p292m", "p436m"}
     assert by_name.keys() == {name for name in cells if min(inventory[name].values()) >= MIN_CALIBRATION_TOKENS}
     assert all(len(group) == 3 * len(LADDER_RUNGS) for group in by_name.values())
@@ -324,12 +325,26 @@ def test_singleton_joint_progression_uses_f_knees_and_keeps_both_full_spines(tmp
     assert len(tasks) == 8 * 3 * len(LADDER_RUNGS)
     assert all(t["benchmark"] == benchmark and t["role"] == SINGLETON_CONTROL
                and t["arch"] == "dense_transformer" and t["compile"] == (t["P_total"] >= 3_000_000) for t in tasks)
-    assert [t["P_total"] for t in tasks] == sorted(t["P_total"] for t in tasks)
-    assert tasks == build_manifest(config, wave=SINGLETON_CONTROL, inventory=inventory)["tasks"]
+    front = {f"{benchmark}_M{m}_n1" for m in (131072, 262144, 524288)}
+    solo = build_manifest(config, wave=SINGLETON_CONTROL, inventory=inventory)["tasks"]
+    assert tasks == sorted(solo, key=lambda t: (
+        2 if t["P_total"] > 36_561_728 else int(t["dataset"] not in front), t["P_total"],
+    ))
     assert {t["seed_idx"] for t in tasks if t["dataset"] == small} == {0, 1, 2}
 
+    for name in front:
+        publish_ladder(config, controls[name], inventory[name], range(3), knee=2e6, rungs=LADDER_RUNGS[:9])
+    partial = build_joint_manifest(**opts)
+    assert not partial["pruned_top_rung_cells"]
+    plateau = [t for t in partial["tasks"] if t["dataset"] in front and t["P_total"] <= 36_561_728]
+    assert partial["tasks"][:len(plateau)] == plateau
+    assert [t["P_total"] for t in plateau] == sorted(t["P_total"] for t in plateau)
+    assert any(t["rung"] not in LADDER_RUNGS for t in plateau)
+    assert [t["rung"] for t in plateau if t["rung"] in LADDER_RUNGS] == ["p23p0m"] * 9 + ["p36p6m"] * 9
+
     for name, cell in controls.items():
-        publish_ladder(config, cell, inventory[name], range(3), knee=2e6, rungs=LADDER_RUNGS[:11])
+        rungs = LADDER_RUNGS[9:11] if name in front else LADDER_RUNGS[:11]
+        publish_ladder(config, cell, inventory[name], range(3), knee=2e6, rungs=rungs)
     report = build_joint_manifest(**opts)
     full = {f"{benchmark}_M{m}_n1" for m in (131072, 524288)}
     assert report["pruned_top_rung_cells"] == {name: list(TOP_RUNGS) for name in controls.keys() - full}
@@ -527,7 +542,7 @@ def test_joint_manifest_does_not_require_a_frozen_inventory(tmp_path):
     }
 
 
-def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path):
+def test_joint_manifest_seals_singletons_then_figures_before_interpolation_and_heavy_rungs(tmp_path):
     local, remote, checkpoints = (tmp_path / name for name in ("local", "remote", "checkpoints"))
     studies = {}
     for name in JOINT_STUDIES:
@@ -554,7 +569,7 @@ def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path)
 
     # A ready CATH ladder must produce neither refinements nor fallback base tasks.
     expected_order = [
-        (natural, "M256_n24"), (synthetic, "alpha_0p5_M64_n128"), (natural, "M512_n32"),
+        (natural, "M512_n32"), (synthetic, "alpha_0p5_M64_n128"), (natural, "M256_n24"),
         (synthetic, "alpha_0p5_M1536_n12"), (synthetic, "alpha_0p5_M768_n384"),
     ]
     for benchmark, suffix in [*expected_order, (frozen, "M1024_n128")]:
@@ -566,24 +581,43 @@ def test_joint_manifest_interleaves_waves_and_promotes_new_refinements(tmp_path)
     assert {t["benchmark"] for t in tasks} == set(P0_STUDIES)
     assert all(t["priority"] == 0 and t["D"] >= MIN_CALIBRATION_TOKENS for t in tasks)
     refinement = [t for t in tasks if t["rung"] not in LADDER_RUNGS]
-    assert tasks[:len(refinement)] == refinement
     assert list(dict.fromkeys(t["dataset"] for t in refinement)) == [
         f"{study}_{suffix}" for study, suffix in expected_order
     ]
     # Even when consecutive depth anchors agree, all synthetic replicates stay in the queue.
     assert not after["studies"][synthetic]["saturated_depth_cells"]
     assert sum(t["dataset"] == f"{synthetic}_alpha_0p5_M16_n256" for t in tasks) == 3 * len(LADDER_RUNGS)
-    base = tasks[len(refinement):]
-    for group in (base, refinement):
-        ranks = []
-        for t in group:
-            _, cells, inventory = studies[t["benchmark"]]
-            cell = cells[t["dataset"]]
-            d = min(inventory[t["dataset"]].values())
-            ranks.append((t["P_total"], ROLE_ORDER.index(t["role"]), d, cell.get("M", 0),
-                          cell.get("n", 0), t["seed_idx"]))
-        assert ranks == sorted(ranks)
-    assert {t["dataset"] for t in base[:33]} == {t["dataset"] for t in base if t["role"] == "blind"}
+
+    # M256_n24 has resolved, so its unlocked turns wait behind the synthetic anchors.
+    def tier(t, cell):
+        if t["P_total"] > 54_566_400:
+            return "3b"
+        if cell["role"] == SINGLETON_CONTROL:
+            if t["P_total"] > 36_561_728:
+                return "3a"
+            return "0a" if cell["M"] in (131072, 262144, 524288) else "0b"
+        if cell["role"] == "blind":
+            return "1a"
+        if (cell["M"] in (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
+                and cell["n"] in (1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048)):
+            return "1a" if t["benchmark"] == natural else "2"
+        if (t["benchmark"] == natural and cell["n"] in (8, 12, 16, 24, 32, 48)
+                and t["dataset"] != f"{natural}_M256_n24"):
+            return "1b"
+        return "3a"
+
+    ranks = []
+    last_p = {}
+    for t in tasks:
+        _, cells, inventory = studies[t["benchmark"]]
+        cell = cells[t["dataset"]]
+        d = min(inventory[t["dataset"]].values())
+        ranks.append((tier(t, cell), t["P_total"], ROLE_ORDER.index(t["role"]), d, cell.get("M", 0),
+                      cell.get("n", 0), t["seed_idx"]))
+        assert t["P_total"] >= last_p.get(t["dataset"], 0)
+        last_p[t["dataset"]] = t["P_total"]
+    assert {rank[0] for rank in ranks} == {"0a", "0b", "1a", "1b", "2", "3a", "3b"}
+    assert ranks == sorted(ranks)
     assert len({t["output_path"] for t in tasks}) == len(tasks)
     for t in tasks:
         tail = Path(t["benchmark"]) / f"seed_{t['seed_idx']}" / t["dataset"] / t["arch"] / t["objective"]

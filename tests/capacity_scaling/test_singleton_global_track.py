@@ -49,6 +49,7 @@ def test_plateau_scopes_rebound_and_censoring():
 
     fit = track["plateau_fit"]
     assert fit == track["plateau_fits"]["large_M"]
+    assert fit["model"] == "constant"
     assert fit["status"] == "ok" and fit["n_cells"] == 3 and fit["dof"] == 2
     assert fit["ci_lo"] < 2e6 < fit["ci_hi"]
     assert fit["P_star_global_inf"] == pytest.approx(2e6, rel=1e-5)
@@ -100,3 +101,24 @@ def test_small_grid_singleton_uses_f_separately_and_exports_sealed_table(tmp_pat
     with path.open() as stream:
         header, = csv.reader(stream)
     assert header == list(point)
+
+def test_singleton_acquisition_distinguishes_lower_shelf_and_tail():
+    widths = np.array([4096 * 2**i for i in range(8)])
+    scales = 1e5 + 3.4e6 / (1 + (48_000 / widths)**4)
+    items = [singleton(int(m), p) for m, p in zip(widths, scales)]
+    track = law.analyze_singleton_global_track(items, bootstrap_draws=25)
+    fit = track["plateau_fit"]
+    assert fit["status"] == "ok" and fit["model"] == "saturating_hill"
+    assert fit["P_0"] == pytest.approx(1e5, rel=1e-4)
+    assert fit["P_star_global_inf"] == pytest.approx(3.5e6, rel=1e-4)
+    assert fit["M_sat"] == pytest.approx(48_000, rel=1e-4)
+    assert fit["gamma"] == pytest.approx(4, rel=1e-4)
+    assert fit["ci_lo"] < fit["P_star_global_inf"] < fit["ci_hi"]
+    assert fit["chi2_dof"] < 1 and fit["r2_log"] == pytest.approx(1)
+    assert fit["predictions"] == pytest.approx(scales, rel=1e-4)
+    tail = track["plateau_fits"]["tail_131k"]
+    assert tail["model"] == "constant" and tail["n_cells"] == 3 and tail["M_min"] == 131072
+    assert tail["P_star_global_inf"] == pytest.approx(3.5e6, rel=0.02)
+    assert abs(tail["alpha_global"]) < 0.02
+    flat = [dict(M=m, P_star_global=2e6, se_ln_p_sat=0.1) for m in widths]
+    assert law._singleton_plateau(flat, "all")["model"] == "constant"

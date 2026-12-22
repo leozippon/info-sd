@@ -14,6 +14,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from src.infosd.capacity_scaling.scaling_law import (
+    EFFECTIVE_DEPTH_MODEL,
     MAX_SLICE_BASELINE,
     SINGLETON_CELL_FIELDS,
     aggregate_multiseed_rungs,
@@ -306,10 +307,11 @@ def ladder_metadata(rows, cell, config):
                 D_by_seed={i: seeds[i][1] for i in indices})
 
 
-def study_fits(items, config, *, clustered_hill=None):
+def study_fits(items, config, *, clustered_hill=None, global_scale_prior=None):
     calibration = [r for r in items if is_calibration_cell(r) and r["rungs"]]
     blind = [r for r in items if r["role"] == "blind" and r["rungs"]]
-    continuous = compare_capacity_surfaces(calibration, blind, clustered_hill=clustered_hill)
+    continuous = compare_capacity_surfaces(calibration, blind, clustered_hill=clustered_hill,
+                                           global_scale_prior=global_scale_prior)
     surface = continuous["clustered_hill"]
     collapse = surface.get("collapse", {})
     collapse_status = collapse.get("status", surface.get("status"))
@@ -330,7 +332,8 @@ def study_fits(items, config, *, clustered_hill=None):
     }
     intra = {
         m: fit_intra_cluster_slice_hill(
-            [r for r in accepted if r["M"] == m and r["depth"]], alpha=alpha, max_baseline=max_baseline
+            [r for r in accepted if r["M"] == m and r["depth"]], alpha=alpha,
+            hill_params=params or None, max_baseline=max_baseline,
         )
         for m in grid["depth_widths"]
     }
@@ -416,29 +419,44 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
 
     synthetic = [r for r in items.values() if "alpha" in r]
     cell_truth = average_truth(truth or {}, synthetic)
+    # Fit the independent F controls before estimating any H widths. Grid singletons
+    # need their own F seed offsets and paired folds from the unaggregated receipts.
     singletons = []
+    for item in items.values():
+        if item.get("n") != 1:
+            continue
+        if item["role"] == SINGLETON_CONTROL:
+            item.update(estimate_saturation_scale(item["rungs"], loss_key="L_F_cal",
+                                                  bootstrap_draws=bootstrap_draws, min_rungs=min_rungs))
+            singletons.append(dict(item, global_fit=item))
+        else:
+            singletons.append(dict(item, rungs=ladders[item["dataset"]]))
+    track = analyze_singleton_global_track(singletons, bootstrap_draws=bootstrap_draws, min_rungs=min_rungs)
+    global_scale_prior = None
+    if config["benchmark"] == "mmseqs_natural":
+        # The grid ends at M=2048, on the lower acquisition shelf. The asymptote
+        # describes much larger pools and would exceed shallow calibration knees.
+        plateau = track["plateau_fits"]["large_M"]
+        if plateau["status"] == "ok":
+            global_scale_prior = plateau.get("P_0", plateau["P_star_global_inf"])
 
     def fit_cohort(cohort):
         surface_cohort = [r for r in cohort if r["role"] != SINGLETON_CONTROL]
         for item in surface_cohort:
             preliminary = estimate_saturation_scale(item["rungs"], bootstrap_draws=0, min_rungs=min_rungs)
             item["status"] = preliminary["status"]
-        surface = fit_continuous_capacity_surface([r for r in surface_cohort if is_calibration_cell(r)])
+        surface = fit_continuous_capacity_surface([r for r in surface_cohort if is_calibration_cell(r)],
+                                                  global_scale_prior=global_scale_prior)
         width = shared_width(surface)
-        for item in cohort:
-            control = item["role"] == SINGLETON_CONTROL
-            fit = estimate_saturation_scale(item["rungs"], fixed_width=None if control else width,
-                                            loss_key=ladder_loss_key(item), bootstrap_draws=bootstrap_draws,
+        for item in surface_cohort:
+            fit = estimate_saturation_scale(item["rungs"], fixed_width=width, bootstrap_draws=bootstrap_draws,
                                             min_rungs=min_rungs)
-            if item.get("n") == 1:
-                # Reuse the control fit. Grid cells need independent F seed offsets and paired folds.
-                singletons.append(dict(item, global_fit=fit if control else None,
-                                       rungs=item["rungs"] if control else ladders[item["dataset"]]))
             item.update(fit)
+        for item in cohort:
             item["rungs"] = [{k: r[k] for k in ("rung", "P_total", "L_H_cal", "L_F_cal", "L_T", "SE_3", "SEM",
                                                 "L_F_cal_se", "SE_3_F", "SEM_F",
                                                 "n_seeds", "seeds") if k in r} for r in item["rungs"]]
-        return study_fits(surface_cohort, config, clustered_hill=surface)
+        return study_fits(surface_cohort, config, clustered_hill=surface, global_scale_prior=global_scale_prior)
 
     alpha_values = config.get("alphas", [])
     if alpha_values:
@@ -451,6 +469,7 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
     demand = demand_surfaces(calibration, cell_truth, alpha_values)
     surfaces, predictions = surface_tables(fits, demand)
     summary = dict(
+        effective_depth_model=EFFECTIVE_DEPTH_MODEL,
         benchmark=config["benchmark"], min_calibration_tokens=MIN_CALIBRATION_TOKENS,
         surface_fits=surfaces, blind_predictions=predictions,
         demand_surface=demand, saturation=list(items.values()), fits=fits,
@@ -461,9 +480,7 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
         **({MOE_SWEEP: expert_sweeps(receipts, config, items)} if MOE_SWEEP in config else {}),
     )
     if singletons or SINGLETON_CONTROL in config:
-        summary["singleton_global_track"] = analyze_singleton_global_track(
-            singletons, bootstrap_draws=bootstrap_draws, min_rungs=min_rungs,
-        )
+        summary["singleton_global_track"] = track
     return summary
 
 

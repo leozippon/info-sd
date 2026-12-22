@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict, deque
 from contextlib import suppress
 from datetime import datetime
 import fcntl
@@ -38,10 +38,13 @@ FORBIDDEN_PREFIXES = ("INFINI_", "MIZAR_", "AICODER_")
 ACTIVE = {10000, 10001, 10002, 10003, 10012}
 PENDING = {10000, 10001, 10002}
 STOPPING = {10004, 10006, 10013}
+TERMINATED = (10005, 10010)
 QUEUED, UNSCHEDULABLE = 10001, 10008
 CLI_CALL_PACING_SECONDS = 1.8
 QUEUE_TIMEOUT = 900
 BACKOFF = 3600
+PREEMPTION_WINDOW = 2 * BACKOFF
+SHORT_SURVIVAL_SECONDS = 1200
 MAX_LAUNCHES_PER_TICK = 2
 MAX_PENDING_JOBS = 3
 FLEET_PREFIX = "infosd-scaling-"
@@ -85,9 +88,8 @@ class Cuihu:
 
     def jobs(self, prefix):
         seen = set()
-        # Query live jobs separately from recent unschedulable entries so thousands
-        # of historical unschedulable pool records never trigger endless pagination.
-        for statuses, max_pages in ((sorted(ACTIVE | STOPPING), 20), ([UNSCHEDULABLE], 1)):
+        # Bound historical queries independently so they cannot crowd out live jobs.
+        for statuses, max_pages in ((sorted(ACTIVE | STOPPING), 20), ([UNSCHEDULABLE], 1), (list(TERMINATED), 1)):
             offset = 0
             for _ in range(max_pages):
                 data = self.api("job/list", dict(pool_id_list=[POOL], limit=100, offset=offset,
@@ -153,13 +155,19 @@ class Cuihu:
                      f"cuihu-aicoder:{remote}/", f"{local}/")
 
 
-def status_age(job, now):
-    value = job.get("current_status_ts")
+def _timestamp(value):
     if isinstance(value, (int, float)) and value > 0:
-        return max(0, now - (value / 1000 if value > 1e11 else value))
-    if job.get("created_at"):
-        created = datetime.fromisoformat(job["created_at"].replace("Z", "+00:00")).timestamp()
-        return max(0, now - created)
+        return value / 1000 if value > 1e11 else value
+    if isinstance(value, str) and value:
+        with suppress(ValueError):
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    return None
+
+
+def status_age(job, now):
+    since = _timestamp(job.get("current_status_ts")) or _timestamp(job.get("created_at"))
+    if since is not None:
+        return max(0, now - since)
     raise ValueError("Cuihu job has no usable status timestamp")
 
 
@@ -176,12 +184,25 @@ def worker_size(job):
 
 
 def fleet_capacity(jobs, now, blocked_until=None):
-    """Block a worker size on the first stall and keep the latest expiry."""
+    """Distinguish hard scheduling stalls from recent short-lived Spot runs."""
     if blocked_until is None:
         blocked_until = {}
     active = []
+    short, long = Counter(), Counter()
     for job in jobs:
         status = job["status"]
+        if status in TERMINATED:
+            ended = _timestamp(job.get("current_status_ts")) or _timestamp(job.get("stopped_at"))
+            if ended is None or not 0 <= now - ended < PREEMPTION_WINDOW:
+                continue
+            created = _timestamp(job.get("created_at"))
+            lifetime = ended - created if created is not None else job.get("elapsed")
+            if isinstance(lifetime, (float, int)) and lifetime >= 0:
+                size = worker_size(job)
+                if size > 1:
+                    histogram = short if lifetime < SHORT_SURVIVAL_SECONDS else long
+                    histogram[size] += 1
+            continue
         if status not in ACTIVE and status != UNSCHEDULABLE:
             continue
         count = worker_size(job)
@@ -195,37 +216,54 @@ def fleet_capacity(jobs, now, blocked_until=None):
             continue
         if expiry > now:
             blocked_until[count] = max(blocked_until.get(count, 0), expiry)
-    return active, {size for size, until in blocked_until.items() if until > now}
+    blocked = {size for size, until in blocked_until.items() if until > now}
+    deprioritized = {size for size, count in short.items() if count >= long[size]}
+    return active, blocked, deprioritized
 
 
-def scale_plan(tasks, active, blocked, slots_per_gpu):
+def scale_plan(tasks, active, blocked, slots_per_gpu, *, deprioritized=()):
     """Pack remaining work against existing nodes, then choose usable Spot specs."""
-    pending = Counter(task_resources(task, slots_per_gpu) for task in tasks)
+    # Keep manifest order without rescanning the whole queue for each worker.
+    pending = defaultdict(deque)
+    for index, task in enumerate(tasks):
+        pending[task_resources(task, slots_per_gpu)].append(index)
     options = sorted(SPOT_SPECS.keys() - blocked)
+    smaller = [g for g in options if g < 8]
+
+    def heads(size):
+        return sorted((queue[0], count, slots) for (count, slots), queue in pending.items() if queue and count <= size)
 
     def pack(size):
         free = {i: set(range(slots_per_gpu)) for i in range(size)}
-        for count, slots in sorted(pending, reverse=True):
-            for _ in range(pending[count, slots]):
+        while True:
+            for _, count, slots in heads(size):
                 claims = find_slots(free, count, slots)
                 if claims is None:
-                    break
+                    continue
                 for gpu, claimed in claims.items():
                     free[gpu].difference_update(claimed)
-                pending[count, slots] -= 1
+                pending[count, slots].popleft()
+                break
+            else:
+                return
 
     for size in sorted(active, reverse=True):
         pack(size)
     launches = []
     while options:
-        feasible = [(count, slots, n) for (count, slots), n in pending.items() if n and count <= options[-1]]
-        if not feasible:
+        # A later large rung must not force 8g launches ahead of single-GPU work.
+        for _, minimum, _ in heads(options[-1]):
+            avoid_eight = minimum == 1 or (minimum <= 4 and 8 in deprioritized)
+            allowed = smaller if smaller and avoid_eight else options
+            choices = [g for g in allowed if g >= minimum]
+            if choices:
+                break
+        else:
             break
-        capacity = sum(count * slots * n for count, slots, n in feasible)
-        minimum = max(count for count, _, _ in feasible)
+        choices = [g for g in choices if g not in deprioritized] or choices
+        capacity = sum(count * slots * len(queue) for (count, slots), queue in pending.items() if count <= choices[-1])
         ideal = next((g for g in sorted(SPOT_SPECS) if g >= minimum and g * slots_per_gpu >= capacity),
                      max(SPOT_SPECS))
-        choices = [g for g in options if g >= minimum]
         size = max((g for g in choices if g <= ideal), default=choices[0])
         pack(size)
         launches.append(size)
@@ -260,15 +298,16 @@ def reconcile(client, tasks, prefix, args, stopped, blocked_until=None):
             client.stop(job)
         return not active and not any(job["status"] in STOPPING for job in owned)
     now = time.time()
-    active, blocked = fleet_capacity(jobs, now, blocked_until)
+    active, blocked, deprioritized = fleet_capacity(jobs, now, blocked_until)
     # A queued job can start between listing and an unconditional stop.
     # Keep timed-out jobs in the pending budget until they leave the queue.
     in_flight = sum(job["status"] in PENDING for job in jobs)
     queued = sum(job["status"] == QUEUED for job in jobs)
     budget = 0 if queued else min(MAX_LAUNCHES_PER_TICK, max(0, MAX_PENDING_JOBS - in_flight))
-    launches = scale_plan(pending, active, blocked, args.slots_per_gpu)[:budget] if budget else []
-    LOG.info("remaining=%d workers=%d in_flight=%d queued=%d blocked_specs=%s launches=%s",
-             len(pending), len(active), in_flight, queued, sorted(blocked), Counter(launches))
+    launches = (scale_plan(pending, active, blocked, args.slots_per_gpu,
+                           deprioritized=deprioritized)[:budget] if budget else [])
+    LOG.info("remaining=%d workers=%d in_flight=%d queued=%d blocked_specs=%s deprioritized_specs=%s launches=%s",
+             len(pending), len(active), in_flight, queued, sorted(blocked), sorted(deprioritized), Counter(launches))
     for i, count in enumerate(launches):
         if stopped.is_set():
             break

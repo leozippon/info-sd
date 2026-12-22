@@ -22,6 +22,7 @@ from src.infosd.capacity_scaling import study
 from src.infosd.capacity_scaling.backbones import LADDER_RUNGS
 from src.infosd.capacity_scaling.data import H_0
 from src.infosd.capacity_scaling.scaling_law import (
+    EFFECTIVE_DEPTH_MODEL,
     _hill_share,
     _seed_histogram,
     _surface_rows,
@@ -31,6 +32,7 @@ from src.infosd.capacity_scaling.scaling_law import (
     is_calibration_cell,
     pruned_top_rungs,
     saturation_curve,
+    singleton_acquisition,
 )
 from src.infosd.synthetic_pool.true_demand import domain_information_bits
 
@@ -107,7 +109,9 @@ def load_study(name, *, synthetic_root=None, truth=None):
         summary = study.read_sealed_json(path)
         groups = ([summary["fits"].get(str(a), {}) for a in config["alphas"]]
                   if "alphas" in config else [summary["fits"]])
-        refresh = (study.SINGLETON_CONTROL in config and "singleton_global_track" not in summary
+        plateau = summary.get("singleton_global_track", {}).get("plateau_fit", {})
+        refresh = (summary.get("effective_depth_model") != EFFECTIVE_DEPTH_MODEL
+                   or study.SINGLETON_CONTROL in config and "model" not in plateau
                    or any("w_shared" not in g or "constant_p_star" not in g["continuous"]
                           or any("x_axis" not in f for f in g.get("inter_cluster", {}).values())
                           for g in groups))
@@ -308,7 +312,8 @@ def plot_scales(ax, items, coordinates, color=KNEE, *, scale_key="P_sat", by_ign
 
 
 def scale_limits(items, baseline=None):
-    values = [v for item in items for key in ("ci_lo", "ci_hi", "P_sat", "P_sat_lower_bound", "P_sat_upper_bound")
+    keys = ("ci_lo", "ci_hi", "P_sat", "P_star_global", "P_sat_lower_bound", "P_sat_upper_bound")
+    values = [v for item in items for key in keys
               if (v := item.get(key)) is not None and v > 0]
     if baseline:
         values.append(baseline)
@@ -325,7 +330,7 @@ def _collapse_hill_params(surfaces):
 
 def plot_slice(ax, items, coordinates, field, fit, *, width=None, hill_params=None):
     inter = field == "M"
-    hill = _valid_hill_params(hill_params if hill_params is not None else fit.get("hill_params")) if inter else None
+    hill = _valid_hill_params(hill_params if hill_params is not None else fit.get("hill_params"))
     below_count = 0
     if inter and hill is not None:
         plotted_items, points = [], []
@@ -346,11 +351,12 @@ def plot_slice(ax, items, coordinates, field, fit, *, width=None, hill_params=No
     else:
         plotted_items = items
         points = [item[field] for item in items]
-        if not inter and (alpha := fit.get("alpha", 1.0)) != 1:
+        if not inter and (hill or fit.get("alpha", 1.0) != 1):
             if width is None:
                 width = items[0]["M"]
-            coordinates = effective_depth(coordinates, width, alpha)
-            points = effective_depth(points, width, alpha)
+            pooling = hill or {"alpha": fit["alpha"]}
+            coordinates = effective_depth(coordinates, width, **pooling)
+            points = effective_depth(points, width, **pooling)
         x_curve = np.geomspace(coordinates[0], coordinates[-1], 200)
         xlim = (x_curve[0] / 1.38, x_curve[-1] * 1.38)
         xlabel = r"Clusters $M$" if inter else r"Effective depth $n_{\mathrm{eff}}$"
@@ -449,7 +455,7 @@ def plot_collapse(ax, items, surfaces, note=None):
         else:
             baseline_items.append(item)
     rows, counts = zip(*points) if points else ([], [])
-    label = r"$M_{\mathrm{eff}}=\sum_m s(n_{\mathrm{eff},m})$" if params or not points else r"Clusters $M$ (unscaled)"
+    label = r"$M_{\mathrm{eff}}=\sum_m s_0(n_{\mathrm{eff},m})$" if params or not points else r"Clusters $M$ (unscaled)"
     marginal_axes(ax, COLLAPSE_X, (1, 10, 100, 1000), label)
     ax.set_ylim(scale_limits(items, params["K_global_over_c"] if params else None))
     plot_scales(ax, rows, counts)
@@ -604,7 +610,7 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title, *, full_m
             ax = fig.add_subplot(bottom_row[-1, column])
             depth_range = [n for n in all_depths if (m, n) in by_coord and by_coord[m, n]["depth"]]
             plot_slice(ax, slab, depth_range, "n", fit.get(str(m), fit.get(m, {"status": "refused_insufficient_data"})),
-                       width=m)
+                       width=m, hill_params=collapse_params)
 
     left = facet[2, 0].get_position(fig)
     bottom = facet[-3, 0].get_position(fig)
@@ -618,11 +624,14 @@ def plot_grid(fig, slot, cells, inventory, items, fits, config, title, *, full_m
 
     ax = fig.add_subplot(bottom_row[-1, 0:2])
     ax.set_axis_off()
-    ax.text(0, 0.87, "Intra-cluster Hill", transform=ax.transAxes, weight="bold")
-    ax.text(0, 0.61, r"$s(n_{\mathrm{eff}})=\frac{(n_{\mathrm{eff}}-1)^k}{(n_{\mathrm{eff}}-1)^k+(n_{50}-1)^k}$",
+    ax.text(0, 0.91, r"Intra-cluster Hill   $M>1,\ n_m>1$", transform=ax.transAxes, weight="bold")
+    ax.text(0, 0.67, r"$s_0(n)=\frac{(n-1)^k}{(n-1)^k+(n_{50}-1)^k}$",
             transform=ax.transAxes, fontsize=8, color=MUTED)
-    ax.text(0, 0.37, r"$n_{\mathrm{eff}}=1+M^{1-\alpha}(n-1)$", transform=ax.transAxes, fontsize=8, color=MUTED)
-    ax.text(0, 0.15, STAR_LABEL, transform=ax.transAxes, fontsize=7, color=MUTED)
+    ax.text(0, 0.46, r"$\tilde r(n)=(n_{50}-1)\,s_0(n)^{1/k}$",
+            transform=ax.transAxes, fontsize=8, color=MUTED)
+    ax.text(0, 0.23, r"$n_{\mathrm{eff},m}=n_m+\frac{M^{1-\alpha}-1}{M-1}\sum_{j\neq m}\tilde r(n_j)$",
+            transform=ax.transAxes, fontsize=8, color=MUTED)
+    ax.text(0, 0.01, STAR_LABEL, transform=ax.transAxes, fontsize=7, color=MUTED)
     summary = bottom_row[-1, 3:8] if n_cols == 15 else bottom_row[-1, 2:5]
     plot_collapse(fig.add_subplot(facet[-1, -1]), list(items.values()),
                   fits.get("continuous", {}), fig.add_subplot(summary))
@@ -773,7 +782,7 @@ def singleton_width(m):
 
 def plot_singleton_scales(fig, slot, track):
     """Compare all singleton scales, including calibration widths below the 2D token floor."""
-    strip = slot.subgridspec(2, 1, height_ratios=[1, 0.22], hspace=0.40)
+    strip = slot.subgridspec(2, 1, height_ratios=[1, 0.30], hspace=0.40)
     ax = fig.add_subplot(strip[0], label="singleton-scales")
     marginal_axes(ax, (6, 750000), [8 * 4**i for i in range(9)], r"Clusters $M$")
     ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _: singleton_width(value)))
@@ -782,7 +791,13 @@ def plot_singleton_scales(fig, slot, track):
     rows = track["cells"]
     fit = track["plateau_fit"]
     plateau = fit.get("P_star_global_inf")
-    ax.set_ylim(scale_limits(rows, plateau))
+    ax.set_ylim(scale_limits([*rows, fit], plateau))
+    acquisition = all(fit.get(key) is not None for key in ("P_0", "M_sat", "gamma", "P_star_global_inf"))
+    if acquisition:
+        widths = [r["M"] for r in rows if fit["scope"] == "all" or r["role"] == study.SINGLETON_CONTROL]
+        m = np.geomspace(min(widths), max(widths), 200)
+        curve = singleton_acquisition(m, fit["P_0"], plateau, fit["M_sat"], fit["gamma"])
+        ax.plot(m, curve, color=HILL, lw=1.3, label="singleton-acquisition")
     if plateau is not None:
         if fit.get("ci_lo") is not None:
             ax.axhspan(fit["ci_lo"], fit["ci_hi"], color=GAIN, alpha=0.45, label="plateau-ci95")
@@ -792,14 +807,18 @@ def plot_singleton_scales(fig, slot, track):
         plot_scales(ax, group, [r["M"] for r in group], color, scale_key="P_star_global")
     if not rows:
         ax.text(0.75, 0.5, "No singleton measurements", transform=ax.transAxes, ha="center", color=MUTED)
-    ax.legend(handles=[
+    handles = [
         Line2D([], [], color=TOKEN, marker="o", ls="", ms=4, label=r"Grid $n=1$"),
         Line2D([], [], color=KNEE, marker="o", ls="", ms=4, label=r"Large $M$"),
         Line2D([], [], color=MUTED, marker="v", mfc="none", ls="", ms=4, label="Upper bound"),
         Line2D([], [], color=MUTED, marker="^", mfc="none", ls="", ms=4, label="Lower bound"),
-        Line2D([], [], color=TEAL, ls="--", label=r"$O(1)$ plateau"),
-    ], loc="lower left", bbox_to_anchor=(0, 1.02), frameon=False, ncols=5, fontsize=7,
-        borderaxespad=0, handlelength=1.5, columnspacing=1.0)
+    ]
+    if acquisition:
+        handles.append(Line2D([], [], color=HILL, label="Acquisition"))
+    if plateau is not None:
+        handles.append(Line2D([], [], color=TEAL, ls="--", label="Plateau"))
+    ax.legend(handles=handles, loc="lower left", bbox_to_anchor=(0, 1.02), frameon=False, ncols=len(handles),
+              fontsize=7, borderaxespad=0, handlelength=1.5, columnspacing=1.0)
 
     note = fig.add_subplot(strip[1])
     note.set_axis_off()
@@ -811,16 +830,25 @@ def plot_singleton_scales(fig, slot, track):
         if fit.get("ci_lo") is not None:
             line += f"   (95% CI {compact(fit['ci_lo'])}–{compact(fit['ci_hi'])})"
         line += f"   ·   {fit['n_cells']} cells, {scope}"
-    note.text(0, 0.72, line, transform=note.transAxes, fontsize=8.5, color=TEAL)
-    slope = fit.get("alpha_global")
+        model = (rf"Hill acquisition   $M_{{\mathrm{{sat}}}}={compact(fit['M_sat'])},\ \gamma={fit['gamma']:.2f}$"
+                 if acquisition else "Flat plateau")
+        goodness = "n/a" if fit.get("chi2_dof") is None else f"{fit['chi2_dof']:.2f}"
+        model += r"   ·   $\chi^2/\mathrm{dof}$ " + goodness
+        note.text(0, 0.42, model, transform=note.transAxes, fontsize=7.8, color=MUTED)
+    note.text(0, 0.79, line, transform=note.transAxes, fontsize=8.5, color=TEAL)
+    tail_fit = track.get("plateau_fits", {}).get("tail_131k", {})
+    trend = tail_fit if tail_fit.get("alpha_global") is not None else fit
+    slope = trend.get("alpha_global")
     line = r"$\alpha_{\mathrm{global}}$ unresolved" if slope is None else rf"$\alpha_{{\mathrm{{global}}}}={slope:+.3f}$"
-    if fit.get("alpha_global_se") is not None:
-        line += f"   (SE {fit['alpha_global_se']:.3f})"
+    if trend.get("alpha_global_se") is not None:
+        line += f" (SE {trend['alpha_global_se']:.3f})"
+    if trend is tail_fit:
+        line += rf" at $M\geq {singleton_width(trend['M_min'])}$"
     tails = [r["delta_tail_L_F_cal"] for r in rows
              if r["role"] == study.SINGLETON_CONTROL and r.get("delta_tail_L_F_cal") is not None]
     tail = f"{np.median(tails):.4f} bits/res" if tails else "n/a"
-    line += r"    ·    Large-$M$ median $\Delta_{\mathrm{tail}} L_F^{\mathrm{cal}}$ " + tail
-    note.text(0, 0.15, line, transform=note.transAxes, fontsize=7.8, color=MUTED)
+    line += r"   ·   Large-$M$ median $\Delta_{\mathrm{tail}} L_F^{\mathrm{cal}}$ " + tail
+    note.text(0, 0.05, line, transform=note.transAxes, fontsize=7.8, color=MUTED)
 
 
 def plot_singletons(fig, slot, cells, inventory, items, track):

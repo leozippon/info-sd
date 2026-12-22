@@ -18,6 +18,7 @@ from src.infosd.capacity_scaling.backbones import (
     ladder_config,
 )
 from src.infosd.capacity_scaling.scaling_law import (
+    SINGLETON_TAIL_MIN_M,
     TOP_RUNGS,
     aggregate_multiseed_rungs,
     complete_spine_prefix,
@@ -365,30 +366,42 @@ def merge_wave(*groups):
 
 
 def joint_waves(config, base, refined, options, *, grouped=False):
-    """Promote unlocked turns while reserving the heavy spine for the final pass."""
+    """Seal the singleton tail, then finish natural and synthetic figures before interpolation and heavy rungs."""
     waves = tuple(defaultdict(list) for _ in range(5))
     if config["benchmark"] not in P0_STUDIES or config["benchmark"] in FROZEN_STUDIES:
         return waves if grouped else ([], [], [], [], [])
 
-    turns, small, medium, large_turns, heavy = waves
+    singletons, natural, synthetic, interpolation, heavy = waves
     inventory = options.get("inventory", {})
+    spines = options.get("spine_cache", {})
     cells = {c["name"]: dict(c, D=seed_token_bound(c, inventory)) if c["name"] in inventory else c
              for c in study_cells(config)}
-    medium_limit = rung_counts(config)["p54p6m"]
-    next_base = {}
-    for task in base:
-        name, p = task["dataset"], task["P_total"]
-        next_base[name] = min(next_base.get(name, p), p)
+    counts = rung_counts(config)
+
+    def priority(cell, p):
+        if p > counts["p54p6m"]:
+            return heavy, 0
+        if cell["role"] == SINGLETON_CONTROL:
+            if p <= counts["p36p6m"]:
+                return singletons, int(cell["M"] < SINGLETON_TAIL_MIN_M)
+            return interpolation, 0
+        if cell["role"] == "blind":
+            return natural, 0
+        # Both coordinates must be powers of two, including the retained synthetic depths.
+        is_natural = config["benchmark"] == "mmseqs_natural"
+        if cell["M"].bit_count() == cell["n"].bit_count() == 1:
+            return (natural if is_natural else synthetic), 0
+        if is_natural and cell["n"] in (8, 12, 16, 24, 32, 48):
+            spine = spines.get(cell["name"])
+            if spine is None or spine.fit["status"] != "ok":
+                return natural, 1
+        return interpolation, 0
+
+    # Apply one P ordering to base and adaptive rungs, even when a bracket spans several pending rungs.
     for task in chain(refined, base):
-        name, p = task["dataset"], task["P_total"]
-        # A wide bracket on a short ladder can reach beyond its next pending base rung.
-        if task["rung"] not in LADDER_RUNGS and p < next_base.get(name, float("inf")):
-            group = turns if p <= medium_limit else large_turns
-        elif p <= medium_limit:
-            group = small if p < MIN_COMPILE_PARAMETERS else medium
-        else:
-            group = heavy
-        group[refinement_order(cells[name], task)].append(task)
+        cell = cells[task["dataset"]]
+        group, rank = priority(cell, task["P_total"])
+        group[(rank, *refinement_order(cell, task))].append(task)
     return waves if grouped else tuple(merge_wave(wave) for wave in waves)
 
 

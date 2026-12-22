@@ -566,13 +566,37 @@ def cluster_histogram(counts):
 
 
 HILL_EXPONENT_MAX = 16.0
+EFFECTIVE_DEPTH_MODEL = "leave_one_out_hill"
+SINGLETON_TAIL_MIN_M = 131_072
 
 
-def effective_depth(n, m_plus, alpha):
-    """Pool depth across evaluable clusters while keeping singletons at depth one."""
-    m_plus = np.asarray(m_plus, float)
-    multiplier = np.where(m_plus > 0, m_plus ** (1 - alpha), 0.0)
-    return 1 + multiplier * np.maximum(np.asarray(n, float) - 1, 0)
+def effective_depth(n, m_plus, alpha, *, freq=None, n_50=None, k=None):
+    """Pool repeats from other multi-sample clusters, keeping singletons at depth one.
+
+    Each histogram row uses its own count m_plus of multi-sample clusters.
+    Without Hill parameters use exact pooling for the analytical synthetic model.
+    """
+    n = np.asarray(n, float)
+    m = np.asarray(m_plus, float)
+    if (n_50 is None) != (k is None):
+        raise ValueError("Supply both n_50 and k for empirical depth")
+    if freq is not None:
+        freq = np.asarray(freq, float)
+        if freq.ndim == 2:
+            m = m.reshape(-1, 1)
+    repeats = np.maximum(n - 1, 0)
+    if n_50 is None:
+        multiplier = np.maximum(m, 0) ** (1 - alpha)
+        return 1 + np.where(m > 0, multiplier, 0.0) * repeats
+
+    multiplier = np.maximum(m, 1) ** (1 - alpha)
+    log_ratio = np.log(np.maximum(repeats, 1e-300)) - math.log(n_50 - 1)
+    donor = repeats * np.exp(-np.logaddexp(0, k * log_ratio) / k)
+    if freq is not None:
+        total = np.sum(freq * donor, axis=-1, keepdims=True)
+        others = np.maximum(total - donor, 0)
+        donor = np.divide(others, m - 1, where=m > 1, out=np.zeros_like(others))
+    return np.where((n > 1) & (m > 0), n + (multiplier - 1) * donor, 1.0)
 
 
 def _hill_share(n, n_50, k):
@@ -603,13 +627,13 @@ def effective_clusters(item, alpha, n_50, k):
     """Compute a cell's effective cluster count ``M_eff = sum_m s(n_eff,m)``."""
     if item.get("cluster_counts_by_seed") or item.get("cluster_counts"):
         depths, freq = _seed_histogram(item)
-        pooled = effective_depth(depths, freq[depths > 1].sum(), alpha)
+        pooled = effective_depth(depths, freq[depths > 1].sum(), alpha, freq=freq, n_50=n_50, k=k)
         return float(freq @ _hill_share(pooled, n_50, k))
     m = float(item["M"])
     n = float(item["n"])
     if n <= 1:
         return 0.0
-    return float(m * _hill_share(effective_depth(n, m, alpha), n_50, k))
+    return float(m * _hill_share(effective_depth(n, m, alpha, n_50=n_50, k=k), n_50, k))
 
 
 def _prediction(params, form, inputs):
@@ -617,7 +641,8 @@ def _prediction(params, form, inputs):
         return params["P_global"] + params["B"] * inputs ** params["beta"]
     n, freq = inputs
     if form == "hill":
-        n_eff = effective_depth(n, freq[n > 1].sum(), params["alpha"])
+        n_eff = effective_depth(n, freq[n > 1].sum(), params["alpha"], freq=freq,
+                                n_50=params["n_half"], k=params["gamma"])
         s = _hill_share(n_eff, params["n_half"], params["gamma"])
     else:
         s = np.log(n) / (np.log(n) + params["log_half_depth"])
@@ -846,7 +871,7 @@ def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0, hill_params=None, 
     raw_x = np.array([r[axis] for r in rows], dtype=float)
     if np.any(raw_x < 1) or not np.isfinite(raw_x).all():
         raise ValueError("Invalid slice coordinates")
-    hill = _valid_hill_params(hill_params) if inter else None
+    hill = _valid_hill_params(hill_params)
     if inter:
         if hill is not None:
             m_eff = np.array([effective_clusters(r, **hill) for r in rows], dtype=float)
@@ -866,12 +891,20 @@ def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0, hill_params=None, 
             coordinates = dict(M=x.tolist(), n_points=len(x), x_axis="M")
     else:
         coordinates = {axis: raw_x.tolist()}
-        x = effective_depth(raw_x, [r.get("M", 1) for r in rows], alpha)
-        coordinates.update(alpha=alpha, n_eff=x.tolist())
+        x = effective_depth(raw_x, [r.get("M", 1) for r in rows], **(hill or dict(alpha=alpha)))
+        coordinates.update(alpha=hill["alpha"] if hill else alpha, n_eff=x.tolist(), hill_params=hill)
     if len(np.unique(x)) < 4:
         return dict(status="refused_insufficient_data", predictions=None, **coordinates)
     p, sigma = _measurements(rows)
     y = np.log(p)
+
+    if inter and hill is not None and p_global_fixed is None and hill_params.get("K_global_over_c") is not None:
+        # Keep at least half of the smallest measured knee available for cluster
+        # demand. This bounds the log-slope amplification P/(P - P_0) by two.
+        baseline = hill_params["K_global_over_c"]
+        if not 0 <= baseline < math.inf:
+            raise ValueError("Invalid cohort global scale")
+        p_global_fixed = min(baseline, float(p.min()) / 2)
 
     # Scale the nonnegative intercept linearly so the pure power law is attainable.
     def unpack(theta):
@@ -936,9 +969,9 @@ def fit_inter_cluster_slice_power_law(rows, *, p_global_fixed=None, hill_params=
     return _fit_slice(rows, "M", p_global_fixed, hill_params=hill_params, max_baseline=max_baseline)
 
 
-def fit_intra_cluster_slice_hill(rows, alpha=1.0, *, max_baseline=MAX_SLICE_BASELINE):
+def fit_intra_cluster_slice_hill(rows, alpha=1.0, *, hill_params=None, max_baseline=MAX_SLICE_BASELINE):
     """Fit the Hill curve in effective depth at a fixed cohort exponent."""
-    return _fit_slice(rows, "n", alpha=alpha, max_baseline=max_baseline)
+    return _fit_slice(rows, "n", alpha=alpha, hill_params=hill_params, max_baseline=max_baseline)
 
 
 SINGLETON_CELL_FIELDS = (
@@ -948,15 +981,21 @@ SINGLETON_CELL_FIELDS = (
 )
 
 
+def singleton_acquisition(m, p_0, p_inf, m_sat, gamma):
+    """Global knee as the singleton pool grows from the lower shelf to its asymptote."""
+    return p_0 + (p_inf - p_0) * expit(gamma * (np.log(m) - math.log(m_sat)))
+
+
 def _singleton_plateau(rows, scope):
-    """Compare a constant log scale to a free log slope using the same resolved cells."""
-    result = dict(scope=scope, n_cells=len(rows), status="refused_insufficient_data")
+    """Fit the constant and log trend first, then test for a resolved acquisition curve."""
+    result = dict(scope=scope, n_cells=len(rows), status="refused_insufficient_data", model=None)
     if len(rows) < 2:
         return result
     if any(r["se_ln_p_sat"] is None for r in rows):
         return dict(result, status="refused_missing_uncertainty")
     p, sigma = _measurements(rows, "P_star_global")
-    x, y = np.log([r["M"] for r in rows]), np.log(p)
+    m = np.asarray([r["M"] for r in rows])
+    x, y = np.log(m), np.log(p)
     weights = sigma**-2
     center = float(np.average(y, weights=weights))
     se = 1 / math.sqrt(weights.sum())
@@ -972,9 +1011,39 @@ def _singleton_plateau(rows, scope):
         return dict(result, status="refused_unidentified")
     a, alpha = theta.tolist()
     alpha_se = _parameter_se(design, design @ theta - y / sigma, 1)
-    return dict(result, status="ok", a=a, alpha_global=alpha, alpha_global_se=alpha_se,
-                alpha_global_ci_lo=alpha - 1.96 * alpha_se, alpha_global_ci_hi=alpha + 1.96 * alpha_se,
-                r2_log=_r2(y, a + alpha * x, sigma) if np.ptp(y) else None)
+    result.update(status="ok", model="constant", a=a, alpha_global=alpha, alpha_global_se=alpha_se,
+                  alpha_global_ci_lo=alpha - 1.96 * alpha_se, alpha_global_ci_hi=alpha + 1.96 * alpha_se,
+                  r2_log=_r2(y, a + alpha * x, sigma) if np.ptp(y) else None)
+    if scope == "tail_131k" or len(np.unique(m)) < 4 or chi2 / dof <= 2 or alpha <= 0:
+        return result
+
+    # Fit log(P_inf) directly for its uncertainty, with P_0/P_inf constrained to (0, 1).
+    def unpack(theta):
+        p_inf, fraction, m_sat, gamma = np.exp(theta).tolist()
+        return p_inf * fraction, p_inf, m_sat, gamma
+
+    def residual(theta):
+        return (np.log(singleton_acquisition(m, *unpack(theta))) - y) / sigma
+
+    bounds = np.array([[y.min(), -50, x.min(), -7], [y.max() + 5, 0, x.max(), 7]])
+    starts = [[y.max(), max(-50, y.min() - y.max()), mid, math.log(steepness)]
+              for mid in np.quantile(x, [0.35, 0.7]) for steepness in (1, 4)]
+    fit = _fit_scale_parameters(residual, starts, bounds)
+    # Three extra parameters cost six AIC units. Require an interior, identifiable turnover.
+    if (fit is None or chi2 - 2 * fit.cost <= 6 or _pinned(fit, bounds)
+            or np.linalg.matrix_rank(fit.jac) < 4):
+        return result
+    p_0, p_inf, m_sat, gamma = unpack(fit.x)
+    se = _parameter_se(fit.jac, fit.fun, 0)
+    if not math.isfinite(se) or 1.96 * se >= np.ptp(y):
+        return result
+    predicted = singleton_acquisition(m, p_0, p_inf, m_sat, gamma)
+    dof = len(rows) - 4
+    return dict(result, model="saturating_hill", P_0=p_0, M_sat=m_sat, gamma=gamma,
+                P_star_global_inf=p_inf, se_ln_p_star_global_inf=se,
+                ci_lo=p_inf * math.exp(-1.96 * se), ci_hi=p_inf * math.exp(1.96 * se),
+                chi2=2 * fit.cost, dof=dof, chi2_dof=2 * fit.cost / dof if dof else None,
+                r2_log=_r2(y, np.log(predicted), sigma), predictions=predicted.tolist())
 
 
 def analyze_singleton_global_track(items, *, bootstrap_draws=400, min_rungs=8):
@@ -1000,6 +1069,9 @@ def analyze_singleton_global_track(items, *, bootstrap_draws=400, min_rungs=8):
     resolved = [r for r in cells if r["status"] == "ok" and r["P_star_global"] is not None]
     large = [r for r in resolved if r["M"] >= 4096]
     fits = {"large_M": _singleton_plateau(large, "large_M"), "all": _singleton_plateau(resolved, "all")}
+    tail = [r for r in large if r["M"] >= SINGLETON_TAIL_MIN_M]
+    if len(tail) >= 2:
+        fits["tail_131k"] = dict(_singleton_plateau(tail, "tail_131k"), M_min=SINGLETON_TAIL_MIN_M)
     return dict(cells=cells, plateau_fits=fits, plateau_fit=fits["large_M" if len(large) >= 2 else "all"])
 
 
@@ -1182,7 +1254,7 @@ def _surface_scales(params, inputs):
         return scale, params["c_0"] - params["c_1"] * z / (1 + z / params["log_D_0"])
     n, freq = inputs
     evaluable = freq[:, n > 1].sum(axis=1)
-    n_eff = effective_depth(n, evaluable[:, None], params["alpha"])
+    n_eff = effective_depth(n, evaluable[:, None], params["alpha"], freq=freq, n_50=params["n_50"], k=params["k"])
     share = _hill_share(n_eff, params["n_50"], params["k"])
     effective = (freq * share).sum(axis=1)
     scale = params["K_global_over_c"] + params["A_over_c"] * effective ** params["alpha"]
@@ -1482,13 +1554,15 @@ def _transition_floor(log_grid):
     return float(np.median(gaps) / 4) if len(gaps) else 0.0
 
 
-def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
+def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill", global_scale_prior=None):
     """Calibrate the canonical saturation surface on all eligible calibration rungs.
 
     The primary ``collapse`` fits ``L_H_cal(P) = L_inf + (L_0 - L_inf) phi(P; P*, w, P_min)`` with one
     matched-scale law ``P* = (K_global + A M_eff^alpha) / c`` (``M_eff = sum_m s(n_eff,m)``, ``0 < alpha <= 1``)
     and one transition width ``w``. Each ladder's ``(L_0, L_inf)`` is concentrated out by WLS, so no
     loss-floor model enters. The global scale can lie below the first measured rung.
+    A supplied singleton scale fixes the clustered intercept in both fits.
+    Reported uncertainty then conditions on this independent measurement.
     The token and constant baselines change only the matched-scale law.
     For the two input-dependent forms, the auxiliary ``joint`` replaces free floors with a structural model.
     It never feeds the primary calibration or blind scoring.
@@ -1508,6 +1582,10 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
     width_floor = _transition_floor(x)
     bracket = None
     if form == "clustered_hill":
+        if global_scale_prior is not None:
+            if not 0 < global_scale_prior < math.inf:
+                raise ValueError("Expected a positive finite singleton scale")
+            del spec[scale_name]
         depths = inputs[0]
         hill_floor = _transition_floor(np.log(depths[depths > 1] - 1))
         spec.update(A_over_c=(3e4, 1e-5, 1e10), alpha=(0.8, *ALPHA_BOUNDS), n_50=(64, 1.01, 1e6),
@@ -1533,6 +1611,8 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
 
         def solve(theta):
             params = dict(zip(parameters, np.exp(theta).tolist()))
+            if form == "clustered_hill" and global_scale_prior is not None:
+                params[scale_name] = global_scale_prior
             # log1p allows zero transfer without losing rank at the null model.
             if "g_remote" in params:
                 params["g_remote"] -= 1
@@ -1603,6 +1683,8 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill"):
                   sigma_seed=math.sqrt(variance), collapse=collapse)
     if form != "constant_p_star":
         result["joint"] = fit(True, collapse.get("params"))
+    if form == "clustered_hill" and global_scale_prior is not None:
+        result["global_scale_prior"] = global_scale_prior
     return dict(result, global_loss_anchor=bracket) if bracket else result
 
 
@@ -1698,7 +1780,7 @@ def _score_blind_ladder(item, form, fit):
     return target, (normalized, phi)
 
 
-def compare_capacity_surfaces(calibration, blind, *, clustered_hill=None):
+def compare_capacity_surfaces(calibration, blind, *, clustered_hill=None, global_scale_prior=None):
     """Calibrate each surface on calibration ladders and score blind ladders out of sample.
 
     Blind ladders never enter a fit. Each is scored at the calibrated collapse ``(P*_pred, w)`` by its
@@ -1725,7 +1807,7 @@ def compare_capacity_surfaces(calibration, blind, *, clustered_hill=None):
                     scale, _ = _surface_scales(params, _surface_inputs(items, form))
                     fit[kind].update(_turning_metrics(items, scale, fit["P_min"]))
         else:
-            fit = fit_continuous_capacity_surface(calibration, form=form)
+            fit = fit_continuous_capacity_surface(calibration, form=form, global_scale_prior=global_scale_prior)
         results[form] = fit
         if fit["status"] != "ok":
             continue
@@ -1813,7 +1895,7 @@ def annotate_ignition_regimes(records, hill_by_alpha):
         hill = hill_by_alpha.get(alpha) or hill_by_alpha.get(str(alpha))
         empirical_depth = empirical = None
         if hill:
-            empirical_depth = float(effective_depth(n, m, hill["alpha"]))
+            empirical_depth = float(effective_depth(n, m, hill["alpha"], n_50=hill["n_50"], k=hill["k"]))
             empirical = float(_hill_share(empirical_depth, hill["n_50"], hill["k"]))
         reason = None
         if n == 1:

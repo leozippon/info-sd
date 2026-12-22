@@ -254,6 +254,21 @@ def test_study_slices_use_global_scale_only_from_an_accepted_collapse(monkeypatc
         assert fit["status"] == ("ok" if expected == 8e5 else "refused_bound_pinned")
 
 
+def test_short_effective_slice_anchors_the_offset_without_swallowing_the_smallest_knee():
+    hill = dict(alpha=0.7, n_50=10, k=2)
+    rows = [dict(M=m, n=128, P_sat=80_000 + 2000 * m, se_ln_p_sat=0.03) for m in (8, 16, 32, 64)]
+    rows[-1]["P_sat"] *= 1.02  # A small upward fluctuation at the last measurement.
+    free = law.fit_inter_cluster_slice_power_law(rows, hill_params=hill)
+    assert free["alpha_at_upper_bound"] and free["P_0"] > 75_000
+    for scale in (24_000, 100_000):
+        fit = law.fit_inter_cluster_slice_power_law(rows, hill_params=dict(hill, K_global_over_c=scale))
+        assert fit["status"] == "ok" and fit["P_0"] == min(scale, 48_000)
+        assert 0.3 < fit["alpha_hat"] < 0.7
+        assert "P_0" not in fit["uncertainty"]
+    intra = law.fit_intra_cluster_slice_hill(rows[:1], hill_params=hill)
+    assert intra["n_eff"] == pytest.approx([law.effective_depth(128, 8, **hill)])
+
+
 def test_inter_cluster_slice_aligns_unsaturated_rows_onto_effective_clusters():
     hill = dict(alpha=0.5, n_50=200.0, k=3.0)
     widths = (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
@@ -373,7 +388,7 @@ def test_weighted_slices_and_joint_uncertainty():
     depth = [point(64, n) for n in (1, 8, 16, 32, 64, 128, 256, 512)]
     pooled = []
     for row in breadth + depth:
-        t = (row["M"]**0.2 * (row["n"] - 1))**1.3
+        t = (law.effective_depth(row["n"], row["M"], 0.8, n_50=16, k=1.3) - 1)**1.3
         pooled.append(dict(row, P_sat=1e5 + 4e4 * (row["M"] * t / (t + 15**1.3))**0.8))
     excluded = dict(pooled[0], D=999_999, P_sat=1, arch="other")
     joint = law.fit_clustered_scaling_law([excluded, *pooled])
@@ -433,7 +448,7 @@ def test_mdl_tracking_triplets():
     assert result["post_ignition_monotonic_fraction"] == 1 and result["monotonic_fraction"] == 0.75
     first, second = result["cells"][:2]
     assert first["n_eff_analytical"] == pytest.approx(1 + 95 * 16**0.5)
-    assert first["n_eff_empirical"] == pytest.approx(1 + 95 * 16**0.3)
+    assert first["n_eff_empirical"] == pytest.approx(96 + (16**0.3 - 1) * 95 / (1 + (95/239)**1.5)**(1/1.5))
     assert second["saturation_empirical"] is second["sub_ignition_reason"] is None
     rows[0]["D"] += 1
     with pytest.raises(ValueError, match="unequal"):

@@ -22,7 +22,10 @@ def test_canonical_collapse_recovers_scale_law_and_scores_blind_ladders(unseen_d
     def dataset(name, counts):
         d = 1e6 + sum(counts) * 180
         m_plus = sum(n > 1 for n in counts)
-        t = ((np.array(counts) - 1) * m_plus**0.26) ** 1.55
+        r = np.array(counts) - 1
+        donor = r / (1 + (r / 20)**1.55)**(1 / 1.55)
+        borrowed = (m_plus**0.26 - 1) * (donor.sum() - donor) / max(m_plus - 1, 1)
+        t = np.where(r > 0, r + borrowed, 0) ** 1.55
         share = t / (t + 20**1.55)
         scale = 42000 + 82000 * sum(share)**0.74
         breadth = sum(counts)**2 / sum(n**2 for n in counts)
@@ -179,7 +182,7 @@ def test_blind_scores_use_only_endpoint_anchors_and_export_signed_errors(tmp_pat
 
 def test_surface_forms_share_normalized_cells_and_score_knees_on_grid():
     def dataset(m, n):
-        t = (m**0.2 * (n - 1)) ** 2
+        t = (law.effective_depth(n, m, 0.8, n_50=16, k=2) - 1) ** 2
         share = t / (t + 15**2)
         scale = 2000 + 6e4 * (m * share) ** 0.8
         # The n=4 ladders drop by just 0.025, below the observed signal threshold.
@@ -297,7 +300,7 @@ def test_underresolved_transitions_do_not_force_step_functions():
     p = np.geomspace(1e4, 4e8, 16)
     for m in (8, 64, 512):
         for n in (1, 4, 8, 16, 32, 64, 128):
-            scale = 2e4 + 8e4 * (m * law._hill_share(1 + m**0.1 * (n - 1), 12, 16))**0.9
+            scale = 2e4 + 8e4 * (m * law._hill_share(law.effective_depth(n, m, 0.9, n_50=12, k=16), 12, 16))**0.9
             loss = law.saturation_curve(p, P_star=scale, w=0.03, P_min=p[0], L_0=4.1, L_inf=3.6)
             rungs = [dict(P_total=size, L_H_cal=y, SE_3=0.02) for size, y in zip(p, loss)]
             cells.append(dict(dataset=f"M{m}_n{n}", cluster_counts={str(n): m}, rungs=rungs))
@@ -339,6 +342,29 @@ def test_surface_pools_seed_variance_once_and_preserves_observed_envelope():
     assert law._seed_variance([rows[:1]]) == 0
 
 
+def test_effective_depth_uses_only_other_clusters_as_donors():
+    n = np.array([1, 4, 13, 1e6])
+    freq = np.array([[9, 2, 1, 1], [0, 0, 1, 0], [4, 0, 0, 0]])
+    hill = dict(n_50=10, k=16)
+    # Independent bare Hill calculation on each individual cluster, including duplicate depths.
+    donor = 9 * law._hill_share(n, **hill)**(1 / 16)
+    expected = n + (2 * donor[1] + donor[2] + donor[3] - donor) / 3
+    expected[0] = 1
+    with np.errstate(over="raise", divide="raise", invalid="raise"):
+        pooled = law.effective_depth(n, [4, 1, 0], 0.5, freq=freq, **hill)
+        assert pooled[0] == pytest.approx(expected)
+        assert pooled[1] == pytest.approx(n)
+        assert pooled[2] == pytest.approx(np.ones_like(n))
+        assert law.effective_depth(n, 4, 0.5, freq=freq[0], **hill) == pytest.approx(expected)
+        assert law.effective_depth(n, 4, 1.0, freq=freq[0], **hill) == pytest.approx(n)
+        assert law.effective_depth(n, 16, 0.5, **hill) == pytest.approx(n + 3 * donor)
+        assert law.effective_depth([13], 16, 0.5, freq=[16], **hill) == pytest.approx([13 + 3 * donor[2]])
+        assert law.effective_depth([0, 1, 3], 0, 1, **hill) == pytest.approx([1, 1, 1])
+        assert law.effective_depth(3, 1, 0.5, **hill) == 3
+    with pytest.raises(ValueError, match="both"):
+        law.effective_depth(n, 4, 0.5, n_50=10)
+
+
 def test_surface_separates_total_demand_from_evaluated_cluster_gain():
     assert law.effective_depth([0, 1, 3], 16, 0.5) == pytest.approx([1, 1, 9])
     assert law.effective_depth(3, 0, 1.0) == 1
@@ -348,8 +374,10 @@ def test_surface_separates_total_demand_from_evaluated_cluster_gain():
     counts = [{"1": 50}, {"1": 50, "21": 2, "201": 1}, {"21": 100}, {"21": 10000}]
     inputs = law._surface_inputs([dict(cluster_counts=c) for c in counts], "clustered_hill")
     scale, floor = law._surface_scales(params, inputs)
-    a, b, c = 3**0.2, 100**0.2, 10000**0.2
-    effective = np.array([0, 2*a/(a+1) + 10*a/(10*a+1), 100*b/(b+1), 10000*c/(c+1)])
+    a = (3**0.2 - 1) / 2
+    shallow, deep = 20 + a * (10 + 200 / 11), 200 + a * 20
+    b, c = (1 + 100**0.2) / 2, (1 + 10000**0.2) / 2
+    effective = np.array([0, 2*shallow/(shallow+20) + deep/(deep+20), 100*b/(b+1), 10000*c/(c+1)])
     assert scale == pytest.approx(1e5 + 1e4 * effective**0.8)
     mean = effective / [1, 3, 100, 10000]
     width = np.array([50, (50 + 42 + 201)**2 / (50 + 2 * 21**2 + 201**2), 100, 10000])
@@ -361,7 +389,7 @@ def test_surface_separates_total_demand_from_evaluated_cluster_gain():
 
 def test_right_censored_blind_ladder_keeps_shape_score_and_bounds_regret():
     def dataset(name, m, n, top=1e9):
-        t = (m**0.25 * (n - 1)) ** 1.5
+        t = (law.effective_depth(n, m, 0.75, n_50=21, k=1.5) - 1) ** 1.5
         share = t / (t + 20**1.5)
         k = 4e4 + 8e4 * (m * share) ** 0.75
         level = 3.6 + 0.4 / (1 + m / 45) - 0.8 * share
@@ -622,7 +650,7 @@ def test_analysis_shares_calibrated_width_with_context_and_blind_ladders(tmp_pat
     for cell in study_cells(config):
         m, n = cell.get("M", 8), cell.get("n", 4)
         d = m * n * 300 if cell["role"] == "calibration" else cell["budget"]
-        t = (m**0.3 * (n - 1))**1.4
+        t = (law.effective_depth(n, m, 0.7, n_50=101, k=1.4) - 1)**1.4
         scale = 8e4 + 4e4 * (m * t / (t + 100**1.4))**0.7 if d >= 1e6 else 9e6
         receipts.extend(dict(dataset=cell["name"], arch=config["arch"], objective=config["objective"],
                              config={}, D=d, cluster_counts={str(n): m}, rung=str(i), P_total=p, SE_3=0.002,
@@ -667,6 +695,18 @@ def test_analysis_shares_calibrated_width_with_context_and_blind_ladders(tmp_pat
     assert row["SE_3_F"] == pytest.approx(math.hypot(0.002, 0.003) / math.sqrt(3))
     point, = extended["singleton_global_track"]["cells"]
     assert point["P_star_global"] == control["P_sat"] == pytest.approx(2e6)
+
+    # Two independent F controls identify a flat baseline. Their H measurements never enter the grid.
+    config[SINGLETON_CONTROL]["widths"].append(16384)
+    controls = [dict(r, L_F_cal=canonical_loss(r["P_total"], 8e4, 0.45, 4.2, 3.6))
+                for r in receipts if r["dataset"] == name]
+    controls.extend([dict(r, dataset="mmseqs_natural_M16384_n1", cluster_counts={"1": 16384}) for r in controls])
+    anchored = analyze([r for r in receipts if r["dataset"] != name] + controls, config=config, bootstrap_draws=25)
+    surface = anchored["fits"]["continuous"]["clustered_hill"]
+    assert surface["collapse"]["status"] == "ok" and surface["collapse"]["at_bound"] == []
+    assert surface["collapse"]["params"]["K_global_over_c"] == pytest.approx(8e4)
+    assert surface["global_scale_prior"] == anchored["singleton_global_track"]["plateau_fit"]["P_star_global_inf"]
+    assert name not in surface["datasets"]
 
 
 def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(tmp_path):

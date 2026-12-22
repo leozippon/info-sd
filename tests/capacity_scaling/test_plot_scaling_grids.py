@@ -49,6 +49,12 @@ def test_canonical_loading_and_receipt_refresh(tmp_path, monkeypatch):
     os.utime(receipt, ns=(stamp + 1, stamp + 1))
     assert plot.load_study(plot.SYNTHETIC, synthetic_root=root)[2]["n_receipts"] == 1
     assert study.read_sealed_json(path)["n_receipts"] == 0
+    stale = dict(refreshed, n_receipts=0)
+    del stale["effective_depth_model"]
+    write_json_with_sha256(path, stale)
+    os.utime(receipt, ns=(stamp - 1, stamp - 1))
+    updated = plot.load_study(plot.SYNTHETIC, synthetic_root=root)[2]
+    assert updated["effective_depth_model"] == law.EFFECTIVE_DEPTH_MODEL and updated["n_receipts"] == 1
     old = {key: {k: v for k, v in group.items() if k != "w_shared"} for key, group in refreshed["fits"].items()}
     write_json_with_sha256(path, dict(refreshed, n_receipts=0, fits=old))
     os.utime(receipt, ns=(stamp - 1, stamp - 1))
@@ -87,6 +93,11 @@ def test_singleton_staging_and_refresh_of_sealed_natural_summary(tmp_path, monke
     refreshed = plot.load_study(benchmark)[2]
     assert refreshed["singleton_global_track"]["cells"][0]["dataset"] == name
     assert study.read_sealed_json(path) == old
+    stale = dict(refreshed, n_receipts=0)
+    del stale["singleton_global_track"]["plateau_fit"]["model"]
+    write_json_with_sha256(path, stale)
+    assert plot.load_study(benchmark)[2]["n_receipts"] == 1
+    assert study.read_sealed_json(path)["n_receipts"] == 0
 
 
 def test_completion_uses_the_base_spine_and_study_seed_policy():
@@ -236,9 +247,17 @@ def test_pooled_depth_and_background_markers():
     assert [line.get_xdata()[0] for line in intra.lines] == [1, 13, 29]
     assert intra.get_xlabel() == r"Effective depth $n_{\mathrm{eff}}$"
     params = dict(K_global_over_c=1e5, A_over_c=4e4, alpha=0.5, n_50=13, k=2, w=0.4)
+    pooled = Figure().subplots()
+    fitted = dict(status="ok", P_base=1e5, C=1e6, n_half=10, gamma=3)
+    plot.plot_slice(pooled, items, [1, 4, 8], "n", fitted, hill_params=params)
+    expected = law.effective_depth([1, 4, 8], 16, 0.5, n_50=13, k=2)
+    assert [line.get_xdata()[0] for line in pooled.lines[:-1]] == pytest.approx(expected)
+    x, y = pooled.lines[-1].get_data()
+    assert x[[0, -1]] == pytest.approx(expected[[0, -1]])
+    np.testing.assert_allclose(y, 1e5 + 1e6 * law._hill_share(x, 10, 3))
     plot.plot_collapse(collapse, items, dict(clustered_hill=dict(status="ok", collapse=dict(params=params))))
-    assert r"s(n_{\mathrm{eff},m})" in collapse.get_xlabel()
-    assert collapse.lines[0].get_xdata()[0] == pytest.approx(8)
+    assert r"s_0(n_{\mathrm{eff},m})" in collapse.get_xlabel()
+    assert collapse.lines[0].get_xdata()[0] == pytest.approx(16 * law._hill_share(expected[1], 13, 2))
     for ax in (inter, intra, collapse, collapse.child_axes[0]):
         for line in ax.lines:
             if line.get_marker() in ("o", "^"):
@@ -393,7 +412,9 @@ def test_natural_grid_blind_and_singleton_panels_have_separate_labels(full_matri
                                P_sat_lower_bound=4.36e8, delta_tail_L_F_cal=0.04)
                           for r in items if r.get("n") == 1]
         track["plateau_fit"] = dict(status="ok", scope="large_M", n_cells=5, P_star_global_inf=5e6,
-                                    ci_lo=4e6, ci_hi=7e6, alpha_global=0.002, alpha_global_se=0.025)
+                                    ci_lo=4e6, ci_hi=7e6, alpha_global=0.9, alpha_global_se=0.2,
+                                    model="saturating_hill", P_0=1e5, M_sat=6e4, gamma=3.5, chi2_dof=1.23)
+        track["plateau_fits"] = dict(tail_131k=dict(M_min=131072, alpha_global=0.002, alpha_global_se=0.025))
     summary = dict(saturation=items, n_receipts=1, fits=fits, blind_predictions=predictions,
                    singleton_global_track=track)
     with plot.rc_context(plot.STYLE):
@@ -451,7 +472,13 @@ def test_natural_grid_blind_and_singleton_panels_have_separate_labels(full_matri
         assert "16/16 (2/3s)" in [t.get_text() for t in ladders[0].texts]
         assert {line.get_marker() for line in scales.lines} >= {"o", "^", "v"}
         assert {line.get_xdata()[0] for line in scales.lines if line.get_marker() == "o"} >= {2048, 524288}
-        assert any(line.get_label() == "global-plateau" for line in scales.lines)
+        plateau, = [line for line in scales.lines if line.get_label() == "global-plateau"]
+        assert list(plateau.get_ydata()) == [5e6, 5e6]
+        assert "plateau-ci95" in [patch.get_label() for patch in scales.patches]
+        acquisition, = [line for line in scales.lines if line.get_label() == "singleton-acquisition"]
+        x, y = acquisition.get_data()
+        assert x[[0, -1]].tolist() == [4096, 524288]
+        np.testing.assert_allclose(y, 1e5 + 4.9e6 / (1 + (6e4 / x)**3.5))
     else:
         assert all("Staged" in [t.get_text() for t in a.texts] for a in ladders)
         assert not any(line.get_label() == "global-plateau" for line in scales.lines)
@@ -469,15 +496,31 @@ def test_natural_grid_blind_and_singleton_panels_have_separate_labels(full_matri
             labels.extend(ax.get_legend().get_texts())
     boxes = [(t.get_text(), t.get_window_extent(canvas.get_renderer())) for t in labels if t.get_text()]
     assert any("Pure-singleton global control" in label for label, _ in boxes)
+    assert any(r"\sum_{j\neq m}\tilde r(n_j)" in label for label, _ in boxes)
+    assert any(r"\tilde r(n)=(n_{50}-1)\,s_0(n)^{1/k}" in label for label, _ in boxes)
     assert any(r"Inter-cluster $P^*(M_{\mathrm{eff}})$" in label and r"M_{\mathrm{eff}}^{\alpha}" in label
                for label, _ in boxes)
     if populated:
-        assert any("0.0400 bits/res" in label and "0.002" in label for label, _ in boxes)
+        assert any("95% CI 4M–7M" in label for label, _ in boxes)
+        assert any("60k" in label and r"\gamma=3.50" in label and "1.23" in label for label, _ in boxes)
+        assert any("0.0400 bits/res" in label and "0.002" in label and "131k" in label for label, _ in boxes)
     assert {"0.592", "0.133", "-0.401", "0.812", "0.231", "75%", "0.872", "0.912", "0.0150"} <= {
         text for text, _ in boxes
     }
     for i, (name, box) in enumerate(boxes):
         assert not [other for other, extent in boxes[:i] if box.overlaps(extent)], name
+
+
+def test_flat_singleton_plateau_shows_no_acquisition_curve():
+    rows = [dict(M=m, role=study.SINGLETON_CONTROL, status="ok", P_star_global=2e6, se_ln_p_sat=0.1)
+            for m in (4096, 8192, 16384, 32768)]
+    fit = law._singleton_plateau(rows, "large_M")
+    fig = Figure()
+    plot.plot_singleton_scales(fig, fig.add_gridspec(1, 1)[0], dict(cells=rows, plateau_fit=fit))
+    panel, note = fig.axes
+    labels = [line.get_label() for line in panel.lines]
+    assert "global-plateau" in labels and "singleton-acquisition" not in labels
+    assert any("Flat plateau" in t.get_text() and "0.00" in t.get_text() for t in note.texts)
 
 
 def test_synthetic_matrix_omits_retained_depth_only_rows_and_supports_custom_grids():
