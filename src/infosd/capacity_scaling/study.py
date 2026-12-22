@@ -18,6 +18,8 @@ MAX_SEQUENCE_LENGTH = 384
 P0_STUDIES = ("mmseqs_natural", "synthetic_benchmark")
 FROZEN_STUDIES = ("cath_pfam_benchmark",)
 JOINT_STUDIES = (*P0_STUDIES, "cath_pfam_benchmark")
+CROSS_DOMAIN = "cross_domain_k_global"
+CROSS_DOMAIN_CONFIG = CONFIGS / f"{CROSS_DOMAIN}_study.json"
 INDEX = "staged_datasets.json"
 UNSTAGEABLE = "unstageable_cells"
 BELOW_FLOOR = "below_floor_cells"
@@ -36,6 +38,23 @@ def load_config(path=DEFAULT_CONFIG):
 
 def study_cells(config):
     """Enumerate coordinates once while retaining their membership on both axes."""
+    if config["benchmark"] == CROSS_DOMAIN:
+        common = dict(n=1, waves=[SINGLETON_CONTROL], role=SINGLETON_CONTROL,
+                      objective="ar", selection_tier="F", max_rung=config["max_rung"])
+        for domain, spec in config["domains"].items():
+            for control in ["baseline", *spec.get("controls", [])]:
+                prior = spec["prior_vocab_size"] if control in ("prior", "shuffled") else 0
+                for m in spec["M"]:
+                    yield dict(**common, name=f"{domain}_{control}_M{m}_n1", M=m, domain=domain,
+                               control=control, vocab_size=spec["vocab_size"], prior_vocab_size=prior,
+                               seq_len=spec["seq_len"], extra_holdout_F=spec.get("extra_holdout_F", []))
+        dial = config["bit_dial"]
+        for v in dial["vocab_sizes"]:
+            for bits in dial["B_bits"]:
+                yield dict(**common, name=f"bit_dial_V{v}_B{bits}_M{dial['M']}_n1", M=dial["M"],
+                           domain="bit_dial", control="baseline", B_bits=bits, vocab_size=v,
+                           prior_vocab_size=0, seq_len=dial["seq_len"], extra_holdout_F=[])
+        return
     grid = config["grid"]
     retained = grid.get("retained_depth_slices", {})
     coordinates = defaultdict(lambda: [set(), set()])
@@ -150,6 +169,8 @@ def cell_directory(name, seed_idx):
 
 def staged_cells(config):
     path = Path(config["data_root"]) / INDEX
+    if config["benchmark"] == CROSS_DOMAIN:
+        return json.loads(path.read_text().strip() or "{}") if path.is_file() else {}
     inventory = json.loads(path.read_text()) if path.exists() else {}
     if UNSTAGEABLE in inventory or BELOW_FLOOR in inventory:
         names = {cell["name"] for cell in study_cells(config)}

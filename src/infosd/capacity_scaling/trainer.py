@@ -20,6 +20,7 @@ from ..core.io import sha256_file, write_json_with_sha256
 from ..core.optimizers import build_infosd_optimizer, compute_width_scaled_lr, set_optimizer_lr
 from .backbones import build_backbone, count_backbone_parameters
 from .data import (
+    H_0,
     LN2,
     MAX_TRAIN_EVAL_SEQS,
     VOCAB_SIZE,
@@ -284,24 +285,26 @@ ZERO_CLUSTER_GAIN = 0.02
 MIN_IGNITION_STEPS = 20_000
 
 
-def _regime_stop(trajectory, total):
+def _regime_stop(trajectory, total, *, selection_tier="H", vocab_size=VOCAB_SIZE):
     """Stop on two memorization rebounds or on a three-milestone plateau of an ignited model."""
     if len(trajectory) < 4 or trajectory[-1]["step"] < 0.20 * total:
         return False
-    best = select_cross_fitted_trajectory_optimum(trajectory[:-2])
+    pool_key = f"L_{selection_tier}_pool_cal"
+    best = select_cross_fitted_trajectory_optimum(trajectory[:-2], selection_tier=selection_tier, vocab_size=vocab_size)
     if best["calibration_status"] != "ok":
         return False
-    best_pool = np.mean([r["L_H_pool_cal"] for r in best["selected_folds"]])
+    best_pool = np.mean([r[pool_key] for r in best["selected_folds"]])
 
     def means(key):
         return np.array([np.mean([r[key] for r in point["folds"]]) for point in trajectory[-3:]])
 
-    pool, train, unseen = means("L_H_pool_cal"), means("L_T_test"), means("L_F_pool_cal")
+    pool, train, unseen = means(pool_key), means("L_T_test"), means("L_F_pool_cal")
     # On the uniform plateau flat losses and their noise are a saddle point, not convergence or memorization.
-    if train[-1] > UNIGNITED_LOSS or pool[-1] > UNIGNITED_LOSS:
+    threshold = math.log2(vocab_size) - (H_0 - UNIGNITED_LOSS)
+    if train[-1] > threshold or pool[-1] > threshold:
         return False
     step = trajectory[-1]["step"]
-    rebound = (pool > best_pool + 0.02) & ((means("delta_cal_H_pool") > 0.08) | (pool - train > 0.25))
+    rebound = (pool > best_pool + 0.02) & ((means(f"delta_cal_{selection_tier}_pool") > 0.08) | (pool - train > 0.25))
     pool_span, train_span = np.ptp(pool), np.ptp(train)
     plateau = step >= 0.50 * total and pool_span < 0.003 and train_span < 0.005
     # A model level with its unseen-family loss has learned the global structure only. Cluster
@@ -318,8 +321,8 @@ def _regime_stop(trajectory, total):
     return bool(rebound[-2:].all() or plateau)
 
 
-def _empirical_entropy(tokens_flat):
-    counts = torch.bincount(tokens_flat.long(), minlength=VOCAB_SIZE).float()
+def _empirical_entropy(tokens_flat, vocab_size=VOCAB_SIZE):
+    counts = torch.bincount(tokens_flat.long(), minlength=vocab_size).float()
     p = counts / counts.sum()
     p = p[p > 0]
     return float(-(p * p.log2()).sum())
@@ -327,7 +330,7 @@ def _empirical_entropy(tokens_flat):
 
 def _prepare_random_pool(bundle, task, parameters, seed):
     train = bundle.train
-    entropy = _empirical_entropy(train.tokens_flat)
+    entropy = _empirical_entropy(train.tokens_flat, train.vocab_size)
     headroom_bpp = float(task.get("headroom_bpp", 16.0 if task["objective"] == "mlm_15" else 48.0))
     target_tokens = math.ceil(headroom_bpp * parameters / max(entropy, 1e-6))
     if target_tokens >= train.total_tokens:
@@ -339,7 +342,7 @@ def _prepare_random_pool(bundle, task, parameters, seed):
     bundle.train_eval_sets = train_eval_sets(bundle.train, min(max_seqs, cap), seed)
     bundle.cluster_counts = np.unique(bundle.train.cluster_ids, return_counts=True)[1]
     bundle.audit["train"] = bundle.train.counts()
-    return _empirical_entropy(bundle.train.tokens_flat)
+    return _empirical_entropy(bundle.train.tokens_flat, train.vocab_size)
 
 
 def _require_3di(split, label):
@@ -383,14 +386,14 @@ def _plateau(trajectory, density, headroom_factor, H_0_emp, warmup, plateau_rel_
     )
 
 
-def _retain_candidates(model, screening, snapshots):
+def _retain_candidates(model, screening, snapshots, *, selection_tier="H", vocab_size=VOCAB_SIZE):
     """Pool eligibility only depends on the prefix, so only a new step can displace a winner."""
     current = screening[-1]["step"]
     keep = set()
     for fold in range(3):
-        candidates = eligible_pool_steps(screening, fold)
+        candidates = eligible_pool_steps(screening, fold, selection_tier=selection_tier, vocab_size=vocab_size)
         if candidates:
-            keep.add(min(candidates, key=lambda pair: pair[1]["L_H_pool_cal"])[0])
+            keep.add(min(candidates, key=lambda pair: pair[1][f"L_{selection_tier}_pool_cal"])[0])
     for step in snapshots.keys() - keep:
         del snapshots[step]
     if current in keep:
@@ -400,9 +403,13 @@ def _retain_candidates(model, screening, snapshots):
         }
 
 
-def run_capacity_scaling(task, *, device="cpu"):
+def run_capacity_scaling(task, *, device="cpu", selection_tier="H", vocab_size=VOCAB_SIZE):
     """Run a manifest task. Only rank zero publishes the receipt."""
     task = json.loads(json.dumps(task, default=str))
+    if selection_tier != "H":
+        task["selection_tier"] = selection_tier
+    if vocab_size != VOCAB_SIZE:
+        task["vocab_size"] = vocab_size
     output = Path(task["output_path"])
     device = torch.device(device)
     rank, world = (dist.get_rank(), dist.get_world_size()) if dist.is_initialized() else (0, 1)
@@ -418,16 +425,21 @@ def run_capacity_scaling(task, *, device="cpu"):
     torch.manual_seed(seed)
     torch.set_float32_matmul_precision("high")
     random_pool = task.get("is_random_pool", False)
+    options = task.get("model", {}).copy()
+    loader = task.get("loader", {}).copy()
+    for key in ("vocab_size", "prior_vocab_size", "selection_tier", "extra_holdout_F_paths",
+                "require_disjoint_F_clusters", "allow_empty_H"):
+        if key in task:
+            loader[key] = task[key]
+        elif key in options:
+            loader[key] = options[key]
     bundle = load_dataset_bundle(
-        task["train_path"],
-        task.get("holdout_H_paths", []),
-        task.get("holdout_F_paths", []),
-        is_random_pool=random_pool,
-        seed=seed,
-        device=device,
-        **task.get("loader", {}),
+        task["train_path"], task.get("holdout_H_paths", []), task.get("holdout_F_paths", []),
+        is_random_pool=random_pool, seed=seed, device=device, **loader,
     )
-    model = build_backbone(task["arch"], task["rung"], task["objective"], **task.get("model", {})).to(device)
+    selection = dict(selection_tier=loader.get("selection_tier", "H"), vocab_size=bundle.train.vocab_size)
+    options.update(vocab_size=bundle.train.vocab_size, prior_vocab_size=bundle.train.prior_vocab_size)
+    model = build_backbone(task["arch"], task["rung"], task["objective"], **options).to(device)
     counts = count_backbone_parameters(model)
     if random_pool:
         H_0_emp = _prepare_random_pool(bundle, task, counts["P_total"], seed)
@@ -516,9 +528,9 @@ def run_capacity_scaling(task, *, device="cpu"):
                     plateau = _plateau(trajectory, **plateau_args)
                     state["stopped"] = step >= 0.25 * total and plateau["c_inf"] is not None
                 else:
-                    state["stopped"] = _regime_stop(trajectory, total)
+                    state["stopped"] = _regime_stop(trajectory, total, **selection)
             if screen:
-                _retain_candidates(model, trajectory, state["snapshots"])
+                _retain_candidates(model, trajectory, state["snapshots"], **selection)
         done = step == total or state["stopped"]
         due = interval and step - last_saved_step >= interval
         # Limit clock synchronization across ranks. Only rank zero decides when time is up.
@@ -566,14 +578,14 @@ def run_capacity_scaling(task, *, device="cpu"):
     screening_trajectory = []
     if screen:
         screening_trajectory, trajectory = trajectory, []
-        winners = select_cross_fitted_trajectory_optimum(screening_trajectory)["selected_folds"]
+        winners = select_cross_fitted_trajectory_optimum(screening_trajectory, **selection)["selected_folds"]
         for step in sorted({row["step"] for row in winners}):
             model.load_state_dict(state["snapshots"][step])
             trajectory.append(evaluate_milestone_three_tier(model, bundle, step=step, **evaluation))
     metrics = (
         _plateau(trajectory, **plateau_args)
         if random_pool
-        else select_cross_fitted_trajectory_optimum(trajectory)
+        else select_cross_fitted_trajectory_optimum(trajectory, **selection)
     )
     if "benchmark" in task:
         depth, frequency = np.unique(bundle.cluster_counts, return_counts=True)

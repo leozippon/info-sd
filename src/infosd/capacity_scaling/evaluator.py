@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from .data import DISJOINT_PASSES, H_0, LN2, VOCAB_SIZE, make_batch, plan_batches, use_packed_batches
+from .data import DISJOINT_PASSES, LN2, VOCAB_SIZE, make_batch, plan_batches, use_packed_batches
 
 ALL_PASSES = tuple(range(DISJOINT_PASSES))
 LOG_TAU_BOUNDS = (-5.0, 5.0)
@@ -37,13 +37,14 @@ def cache_split_logits(model, split, objective, batch_tokens=65536, *, mask_pass
     plans = plan_batches(split, batch_tokens, rank=rank, world_size=world)
     full = objective == "ar" or len(passes) == DISJOINT_PASSES
     n = sum(p.tokens if full else sum(p.pass_counts[i] for i in passes) for p in plans)
-    logits = torch.empty(n, VOCAB_SIZE, device=split.device)
+    vocab_size = model.config.vocab_size
+    logits = torch.empty(n, vocab_size, device=split.device)
     targets = torch.empty(n, device=split.device, dtype=torch.long)
     offset = 0
     packed = use_packed_batches(split.device, model.config.arch)
     for plan in plans:
         for mask_pass in passes:
-            batch = make_batch(split, plan, objective, mask_pass=mask_pass, packed=packed)
+            batch = make_batch(split, plan, objective, mask_pass=mask_pass, packed=packed, vocab_size=vocab_size)
             end = offset + len(batch.loss_indices)
             if end == offset:
                 continue
@@ -119,7 +120,13 @@ def solve_temperature_calibration(logits, targets, log_tau_bounds=LOG_TAU_BOUNDS
 def cross_fit_logits(train, homolog, fold, *, step, log_tau_bounds=LOG_TAU_BOUNDS):
     """Only the complementary pair of splits enters each temperature fit."""
     rows = [{"fold": s, "L_T_test": float(_nll(*train[s]))} for s in range(3)]
+    if not homolog:
+        for row in rows:
+            row.update(L_H_pool=None, L_H_pool_cal=None, L_H_test=None, L_H_test_cal=None,
+                       delta_cal_H_pool=None, delta_cal_H_test=None, tau_H=None, tau_H_at_bound=None)
     for tier, caches in (("H", homolog), ("F", fold)):
+        if tier == "H" and not caches:
+            continue
         for s, row in enumerate(rows):
             pool = [c for i, c in enumerate(caches) if i != s]
             fit = solve_temperature_calibration(*(torch.cat(a) for a in zip(*pool)), log_tau_bounds)
@@ -140,39 +147,53 @@ def evaluate_milestone_three_tier(
     was_training = model.training
     model.eval()
     try:
-        caches = [
-            [cache_split_logits(model, split, model.config.objective, batch_tokens, mask_passes=mask_passes)
-             for split in tier]
-            for tier in (bundle.train_eval_sets, bundle.holdout_H, bundle.holdout_F)
-        ]
-        return cross_fit_logits(*caches, step=step, log_tau_bounds=log_tau_bounds)
+        def cache(splits):
+            return [cache_split_logits(model, split, model.config.objective, batch_tokens, mask_passes=mask_passes)
+                    for split in splits]
+
+        train = cache(bundle.train_eval_sets)
+        point = cross_fit_logits(train, cache(bundle.holdout_H), cache(bundle.holdout_F),
+                                 step=step, log_tau_bounds=log_tau_bounds)
+        for name, splits in bundle.extra_holdout_F.items():
+            track = cross_fit_logits(train, [], cache(splits), step=step, log_tau_bounds=log_tau_bounds)
+            for row, extra in zip(point["folds"], track["folds"], strict=True):
+                row.setdefault("extra_holdout_F", {})[name] = {
+                    key: value for key, value in extra.items() if "_F" in key
+                }
+        return point
     finally:
         model.train(was_training)
 
 
-def eligible_pool_steps(trajectory, s, *, f_collapse_margin=0.12, max_loss_margin=0.05):
+def eligible_pool_steps(trajectory, s, *, f_collapse_margin=0.12, max_loss_margin=0.05,
+                        selection_tier="H", vocab_size=VOCAB_SIZE):
     """Return admissible steps using only the two complementary pools."""
     ordered = sorted(trajectory, key=lambda point: point["step"])
-    max_loss = H_0 + max_loss_margin
+    if selection_tier not in ("H", "F"):
+        raise ValueError("Expected selection_tier H or F")
+    max_loss = math.log2(vocab_size) + max_loss_margin
     candidates = []
     min_f_pool_cal = float("inf")
     for point in ordered:
         row = point["folds"][s]
-        h, f = row["L_H_pool_cal"], row["L_F_pool_cal"]
-        if row["tau_H_at_bound"] or row["tau_F_at_bound"] or not (math.isfinite(h) and math.isfinite(f)):
+        primary, f = row[f"L_{selection_tier}_pool_cal"], row["L_F_pool_cal"]
+        if (row[f"tau_{selection_tier}_at_bound"] or row["tau_F_at_bound"] or primary is None
+                or not (math.isfinite(primary) and math.isfinite(f))):
             continue
         min_f_pool_cal = min(min_f_pool_cal, f)
-        if h <= max_loss and f <= max_loss and f <= min_f_pool_cal + f_collapse_margin:
+        if primary <= max_loss and f <= max_loss and f <= min_f_pool_cal + f_collapse_margin:
             candidates.append((point["step"], row))
     return candidates
 
 
-def select_cross_fitted_trajectory_optimum(trajectory, *, f_collapse_margin=0.12, max_loss_margin=0.05):
+def select_cross_fitted_trajectory_optimum(trajectory, *, f_collapse_margin=0.12, max_loss_margin=0.05,
+                                          selection_tier="H", vocab_size=VOCAB_SIZE):
     """Select on calibrated pool losses, then report the blind test folds."""
     selected = []
     for s in range(3):
         candidates = eligible_pool_steps(
-            trajectory, s, f_collapse_margin=f_collapse_margin, max_loss_margin=max_loss_margin
+            trajectory, s, f_collapse_margin=f_collapse_margin, max_loss_margin=max_loss_margin,
+            selection_tier=selection_tier, vocab_size=vocab_size
         )
         if not candidates:
             return dict(
@@ -183,7 +204,7 @@ def select_cross_fitted_trajectory_optimum(trajectory, *, f_collapse_margin=0.12
                 SE_3=None,
                 selected_folds=[],
             )
-        step, row = min(candidates, key=lambda pair: pair[1]["L_H_pool_cal"])
+        step, row = min(candidates, key=lambda pair: pair[1][f"L_{selection_tier}_pool_cal"])
         selected.append(dict(step=step, **row))
     result = dict(calibration_status="ok", selected_folds=selected)
     for key, source in (
@@ -195,15 +216,29 @@ def select_cross_fitted_trajectory_optimum(trajectory, *, f_collapse_margin=0.12
         ("delta_cal_H", "delta_cal_H_test"),
         ("delta_cal_F", "delta_cal_F_test"),
     ):
-        values = [r[source] for r in selected]
+        values = [r.get(source) for r in selected]
+        if None in values:
+            result[key] = result[f"{key}_se"] = None
+            continue
         result[key] = float(np.mean(values))
         result[f"{key}_se"] = float(np.std(values, ddof=1) / math.sqrt(3))
     h, f = result["L_H_cal"], result["L_F_cal"]
+    entropy = math.log2(vocab_size)
+    # Compare paired views at the same primary pool-selected step in each fold.
+    for name in selected[0].get("extra_holdout_F", {}):
+        rows = [r["extra_holdout_F"][name] for r in selected]
+        losses = [r["L_F_test_cal"] for r in rows]
+        loss = float(np.mean(losses))
+        result.setdefault("extra_holdout_F", {})[name] = dict(
+            L_F_cal=loss, L_F_cal_se=float(np.std(losses, ddof=1) / math.sqrt(3)),
+            delta_h_global=entropy - loss, delta_cal_F=float(np.mean([r["delta_cal_F_test"] for r in rows])),
+            calibration_status="refused_miscalibrated" if any(r["tau_F_at_bound"] for r in rows) else "ok",
+        )
     return dict(
         result,
-        SE_3=result["L_H_cal_se"],
-        delta_h_global=H_0 - f,
-        delta_h_cluster=f - h,
-        delta_h_reuse=H_0 - h,
-        delta_h_instance=max(0.0, h - result["L_T"]),
+        SE_3=result[f"L_{selection_tier}_cal_se"],
+        delta_h_global=entropy - f,
+        delta_h_cluster=None if h is None else f - h,
+        delta_h_reuse=None if h is None else entropy - h,
+        delta_h_instance=None if h is None else max(0.0, h - result["L_T"]),
     )

@@ -1,0 +1,42 @@
+{
+  "benchmark": "cross_domain_k_global",
+  "arch": "dense_transformer",
+  "objective": "ar",
+  "selection_tier": "F",
+  "max_rung": "p36p6m",
+  "rungs": ["p0056k", "p0110k", "p0163k", "p0646k", "p01p07m", "p02p41m", "p03p85m", "p06p83m", "p13p3m", "p23p0m", "p36p6m"],
+  "data_root": "data/capacity_scaling/cross_domain_k_global",
+  "output_root": "results/capacity_scaling/cross_domain_k_global",
+  "checkpoint_root": "checkpoints/capacity_scaling/cross_domain_k_global",
+  "seed": 20261222,
+  "seed_indices": [0],
+  "fold_size": 64,
+  "schedule": {"s_max": 2400, "max_batch_tokens": 32768, "n_milestones": 8},
+  "domains": {
+    "rfam_rna": {
+      "vocab_size": 4, "seq_len": 64, "M": [256, 512, 1024, 2048, 4096],
+      "isolation_keys": ["rfam_family", "covariance_cluster", "sequence_cluster"],
+      "prior_vocab_size": 2,
+      "controls": ["prior", "shuffled", "global_permutation", "cluster_permutation"]
+    },
+    "proteins_singleton_ar": {
+      "vocab_size": 20, "seq_len": 96, "M": [4096, 16384, 65536, 131072, 262144, 524288],
+      "isolation_keys": ["mmseqs_cluster", "foldseek_cluster"],
+      "prior_vocab_size": 5, "controls": ["prior", "shuffled"]
+    },
+    "python_code": {
+      "vocab_size": 256, "seq_len": 256, "M": [512, 1024, 2048, 4096, 8192],
+      "isolation_keys": ["repository", "owner", "fork_root", "content_cluster"],
+      "prior_vocab_size": 7, "controls": ["prior", "shuffled"]
+    },
+    "english_text": {
+      "vocab_size": 256, "seq_len": 256, "M": [512, 1024, 2048, 4096, 8192],
+      "isolation_keys": ["topic_cluster", "document_cluster"],
+      "extra_holdout_F": ["F_core", "F_open"]
+    }
+  },
+  "bit_dial": {
+    "vocab_sizes": [4, 20, 256], "B_bits": [32768, 131072, 524288, 2097152],
+    "M": 262144, "seq_len": 128
+  }
+}

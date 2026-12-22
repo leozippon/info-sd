@@ -30,6 +30,8 @@ from src.infosd.capacity_scaling.scaling_law import (
 )
 from src.infosd.capacity_scaling.study import (
     CONFIGS,
+    CROSS_DOMAIN,
+    CROSS_DOMAIN_CONFIG,
     DEFAULT_CONFIG,
     FROZEN_STUDIES,
     INDEX,
@@ -78,7 +80,7 @@ def make_task(config, cell, seed_idx, rung, p, d, slots_per_gpu, model=None):
              for root in ("output_root", "checkpoint_root")]
     data = Path(config["data_root"]) / cell_directory(cell["name"], seed_idx)
     gpus, slots = gpu_allocation(p, d, slots_per_gpu)
-    steps = compute_adaptive_schedule(d)["S_total"]
+    steps = compute_adaptive_schedule(d, **config.get("schedule", {}))["S_total"]
     return dict(
         dataset=cell["name"], role=cell["role"], benchmark=config["benchmark"], arch=arch,
         priority=0 if config["benchmark"] in P0_STUDIES else 1,
@@ -258,6 +260,57 @@ def build_moe_sweep_manifest(config, *, receipts=None, slots_per_gpu=3, inventor
     return dict(benchmark=config["benchmark"], wave="all", stage=MOE_SWEEP, tasks=tasks)
 
 
+def estimate_manifest_gpu_hours(tasks):
+    """Nominal full-budget device hours at 100 TFLOP/s, 6 P per train token.
+
+    B_tok is global across ranks. This work estimate excludes startup, evaluation,
+    hardware utilization differences and early stopping.
+    """
+    hours = 0.0
+    for task in tasks:
+        schedule = compute_adaptive_schedule(task["D"], **task.get("schedule", {}))
+        tokens = schedule["B_tok"] * task.get("estimated_steps", schedule["S_total"])
+        hours += 6 * task["P_total"] * tokens / (100e12 * 3600)
+    return hours
+
+
+def _cross_domain_manifest(config, wave, stage, receipts, slots_per_gpu, inventory, names):
+    if (config["arch"], config["objective"], config["selection_tier"]) != ("dense_transformer", "ar", "F"):
+        raise ValueError("Expected dense AR with F selection")
+    allowed = LADDER_RUNGS[:11]
+    if config["max_rung"] != allowed[-1] or tuple(config["rungs"]) != allowed:
+        raise ValueError("Cross-domain pilot requires the first eleven rungs")
+    inventory = staged_cells(config) if inventory is None else inventory
+    root = Path(receipts or config["output_root"])
+    tasks = []
+    for cell in select_cells(study_cells(config), wave, names):
+        name = cell["name"]
+        model = {key: cell[key] for key in ("vocab_size", "prior_vocab_size")}
+        for i in config["seed_indices"]:
+            d = inventory.get(name, {}).get(str(i))
+            if stage != "base" or d is None or name in inventory.get(UNSTAGEABLE, {}):
+                continue
+            if type(d) is not int or d <= 0:
+                raise ValueError(f"Invalid staged token count for {name}")
+            for rung in allowed:
+                if valid_receipt(receipt_path(root, config, name, i, rung)):
+                    continue
+                p = backbone_parameter_count(ladder_config(config["arch"], rung, "ar", **model))
+                task = make_task(config, cell, i, rung, p, d, slots_per_gpu, model)
+                folder = Path(task["train_path"]).parent
+                task.update(**model, priority=3, selection_tier="F", holdout_H_paths=[],
+                            schedule=config["schedule"], max_rung=config["max_rung"],
+                            loader=dict(require_disjoint_F_clusters=True, min_holdout_sequences=config["fold_size"],
+                                        max_eval_seqs_per_fold=config["fold_size"]),
+                            extra_holdout_F_paths={
+                                key: [str(folder / f"holdout_{key}_set{fold}.npz") for fold in range(3)]
+                                for key in cell["extra_holdout_F"]
+                            })
+                tasks.append(task)
+    tasks.sort(key=lambda task: task["P_total"])
+    return dict(benchmark=CROSS_DOMAIN, wave=wave or "all", stage=stage, tasks=tasks)
+
+
 def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_gpu=3, inventory=None,
                    names=None, defer_unstaged=False, spine_cache=None):
     if stage == MOE_SWEEP:
@@ -266,6 +319,8 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
         return build_moe_sweep_manifest(config, receipts=receipts, slots_per_gpu=slots_per_gpu, inventory=inventory)
     if stage not in ("base", "refine") or (wave is not None and wave not in WAVES):
         raise ValueError("Unknown stage or wave")
+    if config["benchmark"] == CROSS_DOMAIN:
+        return _cross_domain_manifest(config, wave, stage, receipts, slots_per_gpu, inventory, names)
     if slots_per_gpu < 1 or (config["arch"], config["objective"]) != ("dense_transformer", "mlm_15"):
         raise ValueError("Expected dense MLM and at least one GPU slot")
     if inventory is None:
@@ -444,6 +499,16 @@ def build_joint_manifest(
             "pruned_top_rung_cells": base["pruned_top_rung_cells"],
         }
     tasks = list(chain.from_iterable(merge_wave(*wave) for wave in zip(*waves, strict=True)))
+    # Optional inventory is independent of the mandatory inventories mirrored by existing workers.
+    pilot = load_config(CROSS_DOMAIN_CONFIG)
+    pilot.update(output_root=str(output_root / CROSS_DOMAIN), checkpoint_root=str(checkpoint_root / CROSS_DOMAIN))
+    source = pilot if inventory_root is None else dict(pilot, data_root=str(Path(inventory_root) / CROSS_DOMAIN))
+    inventory = staged_cells(source)
+    if inventory:
+        trailing = build_manifest(pilot, inventory=inventory, receipts=receipts / CROSS_DOMAIN,
+                                  slots_per_gpu=slots_per_gpu)["tasks"]
+        tasks.extend(trailing)
+        milestones[CROSS_DOMAIN] = dict(priority=3, pending_tasks=len(trailing))
     pruned = {name: rungs for report in milestones.values()
               for name, rungs in report.get("pruned_top_rung_cells", {}).items()}
     return dict(benchmark="joint", wave="all", stage=stage, studies=milestones, tasks=tasks,

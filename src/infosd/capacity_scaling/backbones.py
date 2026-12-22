@@ -22,8 +22,6 @@ except ModuleNotFoundError as exc:
     flash_attn_varlen_func = None
 
 from .data import (
-    INPUT_VOCAB_SIZE,
-    PAD_TOKEN_ID,
     STRUCT_3DI_PAD_ID,
     STRUCT_3DI_VOCAB,
     VOCAB_SIZE,
@@ -79,8 +77,12 @@ class BackboneConfig:
     # None partitions one dense feedforward block across the default experts (matched total).
     # A count keeps the top-k experts equal to one dense block (fixed active) and adds routed capacity.
     n_experts: int | None = None
+    vocab_size: int = VOCAB_SIZE
+    prior_vocab_size: int = 0
 
     def __post_init__(self):
+        if not 2 <= self.vocab_size <= 256 or self.prior_vocab_size < 0:
+            raise ValueError("Invalid vocabulary size")
         if self.arch not in ARCH_NAMES or self.objective not in ("ar", "mlm_15"):
             raise ValueError("Unsupported architecture or objective")
         if self.d_ff != 3 * self.d_model:
@@ -117,7 +119,9 @@ def ladder_config(arch, rung, objective="mlm_15", **options):
 def backbone_parameter_count(cfg):
     """Count lattice candidates without allocating any model tensors."""
     d = cfg.d_model
-    heads = INPUT_VOCAB_SIZE + VOCAB_SIZE + 1
+    heads = (cfg.vocab_size + 2) + cfg.vocab_size + 1
+    if cfg.prior_vocab_size:
+        heads += cfg.prior_vocab_size + 1
     heads += STRUCT_3DI_VOCAB * cfg.use_input_3di + 5 * cfg.use_aux_coarse + 20 * cfg.use_aux_3di
     mixer = 3 * d * d + 8 * d if cfg.arch == "gated_conv" else 4 * d * d + 2 * cfg.head_dim
     hidden = router = 0
@@ -422,12 +426,14 @@ class Backbone(nn.Module):
         d = cfg.d_model
         if cfg.arch != "gated_conv":
             self._set_rope(cfg.max_seq_len)
-        self.tok_emb = nn.Embedding(INPUT_VOCAB_SIZE, d, padding_idx=PAD_TOKEN_ID)
+        self.tok_emb = nn.Embedding(cfg.vocab_size + 2, d, padding_idx=cfg.vocab_size)
+        if cfg.prior_vocab_size:
+            self.prior_emb = nn.Embedding(cfg.prior_vocab_size + 1, d, padding_idx=cfg.prior_vocab_size)
         if cfg.use_input_3di:
             self.struct_3di = nn.Embedding(STRUCT_3DI_VOCAB, d, padding_idx=STRUCT_3DI_PAD_ID)
         self.layers = nn.ModuleList(Block(cfg, i) for i in range(cfg.n_layers))
         self.norm = RMSNorm(d)
-        self.lm_head = nn.Linear(d, VOCAB_SIZE, bias=False)
+        self.lm_head = nn.Linear(d, cfg.vocab_size, bias=False)
         if cfg.use_aux_coarse:
             self.coarse_head = nn.Linear(d, 5, bias=False)
         if cfg.use_aux_3di:
@@ -456,6 +462,7 @@ class Backbone(nn.Module):
         loss_indices=None,
         loss_mask=None,
         struct_3di=None,
+        prior_channel=None,
         targets=None,
         packed=None,
     ):
@@ -464,8 +471,12 @@ class Backbone(nn.Module):
         if input_ids.ndim != (1 if packed is not None else 2):
             raise ValueError("Packed 1D inputs require a packed layout")
         if packed is None and valid_mask is None:
-            valid_mask = input_ids != PAD_TOKEN_ID
+            valid_mask = input_ids != cfg.vocab_size
         x = self.tok_emb(input_ids)
+        if cfg.prior_vocab_size:
+            if prior_channel is None:
+                raise ValueError("Missing prior conditioning")
+            x = x + self.prior_emb(prior_channel)
         if cfg.use_input_3di:
             if struct_3di is None:
                 raise ValueError("Missing 3Di conditioning")

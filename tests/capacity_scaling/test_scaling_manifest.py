@@ -76,8 +76,9 @@ def test_studies_use_directed_contacts_and_exclude_preemption_sweeps():
 
 
 def test_aligned_studies_and_rounding():
-    assert len(list(CONFIGS.glob("*.json"))) == 3
-    for path in CONFIGS.glob("*.json"):
+    aligned = [p for p in CONFIGS.glob("*.json") if p.name != "cross_domain_k_global_study.json"]
+    assert len(aligned) == 3
+    for path in aligned:
         cfg = load_config(path)
         cells = list(study_cells(cfg))
         a = [c for c in cells if c.get("alpha") in (None, 0.5) and "M" in c]

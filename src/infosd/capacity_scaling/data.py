@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from pathlib import Path
 from typing import NamedTuple
@@ -35,6 +35,9 @@ class SequenceSplit:
     seq_ids: np.ndarray
     struct_3di_flat: torch.Tensor | None = None
     named_clusters: np.ndarray | None = None
+    vocab_size: int = VOCAB_SIZE
+    prior_channel_flat: torch.Tensor | None = None
+    prior_vocab_size: int = 0
 
     @property
     def n_sequences(self):
@@ -63,6 +66,9 @@ class SequenceSplit:
             self.seq_ids[indices],
             None if struct is None else struct[flat],
             None if self.named_clusters is None else self.named_clusters[indices],
+            self.vocab_size,
+            None if self.prior_channel_flat is None else self.prior_channel_flat[flat],
+            self.prior_vocab_size,
         )
 
     def prefix(self, n):
@@ -75,6 +81,9 @@ class SequenceSplit:
             self.seq_ids[:n],
             None if self.struct_3di_flat is None else self.struct_3di_flat[:end],
             None if self.named_clusters is None else self.named_clusters[:n],
+            self.vocab_size,
+            None if self.prior_channel_flat is None else self.prior_channel_flat[:end],
+            self.prior_vocab_size,
         )
 
     def to(self, device):
@@ -87,6 +96,9 @@ class SequenceSplit:
             self.seq_ids,
             None if struct is None else struct.to(device),
             self.named_clusters,
+            self.vocab_size,
+            None if self.prior_channel_flat is None else self.prior_channel_flat.to(device),
+            self.prior_vocab_size,
         )
 
     def counts(self):
@@ -101,11 +113,29 @@ class SequenceSplit:
         return {bytes(data[a:b]) for a, b in zip(offsets, offsets[1:])}
 
 
-def load_archive(path: str | Path, device="cpu") -> SequenceSplit:
+def load_archive(path: str | Path, device="cpu", *, vocab_size=None, prior_vocab_size=None) -> SequenceSplit:
     with np.load(path, allow_pickle=False) as archive:
         tokens, offsets, lengths, ids = (
             archive[k] for k in ("tokens_flat", "offsets", "lengths", "cluster_ids")
         )
+        def size(key, requested, default):
+            stored = archive[key].item() if key in archive else None
+            if requested is not None and stored is not None and requested != stored:
+                raise ValueError(f"Conflicting {key} in {path}")
+            value = stored if stored is not None else default if requested is None else requested
+            if type(value) is not int:
+                raise ValueError(f"Expected integer {key}")
+            return value
+
+        vocab_size = size("vocab_size", vocab_size, VOCAB_SIZE)
+        prior_vocab_size = size("prior_vocab_size", prior_vocab_size, 0)
+        prior = archive.get("prior_channel_flat")
+        if not 2 <= vocab_size <= 256 or prior_vocab_size < 0:
+            raise ValueError("Invalid vocabulary size")
+        if (prior is None) != (prior_vocab_size == 0) or (prior is not None and (
+            prior.shape != tokens.shape or prior.dtype != np.uint8 or np.any(prior > prior_vocab_size)
+        )):
+            raise ValueError(f"Invalid prior channel in {path}")
         struct_keys = ("struct_3di_flat", "tokens_3di_flat", "three_di_flat")
         struct = next((archive[key] for key in struct_keys if key in archive), None)
         n = len(lengths)
@@ -124,7 +154,7 @@ def load_archive(path: str | Path, device="cpu") -> SequenceSplit:
             or ids.shape != (n,)
             or seq_ids.shape != (n,)
             or tokens.dtype != np.uint8
-            or tokens.max() >= VOCAB_SIZE
+            or tokens.max() >= vocab_size
         ):
             raise ValueError(f"Invalid sequence archive: {path}")
         if struct is not None and (
@@ -149,6 +179,9 @@ def load_archive(path: str | Path, device="cpu") -> SequenceSplit:
             seq_ids,
             None if struct is None else torch.from_numpy(struct),
             positive,
+            vocab_size,
+            None if prior is None else torch.from_numpy(prior),
+            prior_vocab_size,
         ).to(device)
 
 
@@ -160,6 +193,7 @@ class DatasetBundle:
     holdout_F: list[SequenceSplit]
     cluster_counts: np.ndarray
     audit: dict
+    extra_holdout_F: dict[str, list[SequenceSplit]] = field(default_factory=dict)
 
 
 def load_dataset_bundle(
@@ -169,6 +203,12 @@ def load_dataset_bundle(
     *,
     device="cpu",
     is_random_pool=False,
+    vocab_size=None,
+    prior_vocab_size=None,
+    selection_tier="H",
+    allow_empty_H=False,
+    extra_holdout_F_paths=None,
+    require_disjoint_F_clusters=False,
     min_holdout_sequences=32,
     min_homolog_sequences=None,
     max_train_eval_seqs=MAX_TRAIN_EVAL_SEQS,
@@ -177,7 +217,9 @@ def load_dataset_bundle(
 ) -> DatasetBundle:
     if max_eval_seqs_per_fold < 1:
         raise ValueError("Expected a positive evaluation fold cap")
-    train = load_archive(train_path)
+    if selection_tier not in ("H", "F"):
+        raise ValueError("Expected selection_tier H or F")
+    train = load_archive(train_path, vocab_size=vocab_size, prior_vocab_size=prior_vocab_size)
     names, counts = np.unique(train.cluster_ids, return_counts=True)
     # A negative archive ID is local to that archive. Its synthetic row name
     # must never match a singleton with the same row index in another file.
@@ -189,35 +231,56 @@ def load_dataset_bundle(
         eff_min_h = min_homolog_sequences
     train_sequences = set() if is_random_pool else train.sequences()
     audit = {"train": train.counts()}
-    splits = {"H": [], "F": []}
-    for tier, paths in (("H", holdout_H_paths), ("F", holdout_F_paths)):
-        if len(paths) != 3 and not (is_random_pool and not paths):
+    tracks = extra_holdout_F_paths or {}
+    if tracks.keys() & {"H", "F"}:
+        raise ValueError("Reserved holdout track name")
+    splits = {}
+    homologs = set()
+    # Paired F views may share a sequence or cluster only within the same fold.
+    fold_sequences = [set() for _ in range(3)]
+    fold_clusters = [set() for _ in range(3)]
+    for tier, paths in (("H", holdout_H_paths), ("F", holdout_F_paths), *tracks.items()):
+        splits[tier] = []
+        optional = is_random_pool or (tier == "H" and (allow_empty_H or selection_tier == "F"))
+        if len(paths) != 3 and not (optional and not paths):
             raise ValueError(f"Expected three {tier} splits")
-        held_out = set()
         for i, path in enumerate(paths):
             label = f"holdout_{tier}_set{i}"
-            split = load_archive(path)
+            split = load_archive(path, vocab_size=train.vocab_size, prior_vocab_size=train.prior_vocab_size)
             before = split.counts()
             if not is_random_pool:
                 sequences = split.sequences()
                 if not train_sequences.isdisjoint(sequences):
                     raise ValueError(f"Exact train sequence overlap in {label}")
                 if tier == "H":
+                    if not homologs.isdisjoint(sequences):
+                        raise ValueError(f"Sequence overlap between H splits in {label}")
+                    homologs.update(sequences)
                     keep = np.isin(split.cluster_ids, list(seen_cluster_names))
                     if split.named_clusters is not None:
                         keep &= split.named_clusters
                     split = split.subset(np.flatnonzero(keep))
-                    sequences = split.sequences()
+                else:
+                    if not homologs.isdisjoint(sequences):
+                        raise ValueError(f"Sequence overlap between H and {label}")
+                    if any(not other.isdisjoint(sequences) for j, other in enumerate(fold_sequences) if j != i):
+                        raise ValueError(f"Sequence overlap between F splits in {label}")
+                    fold_sequences[i].update(sequences)
+                    if require_disjoint_F_clusters:
+                        clusters = set(split.cluster_ids if split.named_clusters is None
+                                       else split.cluster_ids[split.named_clusters])
+                        if not seen_cluster_names.isdisjoint(clusters) or any(
+                            not other.isdisjoint(clusters) for j, other in enumerate(fold_clusters) if j != i
+                        ):
+                            raise ValueError(f"F cluster overlap in {label}")
+                        fold_clusters[i].update(clusters)
                 minimum = eff_min_h if tier == "H" else min_holdout_sequences
                 if split.n_sequences < minimum:
                     raise ValueError(f"{label} below min_holdout_sequences ({minimum})")
-                if not held_out.isdisjoint(sequences):
-                    raise ValueError(f"Sequence overlap between {tier} splits in {label}")
-                held_out.update(sequences)
             audit[label] = dict(pre_filter=before, post_filter=split.counts())
             if split.n_sequences > max_eval_seqs_per_fold:
                 # Audit the complete split before systematic sampling in cluster order.
-                rng = np.random.default_rng([seed, i, int(tier == "F")])
+                rng = np.random.default_rng([seed, i, int(tier != "H")])
                 order = np.lexsort((rng.random(split.n_sequences), split.cluster_ids))
                 positions = (np.arange(max_eval_seqs_per_fold) + rng.random()) * (
                     split.n_sequences / max_eval_seqs_per_fold
@@ -233,6 +296,7 @@ def load_dataset_bundle(
         splits["F"],
         counts.astype(np.int64),
         audit,
+        {name: splits[name] for name in tracks},
     )
 
 
@@ -328,6 +392,7 @@ class Batch:
     struct_3di: torch.Tensor | None
     has_pad: bool
     packed: PackedLayout | None = None
+    prior_channel: torch.Tensor | None = None
 
     def model_args(self):
         args = dict(
@@ -336,6 +401,8 @@ class Batch:
             loss_indices=self.loss_indices,
             struct_3di=self.struct_3di,
         )
+        if self.prior_channel is not None:
+            args["prior_channel"] = self.prior_channel
         if self.packed is not None:
             args["packed"] = self.packed
         return args
@@ -359,10 +426,15 @@ def merge_batches(left, right):
         None if left.struct_3di is None else torch.cat((left.struct_3di, right.struct_3di)),
         left.has_pad or right.has_pad,
         packed,
+        None if left.prior_channel is None else torch.cat((left.prior_channel, right.prior_channel)),
     )
 
 
-def make_batch(split, plan, objective, *, mask_pass=None, packed=False):
+def make_batch(split, plan, objective, *, mask_pass=None, packed=False, vocab_size=None,
+               prior_vocab_size=None):
+    pad_id = split.vocab_size if vocab_size is None else vocab_size
+    special_id = pad_id + 1
+    prior_pad = split.prior_vocab_size if prior_vocab_size is None else prior_vocab_size
     rows = plan.indices
     width = plan.padded_width
     has_pad = plan.has_pad
@@ -416,14 +488,15 @@ def make_batch(split, plan, objective, *, mask_pass=None, packed=False):
         result = values[flat].long()
         return result if packed else result.masked_fill_(~valid, pad_id)
 
-    targets = gather(split.tokens_flat, PAD_TOKEN_ID)
+    prior = None if split.prior_channel_flat is None else gather(split.prior_channel_flat, prior_pad)
+    targets = gather(split.tokens_flat, pad_id)
     struct = None if split.struct_3di_flat is None else gather(split.struct_3di_flat, STRUCT_3DI_PAD_ID)
     if objective == "mlm_15":
         inputs = targets.clone()
-        inputs.view(-1).index_fill_(0, selected, SPECIAL_TOKEN_ID)
+        inputs.view(-1).index_fill_(0, selected, special_id)
     elif packed:
-        inputs = targets.roll(1).masked_fill_(positions == 0, SPECIAL_TOKEN_ID)
+        inputs = targets.roll(1).masked_fill_(positions == 0, special_id)
     else:
-        inputs = torch.nn.functional.pad(targets[:, :-1], (1, 0), value=SPECIAL_TOKEN_ID)
-        inputs.masked_fill_(~valid, PAD_TOKEN_ID)
-    return Batch(inputs, targets, None if packed else valid, selected, struct, has_pad and not packed, layout)
+        inputs = torch.nn.functional.pad(targets[:, :-1], (1, 0), value=special_id)
+        inputs.masked_fill_(~valid, pad_id)
+    return Batch(inputs, targets, None if packed else valid, selected, struct, has_pad and not packed, layout, prior)

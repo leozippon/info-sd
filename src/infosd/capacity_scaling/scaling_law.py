@@ -11,7 +11,7 @@ from scipy.special import expit
 from scipy.stats import norm, spearmanr
 
 from .backbones import LADDER_RUNGS, backbone_parameter_count, ladder_config
-from .data import H_0
+from .data import H_0, VOCAB_SIZE
 from .study import FROZEN_STUDIES, MIN_CALIBRATION_TOKENS, SEED_INDICES, SINGLETON_CONTROL
 
 EPSILONS = (0.005, 0.01, 0.015, 0.02)
@@ -221,9 +221,9 @@ def _token_parity(rows, default=None):
     return math.log(tokens) if tokens else None
 
 
-def _tail_gate(x, y, weights, parity=None):
+def _tail_gate(x, y, weights, parity=None, entropy=H_0):
     iso = _pav(y, weights)
-    gain = H_0 - iso
+    gain = entropy - iso
     if gain[-1] < MIN_SIGNAL - 1e-12:
         return "refused_no_signal"
     if gain[-1] - gain[0] < 0.02 and y[0] - y.min() < MIN_SIGNAL:
@@ -261,12 +261,12 @@ def _resolved_interior_drop(x, y, sigma):
     return np.any(y[2:i] - y[i] > tail + sigma[2:i])
 
 
-def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None, first_step=False, fixed_width=None):
+def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None, first_step=False, fixed_width=None, entropy=H_0):
     """Fit Eq. (9) with ordered endpoints and a grid-resolved transition."""
     fit_width = fixed_width is None
     if not fit_width and not 0 < fixed_width < math.inf:
         raise ValueError("Expected a positive finite fixed width")
-    if np.ptp(y_env) > H_0:
+    if np.ptp(y_env) > entropy:
         return "refused_bound_pinned", None
     # Cap the contrast in relative shape errors at 10:1 so a precise plateau
     # cannot overwhelm the initial drop.
@@ -277,7 +277,7 @@ def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None, first_step=Fal
     # decade, allowing for a coarser grid's own resolution.
     broad = max(math.log(10) / 4, math.sqrt(2) * floor)
     lower = [0, 0, x[0]]
-    upper = [H_0, 1, x[-1] + 3]
+    upper = [entropy, 1, x[-1] + 3]
     if fit_width:
         lower.append(0)
         upper.append(np.inf)
@@ -289,7 +289,7 @@ def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None, first_step=Fal
     def unpack(theta):
         level, fraction, center = theta[:3]
         w = math.hypot(floor, theta[3]) if fit_width else fixed_width
-        top = level + (H_0 - level) * fraction
+        top = level + (entropy - level) * fraction
         return np.array([level, top, center, w, *theta[4 if fit_width else 3:]])
 
     def residual(theta):
@@ -309,7 +309,7 @@ def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None, first_step=Fal
         jac = np.zeros((len(x) + (2 if fit_width else 0), len(theta)))
         data = jac[:len(x)]
         data[:, 0] = 1 - theta[1] * phi
-        data[:, 1] = (H_0 - level) * phi
+        data[:, 1] = (entropy - level) * phi
         data[:, 2] = slope - slope[0] * phi
         if fit_width:
             width = theta[3]
@@ -327,8 +327,8 @@ def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None, first_step=Fal
 
     def solve(start):
         level, top, center, w = start[:4]
-        level = np.clip(level, 0, H_0)
-        fraction = (top - level) / (H_0 - level) if level < H_0 else 0
+        level = np.clip(level, 0, entropy)
+        fraction = (top - level) / (entropy - level) if level < entropy else 0
         theta = [level, fraction, center]
         if fit_width:
             theta.append(math.sqrt(max(w**2 - floor**2, floor**2 / 4)))
@@ -358,7 +358,7 @@ def _fit_curve(x, y_env, sigma_env, initial=None, *, excess=None, first_step=Fal
             return "refused_unidentified", None
         if excess is None and _resolved_interior_drop(x, y_env, sigma_env):
             # A free first-rung excess leaves the knee to the remaining rungs.
-            return _fit_curve(x, y_env, sigma_env, first_step=True, fixed_width=fixed_width)
+            return _fit_curve(x, y_env, sigma_env, first_step=True, fixed_width=fixed_width, entropy=entropy)
         return "saturated_below_grid", None
     if center >= upper[2] - 1e-5:
         return "refused_unsaturated", None
@@ -390,7 +390,8 @@ def _observed_optimum(rows, *, loss_key="L_H_cal"):
 
 
 def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400, seed=0, fixed_width=None,
-                              loss_key="L_H_cal"):
+                              loss_key="L_H_cal", vocab_size=VOCAB_SIZE):
+    entropy = math.log2(vocab_size)
     rows = _eligible(rung_records, loss_key=loss_key)
     global_loss = loss_key == "L_F_cal"
     prediction_key = f"{loss_key}_hat"
@@ -452,20 +453,20 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
     iso = _pav(y_env, weights_env)
     parity = _token_parity(rows)
     if global_loss:
-        result["delta_h_global_max"] = float(H_0 - iso[-1])
+        result["delta_h_global_max"] = float(entropy - iso[-1])
     else:
         # Singleton clusters cannot reveal shared within-family rules (s(1) = 0).
         # Keep a measurable H knee only when F itself resolves a gain.
         singleton = all(r.get("cluster_counts") and cluster_histogram(r["cluster_counts"])[0].max() == 1 for r in rows)
-        if singleton and not any(r.get("L_F_cal") is not None and H_0 - r["L_F_cal"] >= 0.03 for r in rows):
+        if singleton and not any(r.get("L_F_cal") is not None and entropy - r["L_F_cal"] >= 0.03 for r in rows):
             return dict(result, status="refused_no_signal")
-    gate = _tail_gate(x, y_env, weights_env, parity)
+    gate = _tail_gate(x, y_env, weights_env, parity, entropy)
     if gate in ("refused_no_signal", "refused_unsaturated"):
         return dict(result, status=gate, P_sat_lower_bound=top if gate == "refused_unsaturated" else None)
     for eps in (0.01, 0.02):
         result[f"P_iso_{eps}"] = math.exp(np.interp(-iso[-1] - eps, -iso, x))
     if not global_loss:
-        result["delta_h_reuse_max"] = float(H_0 - iso[-1])
+        result["delta_h_reuse_max"] = float(entropy - iso[-1])
         if rows[-1].get("L_F_cal") is not None:
             result["delta_h_cluster_at_max"] = float(rows[-1]["L_F_cal"] - iso[-1])
     if gate == "saturated_below_grid":
@@ -476,7 +477,7 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
     if sum(r.get(sem_key) is not None for r in rows) > 1:
         sigma_env = _seed_adjusted_sigma(rows, sigma_env, _seed_variance([rows], sem_key), sem_key)
     excess = np.maximum(x - parity, 0) if gate == "check_drift" else None
-    status, params = _fit_curve(x, y_env, sigma_env, excess=excess, fixed_width=fixed_width)
+    status, params = _fit_curve(x, y_env, sigma_env, excess=excess, fixed_width=fixed_width, entropy=entropy)
     if status == "saturated_below_grid":
         return dict(result, status=status, P_sat_upper_bound=rows[0]["P_total"])
     if status == "refused_unsaturated" or (status == "ok" and params[2] > x[-1]):
@@ -498,12 +499,12 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
             sample = fitted + (y_env - fitted) * rng.choice([-1.0, 1.0], len(x))
             sample, draw_sigma = _suppress_overcapacity_rebound(sample, sigma_env, min_rebound=min_rebound)
             if excess is None:
-                draw_gate = _tail_gate(x, sample, 1.0 / draw_sigma**2, parity)
+                draw_gate = _tail_gate(x, sample, 1.0 / draw_sigma**2, parity, entropy)
                 if draw_gate and draw_gate != "check_drift":
                     above_ladder += int(draw_gate == "refused_unsaturated")
                     continue
             status, draw = _fit_curve(x, sample, draw_sigma, initial=params, excess=excess,
-                                      first_step=first_step, fixed_width=fixed_width)
+                                      first_step=first_step, fixed_width=fixed_width, entropy=entropy)
             above_ladder += int(status == "refused_unsaturated")
             if status == "ok":
                 value = draw[2]
