@@ -680,16 +680,35 @@ def test_unstageable_breadth_and_depth_are_reported_and_skipped(tmp_path):
     assert [row["dataset"] for row in result["saturation"]] == [available]
 
 
-@pytest.mark.parametrize(("p", "d", "expected"), [
-    (8e6, 25e6, (1, 1)), (13e6, 32e6, (1, 2)), (54e6, 32e6, (1, 3)),
-    (184e6, 64e6, (1, 3)), (107e6, 128e6, (2, 3)), (436e6, 32e6, (4, 3)),
-    (107e6, 512e6, (4, 3)), (56e3, 512e6, (1, 2)), (8_500_000, 25_000_001, (1, 2)),
-    (292e6, 16_777_216, (1, 3)), (292e6, 16_777_217, (2, 3)), (436e6, 16_777_216, (1, 3)),
+@pytest.mark.parametrize(("p", "d", "gpus", "slot_limit"), [
+    (8_000_000, 25_000_000, 1, 1),
+    (8_000_001, 25_000_000, 1, 2),
+    (8_500_000, 25_000_000, 1, 2),
+    (8_000_000, 25_000_001, 1, 2),
+    (2_999_999, 512_000_000, 1, 2),
+    (3_000_000, 64_000_000, 1, 2),
+    (3_000_000, 64_000_001, 1, None),
+    (8_500_000, 64_000_000, 1, 2),
+    (8_500_000, 64_000_001, 1, None),
+    (8_500_001, 32_000_000, 1, 2),
+    (8_500_001, 32_000_001, 1, None),
+    (24_999_999, 32_000_000, 1, 2),
+    (25_000_000, 32_000_000, 1, None),
+    (54_000_000, 32_000_000, 1, None),
+    (99_999_999, 128_000_000, 1, None),
+    (100_000_000, 64_000_001, 2, None),
+    (100_000_000, 128_000_000, 2, None),
+    (100_000_000, 128_000_001, 4, None),
+    (200_000_000, 64_000_000, 1, None),
+    (200_000_001, 16_777_216, 1, None),
+    (200_000_001, 16_777_217, 2, None),
+    (299_999_999, 32_000_000, 2, None),
+    (300_000_000, 32_000_000, 4, None),
 ])
-def test_slot_policy(p, d, expected):
-    assert gpu_allocation(p, d, 3) == expected
-    if p <= 8_500_000:
-        assert gpu_allocation(p, d, 1) == (1, 1)
+def test_slot_policy(p, d, gpus, slot_limit):
+    for slots in (1, 3, 4):
+        expected = slots if slot_limit is None else min(slots, slot_limit)
+        assert gpu_allocation(p, d, slots) == (gpus, expected)
 
 
 def test_pilot_stages_and_schedules_in_an_overridden_scratch_root(tmp_path, monkeypatch):

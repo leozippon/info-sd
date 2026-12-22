@@ -344,6 +344,7 @@ def test_dynamic_compile_across_batch_shapes(arch, rung):
                 assert torch.isfinite(loss)
                 assert len(hidden) == len(model.layers) + 1
                 for state in hidden:
+                    assert state.dtype == torch.bfloat16
                     state.retain_grad()
                     assert state[~batch.valid_mask].count_nonzero() == 0
                 loss.backward()

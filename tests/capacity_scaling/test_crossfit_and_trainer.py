@@ -165,6 +165,31 @@ def test_regime_stop_waits_for_ignition():
     assert trainer._regime_stop(_plateau(early, h=3.80, f=3.916, train=3.91), total)
 
 
+def test_regime_stop_projects_slow_drift_only_late_in_long_runs():
+    def drifting(steps, h_change=0.004, train_change=0.01):
+        points = []
+        for i, step in enumerate(steps):
+            point = _point(step, 3.2 - i * h_change)
+            for row in point["folds"]:
+                row["L_T_test"] = 3.0 - i * train_change
+            points.append(point)
+        return points
+
+    # The same drift projects to 0.008 bits/res at 90% and 0.004 bits/res at 95%.
+    late = (32_000, 34_000, 36_000, 38_000)
+    assert not trainer._regime_stop(drifting((30_000, 32_000, 34_000, 36_000)), 40_000)
+    assert trainer._regime_stop(drifting(late), 40_000)
+    assert not trainer._regime_stop(drifting(late, train_change=0.025), 40_000)
+    assert not trainer._regime_stop(drifting((20_800, 22_100, 23_400, 24_700)), 26_000)
+    assert not trainer._regime_stop(drifting((26_000, 28_000, 30_000, 32_000), 0.001, 0.004), 40_000)
+
+    # A newly emerging gain needs a full window, even after the ignition budget.
+    points = drifting(late)
+    for row in points[-3]["folds"]:
+        row["L_F_pool_cal"] = row["L_T_test"]
+    assert not trainer._regime_stop(points, 40_000)
+
+
 def test_rescore_receipt_trajectories(tmp_path, capsys):
     root, output = tmp_path / "receipts", tmp_path / "copies"
     relative = "dense_transformer/ar/p0056k.json"

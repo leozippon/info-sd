@@ -302,12 +302,19 @@ def _regime_stop(trajectory, total):
         return False
     step = trajectory[-1]["step"]
     rebound = (pool > best_pool + 0.02) & ((means("delta_cal_H_pool") > 0.08) | (pool - train > 0.25))
-    plateau = step >= 0.50 * total and np.ptp(pool) < 0.003 and np.ptp(train) < 0.005
+    pool_span, train_span = np.ptp(pool), np.ptp(train)
+    plateau = step >= 0.50 * total and pool_span < 0.003 and train_span < 0.005
     # A model level with its unseen-family loss has learned the global structure only. Cluster
     # structure can ignite late, so that plateau has to outlast the ignition budget.
-    zero_gain = unseen[-1] - pool[-1] < ZERO_CLUSTER_GAIN and unseen[-1] - train[-1] < ZERO_CLUSTER_GAIN
-    if zero_gain and step < max(MIN_IGNITION_STEPS, int(0.85 * total)):
+    zero_gain = (unseen - pool < ZERO_CLUSTER_GAIN) & (unseen - train < ZERO_CLUSTER_GAIN)
+    ignition_budget = max(MIN_IGNITION_STEPS, int(0.85 * total))
+    if zero_gain[-1] and step < ignition_budget:
         plateau = False
+    # On long runs with sustained gain, project both recent loss ranges over the remaining steps.
+    # A slow drift can still matter early in the schedule or while the model is igniting.
+    if step >= max(25_000, ignition_budget) and not zero_gain.any():
+        remaining_windows = (total - step) / (step - trajectory[-3]["step"])
+        plateau = plateau or (pool_span * remaining_windows < 0.005 and train_span * remaining_windows < 0.020)
     return bool(rebound[-2:].all() or plateau)
 
 

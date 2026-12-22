@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from contextlib import suppress
 import fcntl
 from itertools import islice
@@ -27,6 +28,10 @@ from src.infosd.capacity_scaling.trainer import valid_receipt
 STALE_LEASE_SEC = 900.0
 WORKER_GRACE_SEC = 10.0
 _LEASE_IO = threading.Lock()
+
+
+class CircuitBreakerError(RuntimeError):
+    """Local worker failures exceeded the queue's safety limits."""
 
 
 def _unlink_owned(fd, path, stale=None):
@@ -257,6 +262,10 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
     running = {}
     launched = []
     failures = {}
+    # Count finished local launches, including retries. Peers can also populate complete.
+    total_failures = total_completions = 0
+    recent_outcomes = deque(maxlen=20)
+    last_failed_path = None
     unreleased = set()
     complete = set()
     ctx = mp.get_context("spawn")
@@ -298,6 +307,7 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
         replace_tasks(list(tasks))
 
     def finish(key):
+        nonlocal total_failures, total_completions, last_failed_path
         process, claims, lease, path = running.pop(key)
         try:
             if lease.error is not None:
@@ -305,13 +315,30 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
                 _stop_workers([process])
             else:
                 process.join()
-            if lease.error is not None or process.exitcode != 0 or not valid_receipt(path):
+            failed = lease.error is not None or process.exitcode != 0 or not valid_receipt(path)
+            recent_outcomes.append(failed)
+            if failed:
+                total_failures += 1
+                last_failed_path = path
                 failures[path] = failures.get(path, 0) + 1
                 print(f"Task failed ({failures[path]}x, exitcode={process.exitcode}): {path}",
                       file=sys.stderr, flush=True)
             else:
+                total_completions += 1
                 complete.add(path)
                 failures.pop(path, None)
+
+            window_failures = sum(recent_outcomes)
+            if total_completions == 0 and total_failures >= 10:
+                reason = "10 consecutive failures before the first completion"
+            elif len(recent_outcomes) == recent_outcomes.maxlen and window_failures / len(recent_outcomes) > 0.80:
+                reason = f"{window_failures} failures in the last {len(recent_outcomes)} finished launches (>80%)"
+            else:
+                return
+            message = (f"CRITICAL: Queue circuit breaker tripped: {reason}. "
+                       f"Failures={total_failures}, completions={total_completions}, last failed task={last_failed_path}")
+            print(message, file=sys.stderr, flush=True)
+            raise CircuitBreakerError(message)
         finally:
             for gpu, slots in claims.items():
                 free[gpu].update(slots)
@@ -458,6 +485,8 @@ def main():
             min_free_gpu_mib=args.min_free_gpu_mib,
             manifest_path=args.manifest,
         )
+    except CircuitBreakerError:
+        raise SystemExit(2) from None
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from None
     if stopped.is_set():

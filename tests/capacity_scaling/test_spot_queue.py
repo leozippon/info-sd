@@ -5,6 +5,7 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import signal
+import sys
 import threading
 import time
 
@@ -153,3 +154,64 @@ def test_stop_clears_group_even_if_leader_exits_on_term(monkeypatch):
             leader.kill()
         leader.join()
         reader.close()
+
+
+@pytest.fixture
+def workers(monkeypatch):
+    # Spawn lightweight CPU targets so each retry exercises real process and lease cleanup.
+    ctx = mp.get_context("spawn")
+    spawn = ctx.Process
+    processes = []
+
+    def launch(*, target, args):
+        task, _, _ = args
+        if task["outcome"] == "running":
+            process = spawn(target=time.sleep, args=(60,))
+        elif task["outcome"] == "success":
+            process = spawn(target=write_json_with_sha256, args=(task["output_path"], {"complete": True}))
+        else:
+            process = spawn(target=sys.exit, args=(7,))
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(ctx, "Process", launch)
+    monkeypatch.setattr(queue, "physical_devices", lambda devices: devices)
+    return processes
+
+
+def test_initial_failures_stop_sibling_and_exit_two(tmp_path, monkeypatch, workers, capsys):
+    manifest = tmp_path / "manifest.json"
+    tasks = [dict(output_path=str(tmp_path / "sibling.json"), outcome="running")]
+    tasks += [dict(output_path=str(tmp_path / f"fail{i}.json"), outcome="failure") for i in range(6)]
+    write_json_with_sha256(manifest, {"tasks": tasks})
+    monkeypatch.setattr(queue.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(sys, "argv", [
+        "run_spot_queue.py", "--manifest", str(manifest), "--gpus", "left", "right", "--min-free-gpu-mib", "0",
+    ])
+    with pytest.raises(SystemExit) as exc:
+        queue.main()
+    assert exc.value.code == 2
+    assert len(workers) == 11 and workers[0].exitcode == -signal.SIGTERM
+    assert not list(tmp_path.glob("*.lease"))
+    errors = capsys.readouterr().err
+    assert errors.count("Task failed") == 10 and "CRITICAL" in errors
+    assert "10 consecutive failures" in errors and "Failures=10, completions=0" in errors
+    assert errors.rstrip().endswith(tasks[5]["output_path"])
+
+
+@pytest.mark.parametrize("launches", [20, 21])
+def test_rolling_failure_limit(tmp_path, workers, capsys, launches):
+    # Four completions and eight failed tasks with one retry each reach exactly 80%.
+    # The next failed launch displaces the first completion from the window.
+    tasks = [dict(output_path=str(tmp_path / f"ok{i}.json"), outcome="success") for i in range(4)]
+    tasks += [dict(output_path=str(tmp_path / f"fail{i}.json"), outcome="failure") for i in range(9)]
+    with pytest.raises(RuntimeError) as exc:
+        queue.run_queue(tasks, ["cpu"], max_tasks=launches)
+    assert len(workers) == launches and not list(tmp_path.glob("*.lease"))
+    errors = capsys.readouterr().err
+    if launches == 20:
+        assert "8 failed tasks" in str(exc.value) and "CRITICAL" not in errors
+    else:
+        assert isinstance(exc.value, queue.CircuitBreakerError)
+        assert "CRITICAL" in errors and "17 failures in the last 20 finished launches" in errors
+        assert "Failures=17, completions=4" in errors and errors.rstrip().endswith(tasks[-1]["output_path"])

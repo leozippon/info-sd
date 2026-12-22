@@ -6,7 +6,7 @@ from collections import defaultdict
 import json
 from pathlib import Path
 
-from .trainer import valid_receipt
+from .trainer import MIN_COMPILE_PARAMETERS, valid_receipt
 from ..synthetic_pool.hamiltonian import HamiltonianConfig
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -194,10 +194,10 @@ def gpu_allocation(p, d, slots_per_gpu):
         raise ValueError("Expected at least one slot per GPU")
     if d > 16_777_216 and (p > 200_000_000 or (p >= 100_000_000 and d > 64_000_000)):
         return (4 if p >= 300_000_000 or d > 128_000_000 else 2), slots_per_gpu
-    if p <= 8_500_000 and d > 25_000_000:
-        return 1, min(slots_per_gpu, 2)
+    if (p >= 25_000_000
+            or (p > 8_500_000 and d > 32_000_000)
+            or (p >= MIN_COMPILE_PARAMETERS and d > 64_000_000)):
+        return 1, slots_per_gpu
     if p <= 8_000_000 and d <= 25_000_000:
         return 1, 1
-    if 8_000_000 < p <= 55_000_000 and d <= 32_000_000:
-        return 1, min(slots_per_gpu, 2 if p <= 25_000_000 else 3)
-    return 1, slots_per_gpu
+    return 1, min(slots_per_gpu, 2)

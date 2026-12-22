@@ -213,6 +213,18 @@ class SwiGLU(nn.Module):
         return self.w_down(F.silu(gate) * up)
 
 
+def _grouped_swiglu(picked, w_gate_up, w_down, ends):
+    up = w_gate_up.to(picked.dtype).transpose(1, 2)
+    down = w_down.to(picked.dtype).transpose(1, 2)
+    gate, val = torch._grouped_mm(picked, up, offs=ends).chunk(2, dim=-1)
+    return torch._grouped_mm(F.silu(gate) * val, down, offs=ends)
+
+
+# PyTorch 2.9's grouped GEMM meta kernel only accepts BF16. Keep the native
+# FP16 and FP32 kernels without changing precision or reading offsets on the host.
+_eager_grouped_swiglu = torch.compiler.disable(_grouped_swiglu)
+
+
 def _dispatch_experts(tokens, expert, weights, w_gate_up, w_down):
     if tokens.numel() == 0:
         return torch.zeros_like(tokens)
@@ -229,8 +241,8 @@ def _dispatch_experts(tokens, expert, weights, w_gate_up, w_down):
     picked = tokens.index_select(0, order // top_k)
     dtype = picked.dtype
     if hasattr(torch, "_grouped_mm") and dtype in (torch.float16, torch.bfloat16, torch.float32):
-        gate, val = torch._grouped_mm(picked, w_gate_up.to(dtype).transpose(1, 2), offs=ends).chunk(2, dim=-1)
-        sorted_out = torch._grouped_mm(F.silu(gate) * val, w_down.to(dtype).transpose(1, 2), offs=ends)
+        grouped = _grouped_swiglu if dtype == torch.bfloat16 else _eager_grouped_swiglu
+        sorted_out = grouped(picked, w_gate_up, w_down, ends)
     else:
         # Double precision and builds without grouped GEMM still accept the padded API.
         chunks = picked.split(ends.diff(prepend=ends.new_zeros(1)).tolist())
@@ -300,10 +312,9 @@ def _flash_varlen(q, k, v, packed, causal):
     )[0]
 
 
-def _pad_tokens(x, valid):
-    out = x.new_zeros(*valid.shape, *x.shape[1:])
-    out[valid] = x
-    return out
+def _pad_tokens(x, valid, indices):
+    out = x.new_zeros(valid.numel(), *x.shape[1:])
+    return out.index_copy_(0, indices, x).view(*valid.shape, *x.shape[1:])
 
 
 class Attention(nn.Module):
@@ -317,7 +328,7 @@ class Attention(nn.Module):
         self.out_proj = nn.Linear(d, d, bias=False)
         self.causal = cfg.objective == "ar"
 
-    def forward(self, x, valid, rope, has_pad, attention_bias, packed):
+    def forward(self, x, valid, rope, has_pad, attention_bias, packed, padded_indices):
         q, k, v = self.qkv(x).view(*x.shape[:-1], 3, -1, self.h).unbind(-3)
         cos, sin = rope
 
@@ -330,7 +341,7 @@ class Attention(nn.Module):
             y = _flash_varlen(q, k, v, packed, self.causal)
         else:
             if packed is not None:
-                q, k, v = (_pad_tokens(t, valid) for t in (q, k, v))
+                q, k, v = (_pad_tokens(t, valid, padded_indices) for t in (q, k, v))
             elif has_pad:
                 mask = valid[..., None, None]
                 q, k, v = q * mask, k * mask, v * mask
@@ -344,7 +355,7 @@ class Attention(nn.Module):
                     attn_mask=attention_bias, is_causal=self.causal,
                 ).transpose(1, 2)
             if packed is not None:
-                y = y[valid]
+                y = y.flatten(0, 1).index_select(0, padded_indices)
             elif has_pad:
                 y = y * mask
         return self.out_proj(y.reshape_as(x))
@@ -360,15 +371,15 @@ class GatedConv(nn.Module):
         self.conv = nn.Conv1d(d, d, 7, groups=d, dilation=dilation, bias=True)
         self.out_proj = nn.Linear(d, d, bias=False)
 
-    def forward(self, x, valid_mask, rope, has_pad, attention_bias, packed):
+    def forward(self, x, valid_mask, rope, has_pad, attention_bias, packed, padded_indices):
         if packed is not None:
-            x = _pad_tokens(x, valid_mask)
+            x = _pad_tokens(x, valid_mask, padded_indices)
         mask = valid_mask.unsqueeze(-1)
         u, v = self.in_proj(x * mask).chunk(2, -1)
         padded = F.pad((u * mask).transpose(1, 2), self.padding)
         conv_u = self.conv(padded).transpose(1, 2) * mask
         out = self.out_proj(conv_u * F.silu(v))
-        return out[valid_mask] if packed is not None else out
+        return out.flatten(0, 1).index_select(0, padded_indices) if packed is not None else out
 
 
 class Block(nn.Module):
@@ -390,8 +401,8 @@ class Block(nn.Module):
         padded = x.new_zeros((size, x.size(-1))).index_copy_(0, indices, x)
         return F.dropout(padded, self.dropout).index_select(0, indices)
 
-    def forward(self, x, valid_mask, rope, has_pad, attention_bias, packed, dropout_padding):
-        mixed = self.mixer(self.mix_norm(x), valid_mask, rope, has_pad, attention_bias, packed)
+    def forward(self, x, valid_mask, rope, has_pad, attention_bias, packed, padded_indices, dropout_padding):
+        mixed = self.mixer(self.mix_norm(x), valid_mask, rope, has_pad, attention_bias, packed, padded_indices)
         x = x + self._dropout(mixed, dropout_padding)
         if packed is None:
             x = x * valid_mask.unsqueeze(-1)
@@ -462,7 +473,11 @@ class Backbone(nn.Module):
         dtype = x.dtype
         if dtype != torch.float64 and torch.is_autocast_enabled(x.device.type):
             dtype = torch.get_autocast_dtype(x.device.type)
-        dropout_padding = None
+        # Embeddings stay FP32 under autocast. Inductor can fuse the residual
+        # with a linear projection into addmm, whose inputs must match.
+        if x.dtype != dtype:
+            x = x.to(dtype)
+        padded_indices = dropout_padding = None
         if packed is None:
             x = x * valid_mask.unsqueeze(-1)
             length = x.size(1)
@@ -478,9 +493,11 @@ class Backbone(nn.Module):
                     linear = torch.arange(input_ids.numel(), dtype=torch.int32, device=x.device)
                     rows = torch.searchsorted(packed.cu_seqlens[1:], linear, right=True)
                     dropout_padding = batch * width, rows * width + packed.positions
-            # Only re-pad the mixer for explicit packed calls on fallback devices.
+            # Keep the token count explicit so packing and its backward pass compile without
+            # data-dependent shapes. Reuse the same map for every mixer.
             if cfg.arch == "gated_conv" or not x.is_cuda or dtype not in (torch.float16, torch.bfloat16):
                 valid_mask = torch.arange(width, device=x.device) < packed.cu_seqlens.diff()[:, None]
+                padded_indices = torch.nonzero_static(valid_mask.flatten(), size=input_ids.numel()).flatten()
             has_pad = valid_mask is not None
         rope = attention_bias = None
         if cfg.arch != "gated_conv":
@@ -493,7 +510,7 @@ class Backbone(nn.Module):
                 attention_bias = (~valid_mask[:, None, None, :]).to(dtype) * -1e4
         penalty = 0.0
         for layer in self.layers:
-            x, aux = layer(x, valid_mask, rope, has_pad, attention_bias, packed, dropout_padding)
+            x, aux = layer(x, valid_mask, rope, has_pad, attention_bias, packed, padded_indices, dropout_padding)
             penalty = penalty + aux
         if loss_mask is not None:
             loss_indices = torch.arange(input_ids.numel(), device=x.device)[loss_mask.flatten()]

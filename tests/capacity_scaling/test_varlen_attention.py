@@ -1,6 +1,7 @@
 """Packed batches retain residue order, sequence isolation and the padded training objective."""
 
 from contextlib import nullcontext
+import gc
 
 import numpy as np
 import pytest
@@ -8,7 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from src.infosd.capacity_scaling.backbones import ARCH_NAMES, _flash_varlen, build_backbone
+from src.infosd.capacity_scaling.backbones import ARCH_NAMES, SparseMoE, _flash_varlen, build_backbone
 from src.infosd.capacity_scaling.data import (
     DISJOINT_PASSES,
     BatchPlan,
@@ -17,6 +18,7 @@ from src.infosd.capacity_scaling.data import (
     merge_batches,
 )
 from src.infosd.capacity_scaling.evaluator import cache_split_logits
+from src.infosd.core.optimizers import build_infosd_optimizer
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for FlashAttention")
 LENGTHS = (53, 7, 85, 34)
@@ -200,6 +202,64 @@ def test_compiled_varlen_training_across_shapes(arch):
         assert 1 <= graphs <= 2
     finally:
         torch._dynamo.reset()
+
+
+@pytest.fixture
+def compiled_cuda_case():
+    torch._dynamo.reset()
+    yield
+    torch._dynamo.reset()
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+@cuda
+@pytest.mark.usefixtures("compiled_cuda_case")
+@pytest.mark.parametrize("rung", ["p03p85m", "p54p6m"])
+@pytest.mark.parametrize("arch", ARCH_NAMES)
+@pytest.mark.parametrize("packed", [True, False], ids=["packed", "padded"])
+def test_compiled_bf16_training_and_milestone(arch, rung, packed):
+    torch.manual_seed(42)
+    model = build_backbone(arch, rung, use_input_3di=rung == "p03p85m").cuda()
+    optimizer = build_infosd_optimizer(
+        model, device=torch.device("cuda"), optimizer_name="muon", d_model=model.config.d_model,
+    )
+    network = torch.compile(model, dynamic=True)
+    initial = model.lm_head.weight.detach().clone()
+    for sizes in (LENGTHS, (58, 70, 92, 47, 38)):
+        split, plan = _split("cuda", sizes)
+        batch = make_batch(split, plan, "mlm_15", packed=packed)
+        optimizer.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss = network(batch.input_ids, targets=batch.targets, **batch.model_args())
+        assert torch.isfinite(loss)
+        loss.backward()
+        optimizer.step()
+    assert not torch.equal(initial, model.lm_head.weight)
+
+    network.eval()
+    batch = make_batch(split, plan, "mlm_15", mask_pass=0, packed=packed)
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        logits = network(batch.input_ids, **batch.model_args())
+    assert logits.shape == (len(batch.loss_indices), 20)
+    assert logits.dtype == torch.bfloat16
+    assert torch.isfinite(logits).all()
+
+
+@cuda
+@pytest.mark.usefixtures("compiled_cuda_case")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_compiled_sparse_expert_precision(dtype):
+    moe = SparseMoE(64, 192).cuda()
+    network = torch.compile(moe, dynamic=True)
+    tokens = torch.randn(79, 64, device="cuda", dtype=dtype, requires_grad=True)
+    valid = torch.ones(79, device="cuda", dtype=torch.bool)
+    with torch.autocast("cuda", dtype=dtype, enabled=dtype == torch.float16):
+        output, penalty = network(tokens, valid)
+    assert output.dtype == dtype
+    (output.float().square().mean() + penalty).backward()
+    assert torch.isfinite(tokens.grad).all()
+    assert all(torch.isfinite(p.grad).all() for p in moe.parameters())
 
 
 @cuda
