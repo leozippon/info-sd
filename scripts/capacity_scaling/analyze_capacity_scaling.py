@@ -38,6 +38,7 @@ from src.infosd.capacity_scaling.scaling_law import (
     shared_width,
 )
 from src.infosd.capacity_scaling.study import (
+    DENOVO_SHOWDOWN,
     INDEX,
     MIN_CALIBRATION_TOKENS,
     SINGLETON_CONTROL,
@@ -281,6 +282,54 @@ def surface_tables(fits, demand):
     return surfaces, predictions
 
 
+def length_diagnostics(rows):
+    """Pool evaluated token and sequence counts once per split and seed, and pair losses within receipts."""
+    panels = {"F_len_matched": ("matched", ("H", "F")), "F_pairwise_isolated": ("isolated", ("F",))}
+    counts = defaultdict(dict)
+    gaps = defaultdict(list)
+    for row in rows:
+        audit = row.get("audit", {})
+        seed = (row.get("dataset"), row.get("seed_idx", row.get("seed", 0)))
+        for label, split in audit.items():
+            if label == "train":
+                tier = "T"
+            else:
+                tier = label.removeprefix("holdout_").split("_set")[0]
+                if tier not in ("H", "F") and tier not in panels:
+                    continue
+            sample = split.get("evaluated", split.get("post_filter", split))
+            if sample.get("sequences"):
+                counts[tier][seed, label] = (sample["tokens"], sample["sequences"])
+        if row.get("calibration_status", "ok") != "ok":
+            continue
+        for panel, (_, tiers) in panels.items():
+            paired = row.get("extra_holdout_F", {}).get(panel, {})
+            loss = paired.get("L_F_cal")
+            if loss is None or paired.get("calibration_status", "ok") != "ok":
+                continue
+            for tier in tiers:
+                reference = row.get(f"L_{tier}_cal")
+                if reference is not None:
+                    gaps[panel, tier].append(loss - reference)
+
+    def average(tier):
+        samples = counts[tier].values()
+        if samples:
+            return sum(t for t, _ in samples) / sum(n for _, n in samples)
+        return None
+
+    result = dict(mean_len_T=average("T"), mean_len_H=average("H"), mean_len_F=average("F"))
+    for tier in ("T", "H"):
+        base = result[f"mean_len_{tier}"]
+        result[f"len_ratio_F_over_{tier}"] = result["mean_len_F"] / base if base and result["mean_len_F"] else None
+    for panel, (name, tiers) in panels.items():
+        result[f"mean_len_F_{name}"] = average(panel)
+        for tier in tiers:
+            values = gaps[panel, tier]
+            result[f"delta_L_F_{name}_minus_{tier}"] = mean(values) if values else None
+    return result
+
+
 def ladder_metadata(rows, cell, config):
     base_seed = config["seed"]
     seq_len = synthetic_pool_config(config, cell["alpha"]).seq_len if "alpha" in cell else None
@@ -307,11 +356,10 @@ def ladder_metadata(rows, cell, config):
                 D_by_seed={i: seeds[i][1] for i in indices})
 
 
-def study_fits(items, config, *, clustered_hill=None, global_scale_prior=None):
+def study_fits(items, config, *, clustered_hill=None):
     calibration = [r for r in items if is_calibration_cell(r) and r["rungs"]]
     blind = [r for r in items if r["role"] == "blind" and r["rungs"]]
-    continuous = compare_capacity_surfaces(calibration, blind, clustered_hill=clustered_hill,
-                                           global_scale_prior=global_scale_prior)
+    continuous = compare_capacity_surfaces(calibration, blind, clustered_hill=clustered_hill)
     surface = continuous["clustered_hill"]
     collapse = surface.get("collapse", {})
     collapse_status = collapse.get("status", surface.get("status"))
@@ -403,11 +451,18 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
     unstageable = staged_cells(config).get(UNSTAGEABLE, {})
     specs = {c["name"]: c for c in study_cells(config) if c["name"] not in unstageable}
     ladders = defaultdict(list)
+    references = defaultdict(list)
+    ar = config.get("singleton_ar_reference", {})
     for row in receipts:
-        if ((row["arch"], row["objective"]) == (config["arch"], config["objective"])
-                and row["dataset"] in specs):
+        if row["dataset"] not in specs or row["arch"] != config["arch"]:
+            continue
+        cell = specs[row["dataset"]]
+        if (row["objective"] == ar.get("objective") and cell["role"] == SINGLETON_CONTROL
+                and cell["M"] in ar["widths"]):
+            references[row["dataset"]].append(row)
+        if row["objective"] == config["objective"]:
             ladders[row["dataset"]].append(row)
-    if not ladders:
+    if not (ladders or references):
         raise ValueError("No receipts for the selected study")
     items = {}
     for name, rows in sorted(ladders.items()):
@@ -415,30 +470,19 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
         metadata = ladder_metadata(rows, cell, config)
         items[name] = dict(dataset=name, arch=config["arch"], objective=config["objective"],
                            **{k: v for k, v in cell.items() if k != "name"}, **metadata,
+                           length_diagnostics=length_diagnostics(rows),
                            rungs=aggregate_multiseed_rungs(rows, loss_key=ladder_loss_key(cell)))
 
     synthetic = [r for r in items.values() if "alpha" in r]
     cell_truth = average_truth(truth or {}, synthetic)
-    # Fit the independent F controls before estimating any H widths. Grid singletons
-    # need their own F seed offsets and paired folds from the unaggregated receipts.
-    singletons = []
-    for item in items.values():
-        if item.get("n") != 1:
-            continue
-        if item["role"] == SINGLETON_CONTROL:
-            item.update(estimate_saturation_scale(item["rungs"], loss_key="L_F_cal",
-                                                  bootstrap_draws=bootstrap_draws, min_rungs=min_rungs))
-            singletons.append(dict(item, global_fit=item))
-        else:
-            singletons.append(dict(item, rungs=ladders[item["dataset"]]))
-    track = analyze_singleton_global_track(singletons, bootstrap_draws=bootstrap_draws, min_rungs=min_rungs)
-    global_scale_prior = None
-    if config["benchmark"] == "mmseqs_natural":
-        # The grid ends at M=2048, on the lower acquisition shelf. The asymptote
-        # describes much larger pools and would exceed shallow calibration knees.
-        plateau = track["plateau_fits"]["large_M"]
-        if plateau["status"] == "ok":
-            global_scale_prior = plateau.get("P_0", plateau["P_star_global_inf"])
+    # Keep the original H ladders for the clustered cohort. F selection needs
+    # each seed's complementary pools before aggregation, even for grid cells.
+    singletons = [dict(item, rungs=ladders[name]) for name, item in items.items() if item.get("n") == 1]
+    control_fits = {}
+    track = analyze_singleton_global_track(singletons, bootstrap_draws=bootstrap_draws, min_rungs=min_rungs,
+                                            control_fits=control_fits)
+    for name, fit in control_fits.items():
+        items[name].update(fit)
 
     def fit_cohort(cohort):
         surface_cohort = [r for r in cohort if r["role"] != SINGLETON_CONTROL]
@@ -446,7 +490,7 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
             preliminary = estimate_saturation_scale(item["rungs"], bootstrap_draws=0, min_rungs=min_rungs)
             item["status"] = preliminary["status"]
         surface = fit_continuous_capacity_surface([r for r in surface_cohort if is_calibration_cell(r)],
-                                                  global_scale_prior=global_scale_prior)
+                                                  global_scale_prior=None)
         width = shared_width(surface)
         for item in surface_cohort:
             fit = estimate_saturation_scale(item["rungs"], fixed_width=width, bootstrap_draws=bootstrap_draws,
@@ -456,7 +500,7 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
             item["rungs"] = [{k: r[k] for k in ("rung", "P_total", "L_H_cal", "L_F_cal", "L_T", "SE_3", "SEM",
                                                 "L_F_cal_se", "SE_3_F", "SEM_F",
                                                 "n_seeds", "seeds") if k in r} for r in item["rungs"]]
-        return study_fits(surface_cohort, config, clustered_hill=surface, global_scale_prior=global_scale_prior)
+        return study_fits(surface_cohort, config, clustered_hill=surface)
 
     alpha_values = config.get("alphas", [])
     if alpha_values:
@@ -472,6 +516,7 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
         effective_depth_model=EFFECTIVE_DEPTH_MODEL,
         benchmark=config["benchmark"], min_calibration_tokens=MIN_CALIBRATION_TOKENS,
         surface_fits=surfaces, blind_predictions=predictions,
+        length_diagnostics=length_diagnostics(row for rows in ladders.values() for row in rows),
         demand_surface=demand, saturation=list(items.values()), fits=fits,
         missing_ladders=sorted(specs.keys() - ladders.keys()), n_receipts=sum(map(len, ladders.values())),
         unstageable_cells=unstageable,
@@ -481,6 +526,16 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
     )
     if singletons or SINGLETON_CONTROL in config:
         summary["singleton_global_track"] = track
+    if references:
+        ref_items = [dict(specs[name], dataset=name, rungs=rows, **ladder_metadata(rows, specs[name], config))
+                     for name, rows in references.items()]
+        reference = analyze_singleton_global_track(ref_items, bootstrap_draws=bootstrap_draws, min_rungs=min_rungs)
+        for cell in reference["cells"]:
+            cell["length_diagnostics"] = length_diagnostics(references[cell["dataset"]])
+        summary["singleton_ar_reference"] = dict(
+            reference, objective=ar["objective"], n_receipts=sum(map(len, references.values())),
+            length_diagnostics=length_diagnostics(row for rows in references.values() for row in rows),
+        )
     return summary
 
 
@@ -523,7 +578,11 @@ def _is_companion(doc):
     return (
         isinstance(doc, dict)
         and "config" not in doc
-        and any(keys <= doc.keys() for keys in ({"wave", "tasks"}, {"saturation", "fits"}, {"table", "rows"}))
+        and any(keys <= doc.keys() for keys in (
+            {"wave", "tasks"}, {"saturation", "fits"}, {"table", "rows"},
+            {"gate_passed", "objectives"}, {"tracks", "mean_lengths"},
+            {"sidecar_path", "by_stratum"}, {"pairs", "use_calibrated"}, {"records", "summary", "coverage"},
+        ))
     )
 
 
@@ -531,7 +590,8 @@ def receipt_paths(root):
     """List the visible JSON files considered by a receipt directory scan."""
     return sorted(
         path for path in root.rglob("*.json")
-        if path.name != INDEX and not any(part.startswith(".") for part in path.relative_to(root).parts)
+        if path.name != INDEX
+        and not any(part.startswith(".") or part == DENOVO_SHOWDOWN for part in path.relative_to(root).parts)
     )
 
 

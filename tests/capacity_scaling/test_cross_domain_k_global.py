@@ -1,6 +1,7 @@
 """Raw-symbol singleton pilot. No corpus downloads or accelerator required."""
 
 from dataclasses import replace
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -8,8 +9,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from test_global_calibration import write_gate_ladders
 
 from scripts.capacity_scaling.analyze_cross_domain_k_global import analyze
+from scripts.capacity_scaling.analyze_global_calibration_gate import analyze as analyze_gate
 from scripts.capacity_scaling.build_scaling_manifest import (
     build_joint_manifest, build_manifest, estimate_manifest_gpu_hours,
 )
@@ -28,12 +31,14 @@ from src.infosd.capacity_scaling.cross_domain_k_global import (
 )
 from src.infosd.capacity_scaling.data import BatchPlan, load_archive, load_dataset_bundle, make_batch
 from src.infosd.capacity_scaling.evaluator import cache_split_logits, select_cross_fitted_trajectory_optimum
+from src.infosd.capacity_scaling.global_calibration import validate_calibration_gate_verdict
 from src.infosd.capacity_scaling.scaling_law import saturation_curve, singleton_acquisition
 from src.infosd.capacity_scaling.study import (
-    CONFIGS, CROSS_DOMAIN, CROSS_DOMAIN_CONFIG, INDEX, P0_STUDIES, load_config, study_cells, synthetic_pool_config,
+    CONFIGS, CROSS_DOMAIN, CROSS_DOMAIN_CONFIG, GLOBAL_CALIBRATION, GLOBAL_CALIBRATION_CONFIG, INDEX, P0_STUDIES,
+    load_config, study_cells, synthetic_pool_config,
 )
 from src.infosd.capacity_scaling.trainer import _empirical_entropy, run_capacity_scaling, valid_receipt
-from src.infosd.core.io import write_json_with_sha256
+from src.infosd.core.io import sha256_file, write_json_with_sha256
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -241,7 +246,43 @@ def test_thresholds_and_shared_hill():
     assert report["cells"][0]["shared_width"]["tau_s"] == pytest.approx(0.5)
 
 
-def test_staging_to_english_receipt(tmp_path):
+@pytest.fixture(scope="module")
+def gate_verdict(tmp_path_factory):
+    root = tmp_path_factory.mktemp("calibration")
+    config = load_config(GLOBAL_CALIBRATION_CONFIG)
+    for objective in config["objectives"]:
+        write_gate_ladders(root, config, objective)
+    report = analyze_gate(config, receipts=root)
+    digests = sorted(sha256_file(p) for p in root.rglob("*.json"))
+    assert report["n_receipts"] == len(digests) > 0
+    assert report["receipts_sha256"] == hashlib.sha256("".join(digests).encode()).hexdigest()
+    validate_calibration_gate_verdict(report, config)
+    return report
+
+
+def test_standalone_gate_rejects_unbound_or_incomplete_verdicts(tmp_path, gate_verdict):
+    config = load_config(CROSS_DOMAIN_CONFIG)
+    path = tmp_path / GLOBAL_CALIBRATION / "summary.json"
+    with pytest.raises(ValueError, match="Missing or invalid"):
+        build_manifest(config, receipts=tmp_path, inventory={})
+    track, *others = gate_verdict["tracks"]
+    bad = [
+        dict(benchmark=GLOBAL_CALIBRATION, gate_passed=True),
+        dict(gate_verdict, config_sha256="0" * 64), dict(gate_verdict, n_receipts=0),
+        dict(gate_verdict, receipts_sha256="z" * 64), dict(gate_verdict, required_tracks=[]),
+        dict(gate_verdict, tracks=others), dict(gate_verdict, tracks=[dict(track, passed=False), *others]),
+        dict(gate_verdict, tracks=[dict(track, checks=dict(complete=False)), *others]),
+    ]
+    for verdict in bad:
+        write_json_with_sha256(path, verdict)
+        with pytest.raises(ValueError, match="calibration"):
+            build_manifest(config, receipts=tmp_path, inventory={})
+    write_json_with_sha256(path, gate_verdict)
+    assert build_manifest(config, receipts=tmp_path, inventory={})["tasks"] == []
+
+
+def test_staging_to_english_receipt(tmp_path, gate_verdict):
+    write_json_with_sha256(tmp_path / GLOBAL_CALIBRATION / "summary.json", gate_verdict)
     config = load_config(CROSS_DOMAIN_CONFIG)
     config.update(data_root=str(tmp_path / "data"), output_root=str(tmp_path / "receipts"),
                   checkpoint_root=str(tmp_path / "checkpoint"), fold_size=3, schedule=dict(s_max=16, n_milestones=3))
@@ -293,7 +334,7 @@ def _inventory(config):
     return inventory
 
 
-def test_optional_trailing_inventory_and_heavy_order(tmp_path):
+def test_optional_trailing_inventory_and_heavy_order(tmp_path, gate_verdict):
     opts = dict(output_root=tmp_path, checkpoint_root=tmp_path, inventory_root=tmp_path)
     for name in P0_STUDIES:
         inventory = _inventory(load_config(CONFIGS / f"{name}_study.json"))
@@ -310,18 +351,32 @@ def test_optional_trailing_inventory_and_heavy_order(tmp_path):
     config = load_config(CROSS_DOMAIN_CONFIG)
     key = next(iter(_inventory(config)))
     write_json_with_sha256(index, {key: {"0": 16384}})
-    after = build_joint_manifest(**opts)["tasks"]
+    assert build_joint_manifest(**opts)["tasks"] == before
+    verdict = tmp_path / GLOBAL_CALIBRATION / "summary.json"
+    with pytest.raises(ValueError, match="Missing or invalid"):
+        build_joint_manifest(include_cross_domain=True, **opts)
+    write_json_with_sha256(verdict, dict(benchmark=GLOBAL_CALIBRATION, gate_passed=False))
+    with pytest.raises(ValueError, match="passing"):
+        build_joint_manifest(include_cross_domain=True, **opts)
+    write_json_with_sha256(verdict, dict(benchmark=GLOBAL_CALIBRATION, gate_passed=True))
+    with pytest.raises(ValueError, match="config_sha256"):
+        build_joint_manifest(include_cross_domain=True, **opts)
+    write_json_with_sha256(verdict, gate_verdict)
+    assert build_joint_manifest(**opts)["tasks"] == before
+    after = build_joint_manifest(include_cross_domain=True, **opts)["tasks"]
     assert after[:len(before)] == before
     assert len(after) == len(before) + 11
     assert {t["dataset"] for t in after[len(before):]} == {key}
 
 
-def test_full_grid_budget_and_cap(tmp_path):
+def test_full_grid_budget_and_cap(tmp_path, gate_verdict):
     opts = dict(output_root=tmp_path, checkpoint_root=tmp_path, inventory_root=tmp_path, stage="base")
     for name in (*P0_STUDIES, CROSS_DOMAIN):
         config = load_config(CONFIGS / f"{name}_study.json")
         write_json_with_sha256(tmp_path / name / INDEX, _inventory(config))
-    tasks = build_joint_manifest(**opts)["tasks"]
+    verdict = tmp_path / GLOBAL_CALIBRATION / "summary.json"
+    write_json_with_sha256(verdict, gate_verdict)
+    tasks = build_joint_manifest(include_cross_domain=True, **opts)["tasks"]
     main = [t for t in tasks if t["priority"] == 0]
     pilot = tasks[len(main):]
     assert {t["benchmark"] for t in main} == set(P0_STUDIES)
@@ -334,7 +389,7 @@ def test_full_grid_budget_and_cap(tmp_path):
           f"ratio {100 * pilot_hours / full_hours:.6f}%")
     assert 0 < pilot_hours < 0.02 * full_hours
     with pytest.raises(ValueError, match="first eleven"):
-        build_manifest(dict(config, rungs=LADDER_RUNGS), inventory={})
+        build_manifest(dict(config, rungs=LADDER_RUNGS), inventory={}, gate_verdict_path=verdict)
 
 
 @pytest.mark.parametrize("v", [4, 20, 256])
@@ -352,7 +407,8 @@ def test_raw_ar_codelength_and_causality(v):
     assert score["L_cal"] == score["L_raw"]
 
 
-def test_staged_control_pairs_and_invalid_prior(tmp_path):
+def test_staged_control_pairs_and_invalid_prior(tmp_path, gate_verdict):
+    write_json_with_sha256(tmp_path / GLOBAL_CALIBRATION / "summary.json", gate_verdict)
     config = load_config(CROSS_DOMAIN_CONFIG)
     config.update(data_root=str(tmp_path / "data"), output_root=str(tmp_path / "results"), fold_size=3)
     config["domains"]["rfam_rna"].update(M=[12], seq_len=24)

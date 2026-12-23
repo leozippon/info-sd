@@ -80,7 +80,26 @@
   },
   "singleton_control": {
     "widths": [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288],
-    "full_spine_widths": [131072, 524288]
+    "full_spine_widths": [131072, 524288],
+    "extended_widths": [65536, 131072, 262144, 524288],
+    "extended_max_rung": "p107m",
+    "selection_tier": "F"
+  },
+  "singleton_ar_reference": {
+    "objective": "ar",
+    "selection_tier": "F",
+    "widths": [16384, 65536, 131072, 262144, 524288],
+    "max_rung": "p54p6m",
+    "seed_indices": [0, 1, 2]
+  },
+  "denovo_showdown": {
+    "megascale_path": "/mnt/c20250608/liuzipeng/infosd_datasets/benchmarks/megascale_ddg.json.gz",
+    "proteingym_path": "/mnt/c20250608/liuzipeng/infosd_datasets/benchmarks/proteingym_substitutions.json.gz",
+    "singleton_widths": [131072, 524288],
+    "clustered_cells": ["blind_natural_32x", "blind_natural_128x"],
+    "clustered_objectives": ["ar", "mlm_15"],
+    "clustered_seed_indices": [0],
+    "clustered_rungs": ["p0056k", "p0163k", "p0646k", "p02p41m", "p06p83m", "p23p0m", "p54p6m", "p107m", "p184m", "p436m"]
   },
   "inputs": [
     "/mnt/c20250608/liuzipeng/data/prospective_inputs/exp3_megacorpus/struct3d_shards"

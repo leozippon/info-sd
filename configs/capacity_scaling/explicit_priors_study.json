@@ -1,0 +1,23 @@
+{
+  "benchmark": "explicit_priors",
+  "arch": "dense_transformer",
+  "objective": "ar",
+  "selection_tier": "F",
+  "max_rung": "p36p6m",
+  "data_root": "/mnt/c20250608/liuzipeng/infosd_datasets/explicit_priors",
+  "output_root": "results/capacity_scaling/explicit_priors",
+  "checkpoint_root": "checkpoints/capacity_scaling/explicit_priors",
+  "seed": 20261217,
+  "seed_indices": [0, 1, 2],
+  "fold_size": 1024,
+  "schedule": {},
+  "source_M": 131072,
+  "arms": {
+    "H_1": {"dataset_source": "mmseqs_natural_M131072_n1", "base_prior": "h1_unigram"},
+    "H_2": {"dataset_source": "mmseqs_natural_M131072_n1", "base_prior": "h2_biophysics"},
+    "H_2_shuffled": {"dataset_source": "mmseqs_natural_M131072_n1", "base_prior": "h2_shuffled"},
+    "H_0_struct": {"dataset_source": "structured_singleton", "use_input_3di": false},
+    "H_3": {"dataset_source": "structured_singleton", "use_input_3di": true},
+    "H_3_shuffled": {"dataset_source": "structured_singleton_shuffled_3di", "use_input_3di": true, "shuffle_3di": true}
+  }
+}

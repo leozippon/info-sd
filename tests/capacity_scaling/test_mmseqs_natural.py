@@ -169,6 +169,84 @@ def test_structural_folds_span_quantiles_and_homolog_cap():
     assert stage.screen([(1, 0.51, 1.0)], parent, mode="structure") == {1}
 
 
+def test_pairwise_f_screens_before_splitting_and_refuses_too_few_components(tmp_path):
+    ids = np.arange(1, 10)
+    labels = np.arange(10)
+    for mode, hits in (
+        ("strict", "s1 s2 29 50 1e-3\ns3 s4 30 50 1\ns5 s6 29 50 0.1\n"),
+        ("structure", "s2_A s3_A 0.5 50 1\ns4_A s5_A 0.49 50 1\n"),
+    ):
+        work = tmp_path / f"pairwise_{mode}"
+        work.mkdir()
+        (work / "batch_0000.tsv").write_text(hits)
+    train, folds = stage.f_screen(dict(seed=1, fold_size=2), None, tmp_path, ids, labels, labels > 0, curated=False)
+    assert not len(train) and (folds <= 4).sum() == 1
+    with np.load(tmp_path / "04_f_screen.npz") as data:
+        assert set(data["component_ids"].ravel()) == {1, 5, 6, 7, 8, 9}
+    with pytest.raises(ValueError, match="Insufficient isolated"):
+        stage.stratified_folds(ids, labels, labels > 0, 2, np.random.default_rng(3),
+                               pairwise_edges=lambda rows: zip(rows, rows[1:]))
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    np.savez(legacy / "04_f_screen.npz", train=train, folds=folds)
+    with pytest.raises(ValueError, match="Legacy F screen"):
+        stage.f_screen(dict(seed=1, fold_size=2), None, legacy, ids, labels, labels > 0, curated=False)
+
+
+def test_standalone_views_pair_folds_match_lengths_and_leave_grid_immutable(tmp_path):
+    from src.infosd.capacity_scaling.data import load_dataset_bundle
+
+    train, original = np.arange(1, 7), np.arange(7, 13).reshape(3, 2)
+    labels = np.arange(31)
+    lengths = np.where(labels % 2, 310, 320)
+    lengths[original] = 170
+    np.savez(tmp_path / "partition.npz", train=train, labels=labels, folds=original)
+    prior = [tmp_path / f"holdout_F_set{i}.npz" for i in range(3)]
+    with closing(sqlite3.connect(tmp_path / "01_ingest.sqlite")) as db:
+        db.execute("CREATE TABLE pool(id INTEGER PRIMARY KEY, tokens BLOB, ca BLOB)")
+        db.executemany("INSERT INTO pool VALUES (?, ?, ?)", (
+            (i, bytes([i // 20, i % 20]) + bytes(lengths[i] - 2), b"ca") for i in range(1, 31)
+        ))
+        db.commit()
+        stage.archive(tmp_path / "train.npz", db, train, labels, lengths)
+        for path, ids in zip(prior, original):
+            stage.archive(path, db, ids, labels, lengths)
+    config = dict(data_root=str(tmp_path), seed=1, fold_size=2)
+    with closing(sqlite3.connect(tmp_path / "01_ingest.sqlite")) as db:
+        db.execute("UPDATE pool SET ca = NULL WHERE id = 1")
+        db.commit()
+        with pytest.raises(ValueError, match="Missing coordinates"):
+            stage.stage_standalone_f_splits(config)
+        assert not (tmp_path / "standalone_F/splits.json").exists()
+        db.execute("UPDATE pool SET ca = ? WHERE id = 1", (b"ca",))
+        db.commit()
+    before = {p: sha256(p.read_bytes()).digest() for p in tmp_path.iterdir() if p.is_file()}
+    output = tmp_path / "standalone_F"
+    for name, hits in (
+        ("train_to_f_strict", "s1 s13 30 50 1\n"),
+        ("train_to_f_structure", "s2_A s14_A 0.5 50 1\n"),
+        ("pairwise_strict", "s7 s9 35 50 1\n"),
+        ("pairwise_structure", "s9_A s11_A 0.6 50 1\n"),
+    ):
+        work = output / name
+        work.mkdir(parents=True)
+        (work / "batch_0000.tsv").write_text(hits)
+    meta = stage.stage_standalone_f_splits(config)
+    assert meta == stage.stage_standalone_f_splits(config)
+    assert meta["mean_lengths"]["F_len_matched"] == [315] * 3
+    assert before == {p: sha256(p.read_bytes()).digest() for p in before}
+    extras = {key: [output / f"holdout_{key}_set{i}.npz" for i in range(3)] for key in meta["tracks"]}
+    bundle = load_dataset_bundle(tmp_path / "train.npz", holdout_F_paths=prior, extra_holdout_F_paths=extras,
+                                 min_holdout_sequences=2)
+    for key, folds in bundle.extra_holdout_F.items():
+        ids = set(np.concatenate([fold.seq_ids for fold in folds]).astype(int))
+        assert ids.isdisjoint({13, 14}) and len(ids & {7, 9, 11}) <= 1
+        if key == "F_len_matched":
+            assert all(sorted(fold.lengths.tolist()) == [310, 320] for fold in folds)
+    with pytest.raises(ValueError, match="length distribution"):
+        stage.length_matched_folds(original.ravel(), lengths[train], 2, np.random.default_rng(), lengths=lengths)
+
+
 @pytest.mark.parametrize(("study", "fingerprints"), [
     ("mmseqs_natural", (
         "ce199a730d96f4917a2f0df5d0526f6f6d3c1420a345813823223ec28519b76c",
@@ -237,7 +315,8 @@ def test_singletons_extend_only_n1_without_a_token_floor():
     assert SINGLETON_CONTROL in stage.WAVES
     assert controls == [
         dict(name=f"mmseqs_natural_M{m}_n1", M=m, n=1, breadth=[], depth=[], waves=[SINGLETON_CONTROL],
-             role=SINGLETON_CONTROL, full_spine=m in (131072, 524288))
+             role=SINGLETON_CONTROL, full_spine=m in (131072, 524288), selection_tier="F",
+             extended_max_rung="p107m" if m >= 65536 else None)
         for m in (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288)
     ]
     first = controls[0]
@@ -283,6 +362,7 @@ def test_singleton_cluster_and_sequence_prefixes_survive_skips_and_width_changes
 
 def test_singleton_preflight_uses_unpaired_clusters_and_checks_all_seeds(tmp_path, monkeypatch):
     config = dict(load_config(MMSEQS_CONFIG), data_root=str(tmp_path))
+    config.pop("singleton_ar_reference")
     config[SINGLETON_CONTROL] = dict(widths=[9, 10])
     controls = [c for c in study_cells(config) if c["role"] == SINGLETON_CONTROL]
     labels = np.r_[np.arange(10), np.tile(np.arange(8), 3)]
@@ -465,6 +545,7 @@ def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
 
     config = load_config(MMSEQS_CONFIG)
     config.pop(SINGLETON_CONTROL)
+    config.pop("singleton_ar_reference")
     config["blind"] = dict(D_cal=450, multipliers=[8])
     config.pop("chunk_source")
     for shield in ("strict_30", "homolog_50", "foldseek_shield"):
@@ -552,6 +633,7 @@ def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
                                          [folder / f"holdout_F_set{i}.npz" for i in range(3)],
                                          min_holdout_sequences=4, min_homolog_sequences=8)
             assert bundle.train.total_tokens == sizes[str(seed)]
+            assert len(np.unique(np.concatenate([s.component_ids for s in bundle.holdout_F]))) == 24
             seen.append(tuple(bundle.train.seq_ids))
         assert len(set(seen)) == 3
     checkpoints = ("01_ingest.sqlite", "02_cluster90.tsv", "03_cluster30.tsv", "04_f_screen.npz",

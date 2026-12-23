@@ -41,7 +41,7 @@ def cpu_threads():
     torch.set_num_threads(old)
 
 
-def write_split(path, seed, ids, names, first=None):
+def write_split(path, seed, ids, names, first=None, **metadata):
     rng = np.random.default_rng(seed)
     lengths = np.array([14 + i % 3 for i in range(len(ids))], dtype=np.int32)
     tokens = rng.integers(20, size=lengths.sum(), dtype=np.uint8)
@@ -55,8 +55,41 @@ def write_split(path, seed, ids, names, first=None):
         cluster_ids=ids,
         cluster_names=names,
         struct_3di_flat=tokens[::-1],
+        **metadata,
     )
     return tokens[: lengths[0]]
+
+
+def test_component_and_parent_isolation_precedes_filtering_and_fold_caps(tmp_path):
+    train, *paths = [tmp_path / f"split_{i}.npz" for i in range(7)]
+    h, f = paths[:3], paths[3:]
+    write_split(train, 0, [0, 1, 2], ["a", "b", "c"])
+    for i in range(3):
+        write_split(h[i], 1 + i, [0, 1], ["a", "unseen"])
+        write_split(f[i], 4 + i, [0, 0], [f"parent_{i}"], component_ids=[2 * i, 2 * i + 1])
+    opts = dict(min_holdout_sequences=1, max_eval_seqs_per_fold=1)
+    bundle = load_dataset_bundle(train, holdout_F_paths=f, extra_holdout_F_paths={"F_pairwise_isolated": f}, **opts)
+    assert not bundle.holdout_H
+    assert bundle.extra_holdout_F["F_pairwise_isolated"] is bundle.holdout_F
+    assert bundle.audit["holdout_F_pairwise_isolated_set1"] == bundle.audit["holdout_F_set1"]
+    for i, split in enumerate(bundle.holdout_F):
+        assert split.prefix(1).component_ids.tolist() == [2 * i + int(split.seq_ids[0])]
+    for parent, components, error in [
+        ("a", [4, 5], "cluster overlap"), ("unseen", [4, 5], "cluster overlap"),
+        ("parent_0", [4, 5], "cluster overlap"), ("outside", [4, 1], "component overlap"),
+        ("outside", [4], "Invalid component_ids"),
+    ]:
+        write_split(f[2], 6, [0, 0], [parent], component_ids=components)
+        with pytest.raises(ValueError, match=error):
+            load_dataset_bundle(train, h, f, **opts)
+    write_split(f[2], 6, [0, 0], ["unseen"])
+    with pytest.raises(ValueError, match="Incomplete component_ids"):
+        load_dataset_bundle(train, h, f, **opts)
+    for i in range(2):
+        write_split(f[i], 4 + i, [0, 0], [f"parent_{i}"])
+    load_dataset_bundle(train, h, f, **opts)
+    with pytest.raises(ValueError, match="cluster overlap"):
+        load_dataset_bundle(train, h, f, require_disjoint_F_clusters=True, **opts)
 
 
 def test_audited_archive_and_batches(tmp_path):

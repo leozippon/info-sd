@@ -1,6 +1,8 @@
 """Check aligned staging geometry and receipt-driven scheduling."""
 
+from contextlib import closing
 import math
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,13 +15,17 @@ from scripts.capacity_scaling.build_scaling_manifest import build_joint_manifest
 from scripts.capacity_scaling.run_capacity_scaling import read_manifest
 from scripts.capacity_scaling.run_spot_queue import run_queue
 from src.infosd.capacity_scaling.backbones import LADDER_RUNGS, backbone_parameter_count, ladder_config
+from src.infosd.capacity_scaling.staging import seal, staging_lock, write_archive
 from src.infosd.capacity_scaling.scaling_law import TOP_RUNGS, complete_spine_prefix, pruned_top_rungs
 from src.infosd.capacity_scaling.study import (
     BELOW_FLOOR,
     CONFIGS,
+    DENOVO_SHOWDOWN,
+    EXPLICIT_PRIORS_CONFIG,
     FROZEN_STUDIES,
+    GLOBAL_CALIBRATION,
+    GLOBAL_CALIBRATION_CONFIG,
     INDEX,
-    JOINT_STUDIES,
     MIN_CALIBRATION_TOKENS,
     MMSEQS_CONFIG,
     MOE_SWEEP,
@@ -76,7 +82,7 @@ def test_studies_use_directed_contacts_and_exclude_preemption_sweeps():
 
 
 def test_aligned_studies_and_rounding():
-    aligned = [p for p in CONFIGS.glob("*.json") if p.name != "cross_domain_k_global_study.json"]
+    aligned = [p for p in CONFIGS.glob("*.json") if "grid" in load_config(p)]
     assert len(aligned) == 3
     for path in aligned:
         cfg = load_config(path)
@@ -180,7 +186,11 @@ def test_three_seed_base_and_refinement(tmp_path):
     assert sum(map(len, waves)) == len(tasks)
     assert {t["rung"] for t in waves[-1]} == {"p107m", "p184m", "p292m", "p436m"}
     assert by_name.keys() == {name for name in cells if min(inventory[name].values()) >= MIN_CALIBRATION_TOKENS}
-    assert all(len(group) == 3 * len(LADDER_RUNGS) for group in by_name.values())
+    for name, group in by_name.items():
+        assert len([t for t in group if t["objective"] == "mlm_15"]) == 3 * len(LADDER_RUNGS)
+        ar = [t for t in group if t["objective"] == "ar"]
+        assert len(ar) == (36 if cells[name].get("n") == 1 and cells[name]["M"] in
+                           config["singleton_ar_reference"]["widths"] else 0)
 
     small = "mmseqs_natural_M64_n512"
     publish_ladder(config, cells[small], inventory[small], [0])
@@ -314,7 +324,7 @@ def test_singleton_joint_progression_uses_f_knees_and_keeps_both_full_spines(tmp
     root = tmp_path / benchmark
     config, cells, staged = staged_config(tmp_path, inventory_dir=root)
     config.update(output_root=str(root), checkpoint_root=str(tmp_path / "checkpoints" / benchmark),
-                  data_root=load_config(MMSEQS_CONFIG)["data_root"])
+                  data_root=load_config(MMSEQS_CONFIG)["data_root"], inventory_dir=str(root))
     controls = {name: c for name, c in cells.items() if c["role"] == SINGLETON_CONTROL}
     small = f"{benchmark}_M4096_n1"
     staged[small] = {str(i): 850_000 + i for i in range(3)}
@@ -323,13 +333,14 @@ def test_singleton_joint_progression_uses_f_knees_and_keeps_both_full_spines(tmp
     write_json_with_sha256(tmp_path / synthetic / INDEX, {})
     opts = dict(output_root=tmp_path, checkpoint_root=tmp_path / "checkpoints", inventory_root=tmp_path)
     tasks = build_joint_manifest(**opts)["tasks"]
-    assert len(tasks) == 8 * 3 * len(LADDER_RUNGS)
+    assert len(tasks) == 8 * 3 * len(LADDER_RUNGS) + 5 * 3 * 12
     assert all(t["benchmark"] == benchmark and t["role"] == SINGLETON_CONTROL
                and t["arch"] == "dense_transformer" and t["compile"] == (t["P_total"] >= 3_000_000) for t in tasks)
-    front = {f"{benchmark}_M{m}_n1" for m in (131072, 262144, 524288)}
+    front = {f"{benchmark}_M{m}_n1" for m in (65536, 131072, 262144, 524288)}
     solo = build_manifest(config, wave=SINGLETON_CONTROL, inventory=inventory)["tasks"]
     assert tasks == sorted(solo, key=lambda t: (
-        2 if t["P_total"] > 36_561_728 else int(t["dataset"] not in front), t["P_total"],
+        1 if t["objective"] == "ar" else 0 if t["dataset"] in front and t["P_total"] <= 106_551_680
+        else 2 if t["P_total"] <= 36_561_728 else 3, t["P_total"],
     ))
     assert {t["seed_idx"] for t in tasks if t["dataset"] == small} == {0, 1, 2}
 
@@ -337,22 +348,27 @@ def test_singleton_joint_progression_uses_f_knees_and_keeps_both_full_spines(tmp
         publish_ladder(config, controls[name], inventory[name], range(3), knee=2e6, rungs=LADDER_RUNGS[:9])
     partial = build_joint_manifest(**opts)
     assert not partial["pruned_top_rung_cells"]
-    plateau = [t for t in partial["tasks"] if t["dataset"] in front and t["P_total"] <= 36_561_728]
+    plateau = [t for t in partial["tasks"] if t["dataset"] in front and t["objective"] == "mlm_15"
+               and t["P_total"] <= 36_561_728]
     assert partial["tasks"][:len(plateau)] == plateau
     assert [t["P_total"] for t in plateau] == sorted(t["P_total"] for t in plateau)
     assert any(t["rung"] not in LADDER_RUNGS for t in plateau)
-    assert [t["rung"] for t in plateau if t["rung"] in LADDER_RUNGS] == ["p23p0m"] * 9 + ["p36p6m"] * 9
+    assert [t["rung"] for t in plateau if t["rung"] in LADDER_RUNGS] == ["p23p0m"] * 12 + ["p36p6m"] * 12
 
     for name, cell in controls.items():
         rungs = LADDER_RUNGS[9:11] if name in front else LADDER_RUNGS[:11]
         publish_ladder(config, cell, inventory[name], range(3), knee=2e6, rungs=rungs)
     report = build_joint_manifest(**opts)
     full = {f"{benchmark}_M{m}_n1" for m in (131072, 524288)}
-    assert report["pruned_top_rung_cells"] == {name: list(TOP_RUNGS) for name in controls.keys() - full}
+    assert report["pruned_top_rung_cells"] == {name: list(TOP_RUNGS) for name in controls.keys() - front}
     heavy = [t for t in report["tasks"] if t["rung"] in TOP_RUNGS]
     assert {(t["dataset"], t["rung"], t["seed_idx"]) for t in heavy} == {
-        (name, rung, i) for name in full for rung in TOP_RUNGS for i in range(3)
+        (name, rung, i) for name in front for rung in TOP_RUNGS for i in range(3)
     }
+    for name in front:
+        publish_ladder(config, controls[name], inventory[name], range(3), knee=2e6, rungs=LADDER_RUNGS[11:13])
+    extended = build_joint_manifest(**opts)
+    assert {t["dataset"] for t in extended["tasks"] if t["rung"] in TOP_RUNGS} == full
     turns = [t for t in report["tasks"] if t["rung"] not in LADDER_RUNGS]
     assert {(t["dataset"], t["seed_idx"]) for t in turns} == {(name, i) for name in controls for i in range(3)}
     assert all(0.45 * 2e6 <= t["P_total"] <= 2.2 * 2e6 for t in turns)
@@ -363,6 +379,61 @@ def test_singleton_joint_progression_uses_f_knees_and_keeps_both_full_spines(tmp
     direct = build_scaling_manifest.turning_tasks(config, controls[small], inventory[small], root, spine,
                                                   rows=prefix, fixed_width=0.001)
     assert list(direct) == [(t["rung"], t["P_total"], t["seed_idx"]) for t in turns if t["dataset"] == small]
+
+
+def test_extension_and_ar_use_staged_views_and_skip_completed_receipts(tmp_path):
+    config, cells, inventory = staged_config(tmp_path)
+    name = "mmseqs_natural_M65536_n1"
+    root = Path(config["data_root"])
+    publish_ladder(config, cells[name], inventory[name], range(3), knee=2e7, rungs=LADDER_RUNGS[:11])
+    paths = []
+    for i in range(3):
+        local = root / cell_directory(name, i)
+        local.mkdir(parents=True)
+        for j in range(3):
+            path = local / f"holdout_F_len_matched_set{j}.npz"
+            path.touch()
+            paths.append(str(path))
+    tasks = build_manifest(config, names=[name])["tasks"]
+    ar = [t for t in tasks if t["objective"] == "ar"]
+    assert len(ar) == 36 and {t["rung"] for t in ar} == set(LADDER_RUNGS[:12])
+    assert all(t["selection_tier"] == "F" for t in tasks)
+    assert all(not t["holdout_H_paths"] and t["gpus_per_task"] == 1 and not t["require_disjoint_F_clusters"]
+               and Path(t["output_path"]).parent.name == "ar" for t in ar)
+    assert {p for t in tasks for p in t["extra_holdout_F_paths"]["F_len_matched"]} == set(paths)
+    mlm = [t for t in tasks if t["objective"] == "mlm_15"]
+    assert {t["rung"] for t in mlm} == set(LADDER_RUNGS[11:])
+    write_json_with_sha256(Path(ar[0]["output_path"]), {})
+    shared = root / "standalone_F"
+    shared.mkdir()
+    for j in range(3):
+        (shared / f"holdout_F_pairwise_isolated_set{j}.npz").touch()
+    updated = [t for t in build_manifest(config, names=[name])["tasks"] if t["objective"] == "ar"]
+    assert len(updated) == 35
+    assert all(t["require_disjoint_F_clusters"] and t["holdout_F_paths"] ==
+               t["extra_holdout_F_paths"]["F_pairwise_isolated"] for t in updated)
+
+
+def test_joint_calibration_wave_is_staged_between_anchors_and_fill(tmp_path):
+    natural, synthetic = P0_STUDIES
+    counts = dict.fromkeys(("0", "1", "2"), 2_000_000)
+    anchor, fill = (f"{natural}_M512_n{n}" for n in (8, 96))
+    write_json_with_sha256(tmp_path / natural / INDEX, {anchor: counts, fill: counts})
+    write_json_with_sha256(tmp_path / synthetic / INDEX, {})
+    config = load_config(GLOBAL_CALIBRATION_CONFIG)
+    names = [c["name"] for c in study_cells(config)]
+    inventory = {name: {"0": 1_572_864} for name in names}
+    inventory["calibration_truth"] = {names[0]: {"0": {"K_global_true_bits": 0}}}
+    write_json_with_sha256(tmp_path / GLOBAL_CALIBRATION / INDEX, inventory)
+    tasks = build_joint_manifest(output_root=tmp_path, checkpoint_root=tmp_path, inventory_root=tmp_path)["tasks"]
+    gate = [t for t in tasks if t["benchmark"] == GLOBAL_CALIBRATION]
+    assert len(gate) == 10 * 2 * 12
+    assert tasks[36:36 + len(gate)] == gate
+    assert {t["dataset"] for t in tasks[:36]} == {anchor} and tasks[36 + len(gate)]["dataset"] == fill
+    assert [t["objective"] for t in gate] == ["ar"] * 120 + ["mlm_15"] * 120
+    assert all(t["selection_tier"] == "F" and not t["holdout_H_paths"] and t["gpus_per_task"] == 1 for t in gate)
+    assert all("F_len_matched" in t["extra_holdout_F_paths"] for t in gate if "protein" in t["dataset"])
+    assert gate[0]["calibration_truth"]["K_global_true_bits"] == 0
 
 
 def test_singleton_pruning_requires_a_contiguous_f_prefix_and_conservative_upper_bound():
@@ -376,6 +447,9 @@ def test_singleton_pruning_requires_a_contiguous_f_prefix_and_conservative_upper
     assert pruned_top_rungs(item, rows[:11], fit=fit) == TOP_RUNGS
     assert pruned_top_rungs(item, rows[:13], fit=fit) == TOP_RUNGS[1:]
     assert not pruned_top_rungs(dict(item, full_spine=True), rows[:11], fit=fit)
+    extension = dict(item, extended_max_rung="p107m")
+    assert not pruned_top_rungs(extension, rows[:12], fit=fit)
+    assert pruned_top_rungs(extension, rows[:13], fit=fit) == TOP_RUNGS[1:]
     for change in (dict(ci_hi=limit + 1), dict(P_star_high=limit + 1), dict(P_sat=limit + 1),
                    dict(status="refused_unsaturated"), dict(overcapacity_drift=0.02)):
         assert not pruned_top_rungs(item, rows[:11], fit=dict(fit, **change))
@@ -514,7 +588,7 @@ def test_cath_extensions_only_reachable_through_single_study(tmp_path):
 
     def cath_tasks():
         tasks = build_manifest(config, names=[small, censored, edge])["tasks"]
-        assert build_scaling_manifest.joint_waves(config, tasks, tasks, {}) == ([], [], [], [], [])
+        assert not any(build_scaling_manifest.joint_waves(config, tasks, tasks, {}))
         assert all(t["priority"] == 1 for t in tasks)
         assert not is_priority_task(dict(tasks[0], priority="P0"))
         return tasks
@@ -546,7 +620,7 @@ def test_joint_manifest_does_not_require_a_frozen_inventory(tmp_path):
 def test_joint_manifest_seals_singletons_then_figures_before_interpolation_and_heavy_rungs(tmp_path):
     local, remote, checkpoints = (tmp_path / name for name in ("local", "remote", "checkpoints"))
     studies = {}
-    for name in JOINT_STUDIES:
+    for name in (*P0_STUDIES, *FROZEN_STUDIES):
         config, cells, inventory = staged_config(
             tmp_path, CONFIGS / f"{name}_study.json", inventory_dir=local / name,
         )
@@ -591,12 +665,16 @@ def test_joint_manifest_seals_singletons_then_figures_before_interpolation_and_h
 
     # M256_n24 has resolved, so its unlocked turns wait behind the synthetic anchors.
     def tier(t, cell):
+        if t["objective"] == "ar":
+            return "0b"
+        if cell.get("extended_max_rung") and t["P_total"] <= 106_551_680:
+            return "0a"
         if t["P_total"] > 54_566_400:
             return "3b"
         if cell["role"] == SINGLETON_CONTROL:
             if t["P_total"] > 36_561_728:
                 return "3a"
-            return "0a" if cell["M"] in (131072, 262144, 524288) else "0b"
+            return "0c"
         if cell["role"] == "blind":
             return "1a"
         if (cell["M"] in (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
@@ -615,9 +693,10 @@ def test_joint_manifest_seals_singletons_then_figures_before_interpolation_and_h
         d = min(inventory[t["dataset"]].values())
         ranks.append((tier(t, cell), t["P_total"], ROLE_ORDER.index(t["role"]), d, cell.get("M", 0),
                       cell.get("n", 0), t["seed_idx"]))
-        assert t["P_total"] >= last_p.get(t["dataset"], 0)
-        last_p[t["dataset"]] = t["P_total"]
-    assert {rank[0] for rank in ranks} == {"0a", "0b", "1a", "1b", "2", "3a", "3b"}
+        key = t["dataset"], t["objective"]
+        assert t["P_total"] >= last_p.get(key, 0)
+        last_p[key] = t["P_total"]
+    assert {rank[0] for rank in ranks} == {"0a", "0b", "0c", "1a", "1b", "2", "3a", "3b"}
     assert ranks == sorted(ranks)
     assert len({t["output_path"] for t in tasks}) == len(tasks)
     for t in tasks:
@@ -660,6 +739,8 @@ def test_analysis_discovers_flat_and_seeded_receipts(tmp_path):
     path.unlink()
     Path(f"{path}.sha256").unlink()
     write_json_with_sha256(flat, document)
+    write_json_with_sha256(Path(config["output_root"]) / DENOVO_SHOWDOWN / "rerun.json", document)
+    write_json_with_sha256(flat.with_suffix(".benchmarks.json"), dict(sidecar_path="scores.npz", by_stratum={}))
     result = analyze(load_receipts([Path(config["output_root"])]), config=config, bootstrap_draws=25)
     observed = {row["dataset"]: row for row in result["saturation"]}
     assert observed[seeded]["rungs"][0]["n_seeds"] == 2
@@ -781,3 +862,144 @@ def test_pilot_stages_and_schedules_in_an_overridden_scratch_root(tmp_path, monk
     for task in tasks:
         assert task["train_path"] == str(folder / "train.npz")
         assert Path(task["output_path"]).is_relative_to(out) and Path(task["checkpoint_path"]).is_relative_to(checkpoints)
+
+
+def test_length_diagnostics_use_evaluated_counts_and_separate_ar_ladders(tmp_path):
+    config, cells, inventory = staged_config(tmp_path)
+    name = "mmseqs_natural_M16384_n1"
+    publish_ladder(config, cells[name], inventory[name], [0], rungs=LADDER_RUNGS[:1])
+    output = Path(config["output_root"])
+    write_json_with_sha256(output / "standalone_F/splits.json", dict(tracks=["F_len_matched"], mean_lengths={}))
+    row, = load_receipts([output])
+    row.update(audit=dict(train=dict(tokens=630, sequences=2),
+                          holdout_H_set0=dict(post_filter=dict(tokens=318, sequences=1)),
+                          holdout_F_set0=dict(post_filter=dict(tokens=450, sequences=3),
+                                              evaluated=dict(tokens=170, sequences=1)),
+                          holdout_F_set1=dict(post_filter=dict(tokens=343, sequences=2)),
+                          holdout_F_len_matched_set0=dict(post_filter=dict(tokens=624, sequences=2))),
+               extra_holdout_F={"F_len_matched": dict(L_F_cal=3.95)})
+    ar = dict(row, objective="ar", L_H_cal=None, L_F_cal=3.8, selection_tier="F")
+    report = analyze([row, ar], config=config, bootstrap_draws=0)
+    diag = report["length_diagnostics"]
+    assert report["saturation"][0]["length_diagnostics"] == diag
+    assert [diag[f"mean_len_{k}"] for k in ("T", "H", "F", "F_matched")] == [315, 318, 171, 312]
+    assert diag["len_ratio_F_over_T"] == 171 / 315 and diag["len_ratio_F_over_H"] == 171 / 318
+    assert diag["delta_L_F_matched_minus_H"] == pytest.approx(3.95 - row["L_H_cal"])
+    assert diag["delta_L_F_matched_minus_F"] == pytest.approx(3.95 - row["L_F_cal"])
+    reference, = report["singleton_ar_reference"]["cells"]
+    assert reference["L_F_cal_min"] == 3.8 and reference["length_diagnostics"]["delta_L_F_matched_minus_H"] is None
+    assert analyze([ar], config=config)["singleton_ar_reference"]["n_receipts"] == 1
+
+
+def test_showdown_preserves_canonical_receipts_and_in_progress_checkpoints(tmp_path):
+    config, cells, inventory = staged_config(tmp_path)
+    root = Path(config["data_root"])
+    with staging_lock(root, {k: v for k, v in config.items() if k != DENOVO_SHOWDOWN}):
+        pass
+    with staging_lock(root, config):
+        pass
+    controls = build_manifest(config, wave=SINGLETON_CONTROL)["tasks"]
+    anchors = [t for t in controls if "eval_benchmarks" in t]
+    assert {(cells[t["dataset"]]["M"], t["objective"]) for t in anchors} == {
+        (m, objective) for m in (131072, 524288) for objective in ("ar", "mlm_15")
+    }
+    assert len(anchors) == 2 * 3 * (len(LADDER_RUNGS) + 12)
+    assert all(t["save_final_checkpoint"] and set(t["eval_benchmarks"]) == {"megascale_path", "proteingym_path"}
+               for t in anchors)
+    tasks = build_manifest(config, stage=DENOVO_SHOWDOWN)["tasks"]
+    assert len(tasks) == 2 * 2 * 10
+    assert all(t["seed_idx"] == 0 and t["save_final_checkpoint"] and t["eval_benchmarks"] for t in tasks)
+    assert {t["dataset"] for t in tasks} == {"blind_natural_32x", "blind_natural_128x"}
+    assert {t["objective"] for t in tasks} == {"mlm_15", "ar"}
+    assert {t["rung"] for t in tasks} == set(config[DENOVO_SHOWDOWN]["clustered_rungs"])
+
+    saved, scored, legacy, active = tasks[:4]
+    name = "mmseqs_natural_M131072_n1"
+    publish_ladder(config, cells[name], inventory[name], [0], rungs=LADDER_RUNGS[:1])
+    for task in (saved, scored, legacy):
+        write_json_with_sha256(Path(task["output_path"]), {"keep": True})
+    for task in (active, saved):
+        checkpoint = Path(task["checkpoint_path"] if task is active else task["final_checkpoint_path"])
+        if task is saved:
+            assert checkpoint == Path(task["checkpoint_path"]).with_suffix(".final.pt")
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint.touch()
+    sidecar = Path(scored["output_path"]).with_suffix(".benchmarks.npz")
+    sidecar.touch()
+    seal(sidecar)
+    remaining = build_manifest(config, stage=DENOVO_SHOWDOWN)["tasks"]
+    assert remaining == build_manifest(config, stage=DENOVO_SHOWDOWN, receipts=tmp_path / "mirror")["tasks"]
+    assert len(remaining) == len(tasks) - 2 + 1
+    reruns = [t for t in remaining if DENOVO_SHOWDOWN in Path(t["output_path"]).parts]
+    assert len(reruns) == 3 and {t["dataset"] for t in reruns} == {name, legacy["dataset"], active["dataset"]}
+    assert all(DENOVO_SHOWDOWN in Path(t["checkpoint_path"]).parts for t in reruns)
+    assert not {t["output_path"] for t in tasks[:4]}.intersection(t["output_path"] for t in remaining)
+
+
+def test_explicit_priors_share_training_rows_and_preserve_structure_histograms(tmp_path):
+    from scripts.capacity_scaling.stage_explicit_priors import stage
+
+    source = tmp_path / "natural"
+    config = dict(load_config(EXPLICIT_PRIORS_CONFIG), source_M=8, fold_size=3, data_root=str(tmp_path / "priors"),
+                  output_root=str(tmp_path / "out"), checkpoint_root=str(tmp_path / "checkpoints"))
+    name = "mmseqs_natural_M8_n1"
+    for arm in config["arms"].values():
+        if "base_prior" in arm:
+            arm["dataset_source"] = name
+    rng = np.random.default_rng(123)
+    tokens, states = rng.integers(0, 20, size=(2, 22, 24), dtype=np.uint8)
+    folds = np.arange(13, 22).reshape(3, 3)
+    for i in config["seed_indices"]:
+        folder = source / cell_directory(name, i)
+        for j, rows in enumerate([np.arange(1, 9), *folds]):
+            path = folder / ("train.npz" if not j else f"holdout_F_pairwise_isolated_set{j - 1}.npz")
+            write_archive(path, tokens[rows].ravel(), np.full(len(rows), 24, dtype=np.int32), rows, seq_ids=rows,
+                          **({"component_ids": rows} if j else {}))
+    labels = np.arange(22)
+    labels[9:11] = [1, 2]
+    np.savez(source / "partition.npz", train=np.arange(1, 13), labels=labels, folds=folds)
+    db_path = source / "01_ingest.sqlite"
+    states[11, 0] = 20
+    with closing(sqlite3.connect(db_path)) as db:
+        db.execute("CREATE TABLE pool(id INTEGER PRIMARY KEY, tokens BLOB, z BLOB)")
+        db.executemany("INSERT INTO pool VALUES (?, ?, ?)", (
+            (j, tokens[j].tobytes(), None if j == 12 else states[j].tobytes()) for j in range(1, 22)
+        ))
+        db.commit()
+    inventory = stage(config, source)
+    assert inventory == stage(config, source)
+    assert inventory["structured_M"] == {"0": 8, "1": 8, "2": 8}
+    tasks = build_manifest(config)["tasks"]
+    assert len(tasks) == 6 * 11 * 3
+    assert {t["dataset"] for t in tasks} == set(config["arms"])
+    for t in tasks:
+        assert t["objective"] == "ar" and t["selection_tier"] == "F" and not t["holdout_H_paths"]
+        assert t["gpus_per_task"] == 1 and t["rung"] in LADDER_RUNGS[:11]
+        assert t["P_total"] == backbone_parameter_count(ladder_config(t["arch"], t["rung"], "ar", **t["model"]))
+        arm = config["arms"][t["dataset"]]
+        if "base_prior" in arm:
+            prior = inventory["prior_artifacts"][t["dataset"]][str(t["seed_idx"])]
+            assert t["base_prior_path"] == prior["path"] and prior["kind"] == arm["base_prior"]
+            assert prior["n_params"] > 0 and prior["train_nll_bits"] > 0 and np.isfinite(prior["L_F"])
+            assert Path(t["train_path"]) == source / cell_directory(name, t["seed_idx"]) / "train.npz"
+        else:
+            assert t["model"]["use_input_3di"] == arm["use_input_3di"]
+    sample = {t["dataset"]: t for t in tasks if t["seed_idx"] == 0}
+    assert sample["H_0_struct"]["train_path"] == sample["H_3"]["train_path"]
+    aligned, shuffled = sample["H_3"], sample["H_3_shuffled"]
+    for a, b in zip([aligned["train_path"], *aligned["holdout_F_paths"]],
+                    [shuffled["train_path"], *shuffled["holdout_F_paths"]], strict=True):
+        with np.load(a) as original, np.load(b) as twin:
+            for key in ("tokens_flat", "seq_ids", "cluster_ids", "offsets"):
+                np.testing.assert_array_equal(original[key], twin[key])
+            x, y = (data["struct_3di_flat"].reshape(-1, 24) for data in (original, twin))
+            assert x.max() < 20 and not np.array_equal(x, y)
+            np.testing.assert_array_equal(np.sort(x, axis=1), np.sort(y, axis=1))
+    with closing(sqlite3.connect(db_path)) as db:
+        db.execute("UPDATE pool SET z=NULL WHERE id=13")
+        db.commit()
+    with pytest.raises(ValueError, match="3Di"):
+        stage(dict(config, data_root=str(tmp_path / "missing_structure")), source)
+    Path(sample["H_1"]["base_prior_path"]).write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="sealed archive"):
+        stage(config, source)

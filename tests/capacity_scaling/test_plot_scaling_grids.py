@@ -295,7 +295,9 @@ def test_demand_panel_separates_ignition_regimes(legacy):
                                      delta_h_reuse_star=1.0, distinct_motif_tables=m, archetype_prior_bits=2e4)}
 
     def surface(eta):
-        params = dict(eta=eta, K_global_over_c=1e5, c=15)
+        # Exercise the dimensional curve and a pre-reference-scale summary on the same axes.
+        params = (dict(eta=eta, P_0=1e5, P_ref=1e7, C_ref_bits=1.5e8) if eta != 1
+                  else dict(eta=eta, K_global_over_c=1e5, c=15))
         return dict(ignition_regime="all" if legacy else "post_ignition", collapse=dict(status="ok", params=params))
 
     hill = dict(collapse=dict(status="ok", params=dict(n_50=200, k=2, alpha=1.0)))
@@ -331,6 +333,8 @@ def test_demand_panel_separates_ignition_regimes(legacy):
         assert "0.77" in labels[2] and "1" in labels[3]
         for line in curves:
             assert line.get_xdata()[[0, -1]].tolist() == [1e6, 4e6]
+        np.testing.assert_allclose(curves[0].get_ydata(), 1e5 + 1e7 * (curves[0].get_xdata() / 1.5e8) ** (1 / 0.77))
+        np.testing.assert_allclose(curves[1].get_ydata(), 1e5 + curves[1].get_xdata() / 15)
 
 
 def test_blind_panel_uses_calibrated_scale_and_width_and_marks_bounds():
@@ -626,3 +630,16 @@ def test_atomic_figure_export(tmp_path, monkeypatch):
         plot.export_figure(fig, "capacity", tmp_path)
     assert set(tmp_path.iterdir()) == set(outputs)
     assert all(path.read_bytes() == content for path, content in originals.items())
+
+
+def test_singleton_contours_show_bounds_and_break_at_censored_widths():
+    rows = [dict(M=m, role=study.SINGLETON_CONTROL, status="refused_insufficient_headroom", P_sat_lower_bound=1e7)
+            for m in (4096, 8192, 16384)]
+    points = [dict(M=r["M"], P=2e6, censored=i == 1) for i, r in enumerate(rows)]
+    track = dict(cells=rows, plateau_fit={}, iso_loss_contours=[dict(ell=4.1, points=points)], w_shared=0.5)
+    fig = Figure()
+    plot.plot_singleton_scales(fig, fig.add_gridspec(1, 1)[0], track)
+    lines = fig.axes[0].lines
+    assert sum(line.get_marker() == "^" for line in lines) == 3
+    contour, = [line for line in lines if line.get_label() == "iso-loss"]
+    np.testing.assert_equal(contour.get_ydata(), [2e6, np.nan, 2e6])

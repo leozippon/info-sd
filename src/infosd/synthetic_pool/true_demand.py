@@ -52,6 +52,9 @@ from .hamiltonian import (
     N_BLOCKS_PER_ORDER,
     N_LOCAL_BLOCKS,
     N_MULTIHOP_CHORDS,
+    RULEBOOK_BLOCKS,
+    RULEBOOK_LENGTH,
+    RULEBOOK_TARGETS,
     SEQ_LEN,
     SyntheticHamiltonian,
     VOCAB_AA,
@@ -62,6 +65,7 @@ from .hamiltonian import (
     directed_root_log_probability,
     directed_universal_leaf_log_probability,
     domain_assignments,
+    global_rulebook_layout,
 )
 
 DEFAULT_M_GRID: tuple[int, ...] = (16, 32, 64, 128, 256, 512, 1024, 4096)
@@ -2386,12 +2390,35 @@ def compute_paired_sx_true_demand(
     }
 
 
+def compute_global_rulebook_true_demand(B_bits, M=4096):
+    """Exact finite-M acquisition and causal Bayes loss on a new sequence.
+
+    Every first visit reveals the entire active row. Within a new F sequence
+    repeated visits also cost no further target bits, even for a private table.
+    """
+    if type(M) is not int or M < 0:
+        raise ValueError("Expected a nonnegative singleton count")
+    symbols, counts = global_rulebook_layout(B_bits)
+    n = len(counts)
+    miss = 1.0 - 1.0 / n
+    acquired = 1.0 - miss ** (M * RULEBOOK_BLOCKS) if B_bits else 0.0
+    bits = symbols * H0_BITS if B_bits else 0.0
+    address_bits = math.log2(n) + float(np.log2(counts).mean())
+    noise_bits = (RULEBOOK_TARGETS - symbols / n) * H0_BITS
+    new_bits = (1.0 - acquired) * symbols * H0_BITS * (1.0 - miss ** RULEBOOK_BLOCKS)
+    loss = (RULEBOOK_BLOCKS * (address_bits + noise_bits) + new_bits) / RULEBOOK_LENGTH
+    return dict(B_bits=B_bits, K_global_true_bits=bits, K_global_acquired_bits=acquired * bits,
+                acquired_fraction=acquired, N_entries=n, address_bits_per_block=address_bits,
+                r_last=symbols - (n - 1) * RULEBOOK_TARGETS, L_F_bayes_bits_per_res=loss)
+
+
 __all__ = [
     "DEFAULT_EPS_RES_CUTOFF",
     "DEFAULT_M_GRID",
     "DEFAULT_N_GRID",
     "audit_synthetic_pool_zero_leakage",
     "compute_exact_block_tree_marginals",
+    "compute_global_rulebook_true_demand",
     "compute_paired_sx_true_demand",
     "compute_synthetic_true_demand",
     "run_synthetic_statistical_prequential_baselines",

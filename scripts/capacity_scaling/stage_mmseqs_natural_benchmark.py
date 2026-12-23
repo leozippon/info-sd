@@ -6,6 +6,7 @@ import argparse
 from contextlib import closing, contextmanager
 import hashlib
 from itertools import chain
+import json
 import logging
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ from src.infosd.capacity_scaling.staging import (
     publish_path,
     sampled_grid,
     staging_lock,
+    strict_sequence_hit,
     write_archive,
     write_npz,
 )
@@ -473,9 +475,11 @@ def external_targets(config, work, shield):
     return path
 
 
-def search(config, db, work, query, target, *, structural=False):
+def search(config, db, work, query, target, *, structural=False, strict=False, with_target=False):
     """Yield per-batch results. Every completed external-tool batch survives preemption."""
     external = isinstance(target, Path)
+    if external and with_target:
+        raise ValueError("Pairwise screening requires internal target IDs")
     if not len(query) or (not external and not len(target)):
         return
     diamond = external and not structural and target.suffix == ".dmnd" and config["benchmark"] == "cath_pfam_benchmark"
@@ -497,16 +501,20 @@ def search(config, db, work, query, target, *, structural=False):
                 reference = external_targets(config, work, target) if external else fasta(db, sub / "ref.fa", target)
             with publish_path(path) as partial:
                 if structural:
+                    options = ("--exhaustive-search", 1) if target is query else ()
+                    if strict and not external:
+                        options += ("--max-seqs", len(target))
                     run(config, "foldseek", "easy-search", source, reference, partial, sub / "scratch",
-                        "-e", 10, "--tmscore-threshold", 0.5, "--alignment-type", 1,
+                        *options, "-e", 10, "--tmscore-threshold", 0.5, "--alignment-type", 1,
                         "--format-output", "query,target,alntmscore,alnlen,evalue")
                 elif diamond:
                     run(config, "diamond", "blastp", "--query", source, "--db", reference, "--out", partial,
                         "--very-sensitive", "--evalue", 1e-3, "--max-target-seqs", 1000,
                         "--outfmt", 6, "qseqid", "sseqid", "pident", "length", "evalue")
                 else:
+                    limit = len(target) if strict and not external else 1000
                     run(config, "mmseqs", "easy-search", source, reference, partial, sub / "scratch",
-                        "-s", 7.5, "-e", 1e-3, "--max-seqs", 1000, "--alignment-mode", 3,
+                        "-s", 7.5, "-e", 1e-3, "--max-seqs", limit, "--alignment-mode", 3,
                         "--format-output", "query,target,pident,alnlen,evalue")
             shutil.rmtree(sub)
         with path.open() as stream:
@@ -523,19 +531,57 @@ def search(config, db, work, query, target, *, structural=False):
                     j = target.searchsorted(t)
                     if j == len(target) or target[j] != t:
                         raise ValueError(f"Unexpected search target in {path.name}")
-                yield q, min(1.0 if structural else 100.0, max(0.0, score)), e
+                score = min(1.0 if structural else 100.0, max(0.0, score))
+                yield (q, t, score, e) if with_target else (q, score, e)
+
+
+def _excluded(score, e, mode):
+    if mode == "strict":
+        return strict_sequence_hit(score, e)
+    return score >= {"structure": 0.5, "homolog": 50}[mode]
 
 
 def screen(hits, labels=None, *, mode):
-    threshold = {"structure": 0.5, "strict": 30, "homolog": 50}[mode]
     return {
         q if labels is None else int(labels[q])
         for q, score, e in hits
-        if score >= threshold or (mode == "strict" and e <= 1e-3)
+        if _excluded(score, e, mode)
     }
 
 
-def stratified_folds(ids, labels, structured, fold_size, rng, *, require_structure=True):
+def _connected_components(node_ids, edges):
+    """Give every row the smallest pool ID in its sequence and structure component."""
+    parent = {int(i): int(i) for i in node_ids}
+
+    def find(i):
+        while i != parent[i]:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for a, b in edges:
+        x, y = find(a), find(b)
+        parent[max(x, y)] = min(x, y)
+    return {i: find(i) for i in parent}
+
+
+def _f_edges(config, db, root, train, candidates, structured):
+    for mode in ("strict", "structure"):
+        structural = mode == "structure"
+        targets = candidates[structured[candidates]] if structural else candidates
+        if train is None:
+            query = targets
+            work = root / f"pairwise_{mode}"
+        else:
+            query = train[structured[train]] if structural else train
+            work = root / f"train_to_f_{mode}"
+        hits = search(config, db, work, query, targets, structural=structural, strict=True, with_target=True)
+        for q, t, score, e in hits:
+            if q != t and _excluded(score, e, mode):
+                yield q, t
+
+
+def _stratified_candidates(ids, labels, structured, fold_size, rng, require_structure):
     groups = dict(group_rows(ids, labels))
     candidates = {}
     for k, members in groups.items():
@@ -551,25 +597,43 @@ def stratified_folds(ids, labels, structured, fold_size, rng, *, require_structu
     strata = [list(rng.permutation(part)) for part in np.array_split(keys, 4)]
     # Round-robin over size quantiles, with every test fold represented in each quantile.
     order = []
-    while len(order) < 3 * fold_size:
+    limit = min(len(keys), 9 * fold_size)
+    while len(order) < limit:
         for stratum in strata:
-            if stratum and len(order) < 3 * fold_size:
+            if stratum and len(order) < limit:
                 order.append(stratum.pop())
-    folds = [np.sort([candidates[k] for k in order[i * fold_size:(i + 1) * fold_size]]) for i in range(3)]
-    return folds, np.asarray(order)
+    return np.array([candidates[k] for k in order])
+
+
+def stratified_folds(ids, labels, structured, fold_size, rng, *, require_structure=True, pairwise_edges=None):
+    order = _stratified_candidates(ids, labels, structured, fold_size, rng, require_structure)
+    edges = () if pairwise_edges is None else pairwise_edges(np.sort(order))
+    components = _connected_components(order, edges)
+    reps = {}
+    for row in order:
+        reps.setdefault(components[row], row)
+        if len(reps) == 3 * fold_size:
+            break
+    if len(reps) < 3 * fold_size:
+        raise ValueError("Insufficient isolated components for all three F folds")
+    folds = np.sort(np.array(list(reps.values())).reshape(3, fold_size))
+    reserved = labels[[i for i in order if components[i] in reps]]
+    if pairwise_edges is None:
+        return folds, reserved
+    return folds, reserved, np.array([[components[i] for i in fold] for fold in folds])
 
 
 def f_screen(config, db, root, ids, labels, structured, *, curated):
     path = root / "04_f_screen.npz"
     if not path.exists():
         rng = np.random.default_rng([config["seed"], 73])
-        folds, reserved = stratified_folds(ids, labels, structured, config["fold_size"], rng,
-                                           require_structure=not curated)
+        folds, reserved, components = stratified_folds(
+            ids, labels, structured, config["fold_size"], rng, require_structure=not curated,
+            pairwise_edges=lambda rows: _f_edges(config, db, root, None, rows, structured),
+        )
         train = ids[~np.isin(labels[ids], reserved)]
         fold_ids = np.sort(np.concatenate(folds))
-        bad = screen(search(config, db, root / "fold_sequence", train, fold_ids), labels, mode="strict")
-        bad |= screen(search(config, db, root / "fold_structure", train[structured[train]],
-                             fold_ids[structured[fold_ids]], structural=True), labels, mode="structure")
+        bad = {int(labels[q]) for q, _ in _f_edges(config, db, root, train, fold_ids, structured)}
         for key, query, mode in (
             ("strict_30", train, "strict"),
             ("foldseek_shield", train[structured[train]], "structure"),
@@ -578,8 +642,11 @@ def f_screen(config, db, root, ids, labels, structured, *, curated):
                 hits = search(config, db, root / key, query, Path(target), structural=mode == "structure")
                 bad |= screen(hits, labels, mode=mode)
         train = train[~np.isin(labels[train], list(bad))]
-        write_npz(path, train=train, folds=np.stack(folds), reserved=reserved, purged=len(bad))
+        write_npz(path, train=train, folds=folds, component_ids=components, reserved=reserved, purged=len(bad))
     with np.load(path) as data:
+        # Published legacy partitions bypass this step and can add standalone views.
+        if "component_ids" not in data:
+            raise ValueError("Legacy F screen cannot seed a new partition. Use a fresh data root.")
         return data["train"], data["folds"]
 
 
@@ -777,12 +844,133 @@ def _cluster_draws(config, cells, families, lengths, seed_idx, *, skip):
                 yield control, np.concatenate([v for _, v in capped_rows(selected, control["prune_cap"])])
 
 
-def archive(path, db, ids, labels, lengths, names=None):
+def archive(path, db, ids, labels, lengths, names=None, *, component_ids=None):
     if valid_receipt(path):
         return
     tokens = np.frombuffer(b"".join(row[0] for row in records(db, ids)), np.uint8)
     cluster = labels[ids] if names is None else names[labels[ids]]
-    write_archive(path, tokens, lengths[ids], cluster, seq_ids=ids)
+    extra = {} if component_ids is None else dict(component_ids=component_ids)
+    write_archive(path, tokens, lengths[ids], cluster, seq_ids=ids, **extra)
+
+
+def length_matched_folds(candidates, target_lengths, fold_size, rng, *, lengths, fixed_folds=None,
+                         max_relative_error=0.05):
+    """Sample one row per component from candidate IDs, matching empirical length quantiles.
+
+    The caller supplies independent representatives. Rows already used by another view
+    of F are restricted to the same fold. Refuse a missing length band instead of
+    labeling a short panel as length matched.
+    """
+    candidates = np.asarray(candidates)
+    if (fold_size <= 0 or not len(target_lengths) or np.min(target_lengths) <= 0
+            or len(np.unique(candidates)) != len(candidates) or len(candidates) < 3 * fold_size):
+        raise ValueError("Expected distinct candidates and positive target lengths for three folds")
+    fixed_folds = fixed_folds or {}
+    buckets = [{} for _ in range(4)]  # The fourth bucket is available to all three folds.
+    for row in rng.permutation(candidates):
+        buckets[fixed_folds.get(row, 3)].setdefault(int(lengths[row]), []).append(row)
+    target = np.quantile(target_lengths, (np.arange(fold_size) + 0.5) / fold_size, method="inverted_cdf")
+    folds = np.empty((3, fold_size), dtype=np.int64)
+    for j, goal in enumerate(target):
+        for i in rng.permutation(3):
+            options = ((abs(int(goal) - n), k, n) for k in (i, 3) for n in buckets[k])
+            choice = min(options, default=None)
+            if choice is None:
+                raise ValueError("Insufficient isolated candidates for a matched fold")
+            _, k, n = choice
+            folds[i, j] = buckets[k][n].pop()
+            if not buckets[k][n]:
+                del buckets[k][n]
+    error = np.abs(np.sort(lengths[folds], axis=1) - target).mean(axis=1)
+    if max_relative_error is not None and np.any(error > max_relative_error * target.mean()):
+        raise ValueError("Insufficient isolated candidates to match the T/H length distribution")
+    return np.sort(folds)
+
+
+def _standalone_panels(config, db, output, train, labels, original, lengths, structured, *, len_matched_fold_size=None):
+    """Use only parents outside the entire pre-H partition, across all seeds."""
+    size = config["fold_size"]
+    matched_size = size if len_matched_fold_size is None else len_matched_fold_size
+    rng = np.random.default_rng([config["seed"], 79])
+    assigned = {row: i for i, fold in enumerate(original) for row in fold}
+    # Prefer historical representatives and oversample replacements near the target lengths.
+    outside = np.flatnonzero(structured & (labels > 0))
+    outside = outside[~np.isin(labels[outside], labels[np.r_[train, original.ravel()]])]
+    rng.shuffle(outside)
+    outside = outside[np.unique(labels[outside], return_index=True)[1]]
+    target = lengths[train]
+    if len(outside) > 12 * size:
+        outside = length_matched_folds(outside, target, 4 * size, rng, lengths=lengths,
+                                       max_relative_error=None).ravel()
+    candidates = np.sort(np.r_[original[structured[original]], outside])
+    bad = {t for _, t in _f_edges(config, db, output, train, candidates, structured)}
+    candidates = candidates[~np.isin(candidates, list(bad))]
+    components = _connected_components(candidates, _f_edges(config, db, output, None, candidates, structured))
+    reps = {}
+    for row in rng.permutation(candidates):
+        if components[row] not in reps or row in assigned:
+            reps[components[row]] = row
+    if len(reps) < 3 * size:
+        raise ValueError("Insufficient isolated F components outside the existing T/H partition")
+    isolated = [[], [], []]
+    replacements = []
+    for row in reps.values():
+        if row in assigned:
+            isolated[assigned[row]].append(row)
+        else:
+            replacements.append(row)
+    for i, fold in enumerate(isolated):
+        while len(fold) < size:
+            row = replacements.pop()
+            assigned[row] = i
+            fold.append(row)
+    matched = length_matched_folds(list(reps.values()), target, matched_size, rng, lengths=lengths,
+                                   fixed_folds=assigned)
+    panels = {"F_pairwise_isolated": np.sort(isolated), "F_len_matched": matched}
+    return panels, components
+
+
+def stage_standalone_f_splits(config, *, allow_partial_train_structure=False, len_matched_fold_size=None):
+    """Publish two paired F views without modifying the existing study or its inventory."""
+    root = Path(config["data_root"])
+    output = root / "standalone_F"
+    index = output / "splits.json"
+    with staging_lock(output, config):
+        if valid_receipt(index):
+            meta = json.loads(index.read_text())
+            if not all(valid_receipt(output / f"holdout_{track}_set{i}.npz")
+                       for track in meta["tracks"] for i in range(3)):
+                raise ValueError("Missing or invalid standalone F archives")
+            return meta
+        with np.load(root / "partition.npz") as data:
+            train, labels, original = data["train"], data["labels"], data["folds"]
+            names = data.get("names")
+            if original.shape != (3, config["fold_size"]):
+                raise ValueError("Existing partition does not match the configured F fold size")
+        path = root / "01_ingest.sqlite"
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            lengths, structured = pool_metadata(db)
+            n_structured = int(structured[train].sum())
+            missing = int(len(train) - n_structured)
+            if not n_structured or (missing and not allow_partial_train_structure):
+                raise ValueError("Cannot verify structural isolation of standalone F. Missing coordinates for "
+                                 f"{missing} of {len(train)} T/H rows")
+            panels, components = _standalone_panels(
+                config, db, output, train, labels, original, lengths, structured,
+                len_matched_fold_size=len_matched_fold_size,
+            )
+            for track, folds in panels.items():
+                for i, ids in enumerate(folds):
+                    archive(output / f"holdout_{track}_set{i}.npz", db, ids, labels, lengths, names,
+                            component_ids=np.array([components[row] for row in ids]))
+            meta = dict(tracks=list(panels), fold_size=config["fold_size"],
+                        fold_sizes={track: int(folds.shape[1]) for track, folds in panels.items()},
+                        n_train_and_homolog=len(train), n_structured_train_and_homolog=n_structured,
+                        partial_train_structure_acknowledged=bool(missing and allow_partial_train_structure),
+                        mean_len_train_and_homolog=float(lengths[train].mean()),
+                        mean_lengths={track: lengths[folds].mean(axis=1).tolist() for track, folds in panels.items()})
+            write_json_with_sha256(index, meta)
+            return meta
 
 
 def can_stage(cell, inventory, min_tokens):
@@ -839,6 +1027,13 @@ def plan_grid(config, db, root, lengths, pool, cells, inventory, min_tokens):
 
 def materialize(config, db, root, lengths, pool, cells, *, min_tokens=MIN_CALIBRATION_TOKENS):
     _, labels, names, _, _ = pool
+    components = None
+    screen_path = root / "04_f_screen.npz"
+    if screen_path.exists():
+        with np.load(screen_path) as data:
+            components = data.get("component_ids")
+            if components is not None and not np.array_equal(data["folds"], pool[3]):
+                raise ValueError("F component metadata does not match the published partition")
     inventory = staged_cells(config)
     grid = [c for c in cells if c["role"] in ("calibration", SINGLETON_CONTROL) and can_stage(c, inventory, min_tokens)]
     plans = plan_grid(config, db, root, lengths, pool, grid, inventory, min_tokens)
@@ -852,7 +1047,8 @@ def materialize(config, db, root, lengths, pool, cells, *, min_tokens=MIN_CALIBR
         by_fold = [dict(group_rows(rows, labels)) for rows in held]
         families = dict(group_rows(train, labels)) if len(done) != len(blind) else {}
         for i, ids in enumerate(folds):
-            archive(seed_root / f"holdout_F_set{i}.npz", db, ids, labels, lengths, names)
+            archive(seed_root / f"holdout_F_set{i}.npz", db, ids, labels, lengths, names,
+                    component_ids=None if components is None else components[i])
         for cell, ids in chain(draws, blind_draws(config, blind, families, lengths, seed_idx, skip=done)):
             d = int(lengths[ids].sum())
             folder = root / cell_directory(cell["name"], seed_idx)
@@ -944,6 +1140,12 @@ def main():
     parser.add_argument("--study", type=Path, default=MMSEQS_CONFIG)
     parser.add_argument("--data-root", type=Path)
     parser.add_argument("--wave", choices=WAVES)
+    parser.add_argument("--stage-standalone-f", action="store_true",
+                        help="Build isolated and length-matched F views from an existing partition")
+    parser.add_argument("--allow-partial-train-structure", action="store_true",
+                        help="Acknowledge UniRef90 T/H rows without 3D coordinates when screening standalone F")
+    parser.add_argument("--len-matched-fold-size", type=int,
+                        help="Optional per-fold sequence count for F_len_matched (defaults to fold_size)")
     add_natural_arguments(parser)
     args = parser.parse_args()
     config = load_config(args.study)
@@ -951,7 +1153,15 @@ def main():
         config["data_root"] = str(args.data_root)
     if config["benchmark"] != "mmseqs_natural":
         parser.error("Select the unsupervised MMseqs study")
-    stage(natural_options(config, args), wave=args.wave, chunk_source=args.chunk_source, proxy=args.proxy)
+    config = natural_options(config, args)
+    if args.stage_standalone_f:
+        stage_standalone_f_splits(
+            config,
+            allow_partial_train_structure=args.allow_partial_train_structure,
+            len_matched_fold_size=args.len_matched_fold_size,
+        )
+    else:
+        stage(config, wave=args.wave, chunk_source=args.chunk_source, proxy=args.proxy)
 
 
 if __name__ == "__main__":

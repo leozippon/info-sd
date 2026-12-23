@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import json
 import math
+from pathlib import Path
 
 import numpy as np
 from scipy.optimize import least_squares
@@ -12,12 +14,15 @@ from scipy.stats import norm, spearmanr
 
 from .backbones import LADDER_RUNGS, backbone_parameter_count, ladder_config
 from .data import H_0, VOCAB_SIZE
-from .study import FROZEN_STUDIES, MIN_CALIBRATION_TOKENS, SEED_INDICES, SINGLETON_CONTROL
+from .evaluator import rescore_singleton_receipt_on_F
+from .study import FROZEN_STUDIES, MIN_CALIBRATION_TOKENS, SEED_INDICES, SINGLETON_CONTROL, read_sealed_json
 
 EPSILONS = (0.005, 0.01, 0.015, 0.02)
 ALPHA_BOUNDS = (0.02, 1.0)
 BETA_BOUNDS = (0.02, 1.0)
 MIN_GLOBAL_SCALE = 1e3
+SINGLETON_MIN_HEADROOM_RATIO = 5.0
+SINGLETON_REGRETS = (0.02, 0.01, 0.005)
 MIN_SIGNAL = 0.03
 DROP_FLOOR = 0.40  # bits/res
 MAX_SLICE_BASELINE = 150_000.0
@@ -62,7 +67,8 @@ def aggregate_multiseed_rungs(rung_records, *, loss_key="L_H_cal"):
             continue
         ladder = (row.get("dataset"), row.get("arch"), row.get("objective"))
         rung = row.get("rung", row["P_total"])
-        seed = row.get("seed", row.get("config", {}).get("seed", 0))
+        config = row.get("config", {})
+        seed = row.get("seed", config.get("seed", row.get("seed_idx", config.get("seed_idx", 0))))
         by_seed = groups.setdefault(ladder, {}).setdefault(rung, {})
         if seed in by_seed or any(r["P_total"] != row["P_total"] for r in by_seed.values()):
             raise ValueError("Duplicate seed or inconsistent parameter count for rung")
@@ -117,9 +123,9 @@ def _aggregate_ladder(rungs, loss_key="L_H_cal"):
             shift = float(np.mean([offsets[s] for s in by_seed]))
             merged[loss_key] -= shift
             if loss_key == "L_F_cal":
-                if "delta_h_global" in merged:
+                if merged.get("delta_h_global") is not None:
                     merged["delta_h_global"] += shift
-                if "delta_h_cluster" in merged:
+                if merged.get("delta_h_cluster") is not None:
                     merged["delta_h_cluster"] -= shift
             else:
                 for key in ("delta_h_cluster", "delta_h_reuse"):
@@ -389,16 +395,12 @@ def _observed_optimum(rows, *, loss_key="L_H_cal"):
     return dict(optimal_intervals=intervals, P_opt_low=low, P_opt_high=high)
 
 
-def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400, seed=0, fixed_width=None,
-                              loss_key="L_H_cal", vocab_size=VOCAB_SIZE):
-    entropy = math.log2(vocab_size)
-    rows = _eligible(rung_records, loss_key=loss_key)
-    global_loss = loss_key == "L_F_cal"
-    prediction_key = f"{loss_key}_hat"
+def _empty_saturation_fit(rows, loss_key):
+    """Keep observations and empty inference fields for any unresolved fit."""
     result = dict(
         n_rungs=len(rows),
         P_total=[r["P_total"] for r in rows],
-        **{prediction_key: None},
+        **{f"{loss_key}_hat": None},
         **_curve_metrics([], None),
         **_observed_optimum(rows, loss_key=loss_key),
         P_star_low=None,
@@ -424,10 +426,22 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         regret=None,
         rho_cluster=None,
     )
-    if global_loss:
+    if loss_key == "L_F_cal":
         result["delta_h_global_max"] = None
     result.update({"P_iso_0.01": None, "P_iso_0.02": None})
     result.update({f"P_sat_{eps}": None for eps in EPSILONS})
+    return result
+
+
+def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400, seed=0, fixed_width=None,
+                              loss_key="L_H_cal", vocab_size=VOCAB_SIZE, min_headroom_ratio=None):
+    if min_headroom_ratio is not None and not 0 < min_headroom_ratio < math.inf:
+        raise ValueError("Expected a positive finite headroom ratio")
+    entropy = math.log2(vocab_size)
+    rows = _eligible(rung_records, loss_key=loss_key)
+    global_loss = loss_key == "L_F_cal"
+    prediction_key = f"{loss_key}_hat"
+    result = _empty_saturation_fit(rows, loss_key)
     if len(rows) < max(4, min_rungs):
         return dict(result, status="refused_insufficient_rungs")
     top = rows[-1]["P_total"]
@@ -491,6 +505,19 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         result["first_rung_excess"] = float(params[4])
     elif excess is not None:
         result["overcapacity_drift"] = float(params[4])
+    knee = math.exp(center)
+
+    def check_headroom(estimate):
+        if min_headroom_ratio is None:
+            return estimate
+        estimate["headroom_ratio"] = top / knee
+        if top < min_headroom_ratio * knee:
+            lo = estimate["ci_lo"]
+            return dict(estimate, status="refused_insufficient_headroom", P_sat=None, P_knee=None, tau_s=w,
+                        P_sat_lower_bound=min(lo, knee) if lo is not None and math.isfinite(lo) else knee,
+                        P_sat_uncensored_estimate=knee)
+        return estimate
+
     if bootstrap_draws:
         rng = np.random.default_rng(seed)
         logs = []
@@ -519,13 +546,15 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
             draws = [v for v in logs if v <= x[-1]] + [np.inf] * above_ladder
             lower = np.quantile(draws, 0.025, method="inverted_cdf")
             ci_lo = math.exp(lower) if lower < x[-1] else top
-            return dict(result, status="refused_bootstrap_censored", ci_lo=ci_lo, P_sat_lower_bound=ci_lo)
+            return check_headroom(dict(result, status="refused_bootstrap_censored", ci_lo=ci_lo, P_sat_lower_bound=ci_lo))
         if len(logs) < max(20, int(0.4 * bootstrap_draws)):
-            return dict(result, status="refused_insufficient_bootstrap")
+            return check_headroom(dict(result, status="refused_insufficient_bootstrap"))
         result["ci_lo"], result["ci_hi"] = np.exp(np.quantile(logs, [0.025, 0.975])).tolist()
         q84, q16 = np.quantile(logs, [0.84134475, 0.15865525])
         result["se_ln_p_sat"] = float(max(1e-6, 0.5 * (q84 - q16)))
-    knee = math.exp(center)
+    result = check_headroom(result)
+    if "status" in result:
+        return result
     regret = y_raw - level
     for eps in EPSILONS:
         result[f"P_sat_{eps}"] = _scale_at_regret(params, x[0], eps)
@@ -979,6 +1008,9 @@ SINGLETON_CELL_FIELDS = (
     "dataset", "M", "n", "role", "full_spine", "D", "n_rungs", "P_max", "status", "P_star_global",
     "ci_lo", "ci_hi", "se_ln_p_sat", "P_sat_lower_bound", "P_sat_upper_bound", "L_F_cal_0", "L_F_cal_inf",
     "L_F_cal_min", "L_F_cal_at_P_max", "delta_tail_L_F_cal", "delta_h_global_max", "turning_bracket",
+    "P_sat_uncensored_estimate", "headroom_ratio", "P_eps", "free_width_P_star_global", "free_width_w",
+    "free_width_status", "n_native_F_receipts", "n_retroactive_F_receipts", "n_fallback_receipts",
+    "L_F_cal_min_h_selected", "P_star_global_h_selected", "delta_L_F_cal_f_minus_h",
 )
 
 
@@ -988,92 +1020,267 @@ def singleton_acquisition(m, p_0, p_inf, m_sat, gamma):
 
 
 def _singleton_plateau(rows, scope):
-    """Fit the constant and log trend first, then test for a resolved acquisition curve."""
-    result = dict(scope=scope, n_cells=len(rows), status="refused_insufficient_data", model=None)
-    if len(rows) < 2:
+    """Compare laws by a penalized log-scale information criterion with one-sided censoring penalties."""
+    exact = [r for r in rows if r.get("status", "ok") == "ok" and r.get("P_star_global") is not None]
+    right = [r for r in rows if r.get("P_sat_lower_bound") is not None]
+    left = [r for r in rows if r.get("P_sat_upper_bound") is not None]
+    n = len(exact)
+    rows = exact + right + left
+    sigma_censor = 0.15
+    models = {name: dict(status="refused_insufficient_data") for name in ("constant", "power_law", "saturating_hill")}
+    result = dict(scope=scope, n_cells=len(rows), n_resolved=n, n_censored_right=len(right), n_censored_left=len(left),
+                  criterion_note=("The aic field reports a penalized log-scale information criterion (chi2 + 2k). "
+                                  "Censored scales contribute squared one-sided residuals "
+                                  f"(log-scale error {sigma_censor}) in place of a censored likelihood."),
+                  censored_consistent=None, status="refused_insufficient_data", model=None, models=models)
+    if n < 2:
         return result
-    if any(r["se_ln_p_sat"] is None for r in rows):
+    if any(r.get("se_ln_p_sat") is None for r in exact):
         return dict(result, status="refused_missing_uncertainty")
-    p, sigma = _measurements(rows, "P_star_global")
+    p, sigma = _measurements(exact, "P_star_global")
     m = np.asarray([r["M"] for r in rows])
     x, y = np.log(m), np.log(p)
-    weights = sigma**-2
-    center = float(np.average(y, weights=weights))
-    se = 1 / math.sqrt(weights.sum())
-    chi2 = float(np.sum(weights * (y - center)**2))
-    dof = len(rows) - 1
-    result.update(P_star_global_inf=math.exp(center), se_ln_p_star_global_inf=se,
-                  ci_lo=math.exp(center - 1.96 * se), ci_hi=math.exp(center + 1.96 * se),
-                  chi2=chi2, dof=dof, chi2_dof=chi2 / dof)
+    lower = np.log([r["P_sat_lower_bound"] for r in right])
+    upper = np.log([r["P_sat_upper_bound"] for r in left])
 
-    design = np.column_stack([np.ones_like(x), x]) / sigma[:, None]
-    theta, _, rank, _ = np.linalg.lstsq(design, y / sigma, rcond=None)
-    if rank < 2:
+    def errors(pred):
+        return np.concatenate(((pred[:n] - y) / sigma,
+                               np.maximum(0, lower - pred[n:n + len(right)]) / sigma_censor,
+                               np.maximum(0, pred[n + len(right):] - upper) / sigma_censor))
+
+    def record(name, fit, pred, **params):
+        chi2 = float(fit.fun @ fit.fun)
+        dof = len(rows) - len(fit.x)
+        models[name] = dict(status="ok", **params, chi2=chi2, dof=dof, chi2_dof=chi2 / dof if dof else None,
+                            aic=chi2 + 2 * len(fit.x), censored_consistent=bool(np.all(fit.fun[n:] <= 1e-8)),
+                            r2_log=_r2(y, pred[:n], sigma) if np.ptp(y) else None,
+                            predictions=np.exp(pred).tolist())
+
+    def plateau(fit):
+        center = float(fit.x[0])
+        se = _parameter_se(fit.jac, fit.fun, 0)
+        return dict(P_star_global_inf=math.exp(center), se_ln_p_star_global_inf=se,
+                    ci_lo=math.exp(center - 1.96 * se), ci_hi=math.exp(center + 1.96 * se))
+
+    center = np.average(y, weights=sigma**-2)
+    flat = least_squares(lambda t: errors(np.full(len(m), t[0])), [center])
+    record("constant", flat, np.full(len(m), flat.x[0]), **plateau(flat))
+    if len(np.unique(m[:n])) < 2:
         return dict(result, status="refused_unidentified")
-    a, alpha = theta.tolist()
-    alpha_se = _parameter_se(design, design @ theta - y / sigma, 1)
-    result.update(status="ok", model="constant", a=a, alpha_global=alpha, alpha_global_se=alpha_se,
-                  alpha_global_ci_lo=alpha - 1.96 * alpha_se, alpha_global_ci_hi=alpha + 1.96 * alpha_se,
-                  r2_log=_r2(y, a + alpha * x, sigma) if np.ptp(y) else None)
-    if scope == "tail_131k" or len(np.unique(m)) < 4 or chi2 / dof <= 2 or alpha <= 0:
-        return result
+    power = least_squares(lambda t: errors(t[0] + t[1] * x), [center, 0.0])
+    a, alpha = power.x.tolist()
+    alpha_se = _parameter_se(power.jac, power.fun, 1)
+    result.update(a=a, alpha_global=alpha, alpha_global_se=alpha_se,
+                  alpha_global_ci_lo=alpha - 1.96 * alpha_se, alpha_global_ci_hi=alpha + 1.96 * alpha_se)
+    record("power_law", power, a + alpha * x, a=a, alpha_global=alpha)
 
-    # Fit log(P_inf) directly for its uncertainty, with P_0/P_inf constrained to (0, 1).
     def unpack(theta):
         p_inf, fraction, m_sat, gamma = np.exp(theta).tolist()
         return p_inf * fraction, p_inf, m_sat, gamma
 
+    def hill(theta):
+        return np.log(singleton_acquisition(m, *unpack(theta)))
+
+    if len(np.unique(m)) >= 4:
+        extrema = np.concatenate((y, lower, upper))
+        bounds = np.array([[extrema.min(), -50, x.min(), -7], [extrema.max() + 5, 0, x.max(), 7]])
+        starts = [[extrema.max(), max(-50, extrema.min() - extrema.max()), mid, math.log(steepness)]
+                  for mid in np.quantile(x, [0.35, 0.7]) for steepness in (1, 4)]
+        fit = _fit_scale_parameters(lambda theta: errors(hill(theta)), starts, bounds)
+        if (fit is None or _pinned(fit, bounds) or np.linalg.matrix_rank(fit.jac) < 4
+                or 1.96 * _parameter_se(fit.jac, fit.fun, 0) >= np.ptp(extrema)):
+            models["saturating_hill"] = dict(status="refused_unidentified")
+        else:
+            p_0, _, m_sat, gamma = unpack(fit.x)
+            record("saturating_hill", fit, hill(fit.x), P_0=p_0, M_sat=m_sat, gamma=gamma, **plateau(fit))
+    best = min(models, key=lambda name: models[name].get("aic", math.inf))
+    return dict(result, model=best, **models[best])
+
+
+def _singleton_width(ladders):
+    """Jointly profile ordered F endpoints over one width and one log matched scale per ladder."""
+    if not ladders:
+        return None
+    variance = _seed_variance(ladders, "SEM_F")
+    index, x, y, sigma, anchor, _ = _stack_ladders([(None, r) for r in ladders], variance, loss_key="L_F_cal")
+    floor = _transition_floor(x)
+
     def residual(theta):
-        return (np.log(singleton_acquisition(m, *unpack(theta))) - y) / sigma
+        w = math.exp(theta[0])
+        phi = _phi(x, np.exp(theta[1:])[index], w, anchor)
+        top, level = _profile_endpoints(phi, y, sigma, index)
+        errors = (level[index] + (top - level)[index] * phi - y) / sigma
+        return np.append(errors, max(0, (floor / w) ** 2 - 1))
 
-    bounds = np.array([[y.min(), -50, x.min(), -7], [y.max() + 5, 0, x.max(), 7]])
-    starts = [[y.max(), max(-50, y.min() - y.max()), mid, math.log(steepness)]
-              for mid in np.quantile(x, [0.35, 0.7]) for steepness in (1, 4)]
+    low = np.log([r[0]["P_total"] for r in ladders])
+    high = np.log([r[-1]["P_total"] for r in ladders])
+    bounds = (np.r_[math.log(0.03), low], np.r_[math.log(5), high + 3])
+    starts = [np.r_[math.log(w), low + q * (high - low)] for w, q in ((0.5, 0.5), (0.2, 0.2), (1.0, 0.8))]
     fit = _fit_scale_parameters(residual, starts, bounds)
-    # Three extra parameters cost six AIC units. Require an interior, identifiable turnover.
-    if (fit is None or chi2 - 2 * fit.cost <= 6 or _pinned(fit, bounds)
-            or np.linalg.matrix_rank(fit.jac) < 4):
-        return result
-    p_0, p_inf, m_sat, gamma = unpack(fit.x)
-    se = _parameter_se(fit.jac, fit.fun, 0)
-    if not math.isfinite(se) or 1.96 * se >= np.ptp(y):
-        return result
-    predicted = singleton_acquisition(m, p_0, p_inf, m_sat, gamma)
-    dof = len(rows) - 4
-    return dict(result, model="saturating_hill", P_0=p_0, M_sat=m_sat, gamma=gamma,
-                P_star_global_inf=p_inf, se_ln_p_star_global_inf=se,
-                ci_lo=p_inf * math.exp(-1.96 * se), ci_hi=p_inf * math.exp(1.96 * se),
-                chi2=2 * fit.cost, dof=dof, chi2_dof=2 * fit.cost / dof if dof else None,
-                r2_log=_r2(y, np.log(predicted), sigma), predictions=predicted.tolist())
+    if fit is None or _bound_mask(fit, bounds)[0] or not np.any(np.abs(fit.jac[:-1, 0]) > 1e-8):
+        return None
+    return math.exp(fit.x[0])
 
 
-def analyze_singleton_global_track(items, *, bootstrap_draws=400, min_rungs=8):
-    """Infer global knees from F alone, keeping censored and unfinished ladders in the table."""
-    cells = []
-    for item in sorted((r for r in items if r.get("n") == 1), key=lambda r: r["M"]):
-        rows = aggregate_multiseed_rungs(item["rungs"], loss_key="L_F_cal")
-        # The study analyzer can supply the free-width F fit it just computed for a control.
-        fit = item.get("global_fit") or estimate_saturation_scale(
-            [dict(D=item.get("D")) | r for r in rows], loss_key="L_F_cal",
-            min_rungs=min_rungs, bootstrap_draws=bootstrap_draws,
-        )
-        minimum = min((r["L_F_cal"] for r in rows), default=None)
-        last = rows[-1]["L_F_cal"] if rows else None
+def _singleton_crossing(p, loss, threshold, *, require_tail=False):
+    """First crossing of a nonincreasing envelope, interpolating linearly in log P."""
+    if loss[-1] > threshold:
+        return dict(P=None, status="right_censored", censored=True, side="right", P_lower_bound=float(p[-1]))
+    loss = np.asarray(loss)
+    hit = int(np.searchsorted(-loss, -threshold))
+    if hit == 0 and loss[0] < threshold:
+        return dict(P=None, censored=True, side="left", P_upper_bound=p[0])
+    if hit == 0:
+        value = p[0]
+    else:
+        fraction = (loss[hit - 1] - threshold) / (loss[hit - 1] - loss[hit])
+        value = p[hit - 1] * (p[hit] / p[hit - 1]) ** fraction
+    if require_tail and hit == len(loss) - 1:
+        return dict(P=None, status="unconfirmed_final_interval", censored=True, side=None,
+                    P_unconfirmed=float(value), P_lower_bound=None)
+    return dict(P=float(value), censored=False, side=None)
+
+
+def _iso_loss_contours(ladders):
+    """Choose common levels inside the pooled transition band and retain out-of-range cells."""
+    if not ladders:
+        return []
+    # Near-flat shelves still contribute bounds, but should not set the
+    # transition band. Prefer levels crossed by every informative ladder.
+    bands = [(loss[-1], loss[0]) for _, _, loss in ladders if loss[0] - loss[-1] >= MIN_SIGNAL]
+    if not bands:
+        return []
+    ends, starts = zip(*bands)
+    low, high = max(ends), min(starts)
+    if high - low < 0.03:  # Less than six 0.005 bits/res intervals in common.
+        low, high = min(ends), max(starts)
+    levels = np.unique(np.round(np.linspace(low, high, 8)[1:-1] * 200) / 200)
+    contours = []
+    for ell in levels:
+        points = [dict(M=item["M"], dataset=item["dataset"], **_singleton_crossing(p, loss, ell))
+                  for item, p, loss in ladders]
+        valid = [row for row in points if not row["censored"]]
+        slope = None
+        if len({row["M"] for row in valid}) >= 2:
+            slope = float(np.polyfit(np.log([r["M"] for r in valid]), np.log([r["P"] for r in valid]), 1)[0])
+        contours.append(dict(ell=float(ell), points=points, slope=slope))
+    return contours
+
+
+def _singleton_summary(cells):
+    large = [r for r in cells if r["M"] >= 4096]
+    fits = {"large_M": _singleton_plateau(large, "large_M"), "all": _singleton_plateau(cells, "all")}
+    tail = [r for r in large if r["M"] >= SINGLETON_TAIL_MIN_M]
+    if len(tail) >= 2:
+        fits["tail_131k"] = dict(_singleton_plateau(tail, "tail_131k"), M_min=SINGLETON_TAIL_MIN_M)
+    return dict(cells=cells, plateau_fits=fits, plateau_fit=fits["large_M" if fits["large_M"]["n_resolved"] >= 2 else "all"])
+
+
+def _singleton_cells(ladders, min_rungs, bootstrap_draws, control_fits=None):
+    options = dict(loss_key="L_F_cal", min_rungs=min_rungs, min_headroom_ratio=SINGLETON_MIN_HEADROOM_RATIO)
+    free = [estimate_saturation_scale(rows, bootstrap_draws=0, **options) for _, rows in ladders]
+    width = _singleton_width([rows for (_, rows), fit in zip(ladders, free)
+                              if fit["status"] in ("ok", "refused_insufficient_headroom", "refused_unsaturated")])
+    cells, curves = [], []
+    for (item, rows), diagnostic in zip(ladders, free):
+        if width is not None:
+            fit = estimate_saturation_scale(rows, bootstrap_draws=bootstrap_draws, fixed_width=width, **options)
+        elif diagnostic["status"] == "ok":
+            fit = dict(_empty_saturation_fit(rows, "L_F_cal"), status="refused_unidentified")
+        else:
+            fit = diagnostic
+        if control_fits is not None and item.get("role") == SINGLETON_CONTROL:
+            control_fits[item["dataset"]] = dict(fit, rungs=rows)
+        loss = np.array([r["L_F_cal"] for r in rows])
+        minimum = float(loss.min()) if rows else None
+        last = float(loss[-1]) if rows else None
+        regret = {str(eps): dict(observed=None, fitted=None) for eps in SINGLETON_REGRETS}
+        if rows:
+            p = fit["P_total"]
+            envelope = np.minimum.accumulate(loss)
+            se = np.asarray([_rung_se(r, "L_F_cal") or 0 for r in rows])
+            curves.append((item, p, _pav(loss, 1 / (se**2 + 0.001**2))))
+            for eps in SINGLETON_REGRETS:
+                fitted = None
+                if fit["status"] == "ok":
+                    value = fit[f"P_sat_{eps}"]
+                    if value > p[-1]:
+                        fitted = dict(P=None, censored=True, side="right", P_lower_bound=p[-1])
+                    elif fit["L_inf"] + eps > fit["L_0"]:
+                        fitted = dict(P=None, censored=True, side="left", P_upper_bound=p[0])
+                    else:
+                        fitted = dict(P=value, censored=False, side=None)
+                observed = _singleton_crossing(p, envelope, minimum + eps, require_tail=True)
+                regret[str(eps)] = dict(observed=observed, fitted=fitted)
         cell = dict(
             fit, dataset=item["dataset"], M=item["M"], n=1, role=item.get("role", "calibration"),
             full_spine=item.get("full_spine", False), D=item.get("D"),
             P_max=rows[-1]["P_total"] if rows else None, P_star_global=fit["P_sat"],
             L_F_cal_0=fit["L_0"], L_F_cal_inf=fit["L_inf"], L_F_cal_min=minimum, L_F_cal_at_P_max=last,
-            delta_tail_L_F_cal=last - minimum if rows else None,
+            delta_tail_L_F_cal=last - minimum if rows else None, P_eps=regret,
+            free_width_P_star_global=diagnostic["P_sat"] or diagnostic.get("P_sat_uncensored_estimate"),
+            free_width_w=diagnostic["tau_s"],
+            free_width_status=diagnostic["status"],
         )
-        cells.append({key: cell[key] for key in SINGLETON_CELL_FIELDS})
-    resolved = [r for r in cells if r["status"] == "ok" and r["P_star_global"] is not None]
-    large = [r for r in resolved if r["M"] >= 4096]
-    fits = {"large_M": _singleton_plateau(large, "large_M"), "all": _singleton_plateau(resolved, "all")}
-    tail = [r for r in large if r["M"] >= SINGLETON_TAIL_MIN_M]
-    if len(tail) >= 2:
-        fits["tail_131k"] = dict(_singleton_plateau(tail, "tail_131k"), M_min=SINGLETON_TAIL_MIN_M)
-    return dict(cells=cells, plateau_fits=fits, plateau_fit=fits["large_M" if len(large) >= 2 else "all"])
+        cells.append({key: cell.get(key) for key in SINGLETON_CELL_FIELDS})
+    return width, cells, curves
+
+
+def _paired_selection_delta(rows):
+    """Compare minima of rung means using the same measured seeds for both selections."""
+    pairs = defaultdict(list)
+    for row in rows:
+        f, h = row.get("L_F_cal"), row.get("L_F_cal_h_selected")
+        if f is not None and h is not None and row.get("calibration_status", row.get("status", "ok")) == "ok":
+            pairs[row.get("rung", row["P_total"])].append((f, h))
+    if not pairs:
+        return None
+    best_f, best_h = np.min([np.mean(values, axis=0) for values in pairs.values()], axis=0)
+    return float(best_f - best_h)
+
+
+def analyze_singleton_global_track(items, *, bootstrap_draws=400, min_rungs=8, control_fits=None):
+    """Fit F-selected singleton ladders and independently report legacy H-selected measurements."""
+    primary, legacy, diagnostics = [], [], []
+    for item in sorted((r for r in items if r.get("n") == 1), key=lambda r: r["M"]):
+        rows = [r if "f_selection_source" in r else rescore_singleton_receipt_on_F(r) for r in item["rungs"]]
+        sources = Counter(r["f_selection_source"] for r in rows)
+        diagnostics.append(dict(
+            delta_L_F_cal_f_minus_h=_paired_selection_delta(rows),
+            n_native_F_receipts=sources["native_F"],
+            n_retroactive_F_receipts=sources["retroactive_screening_F"] + sources["trajectory_F"],
+            n_fallback_receipts=sources["receipt_fallback"],
+        ))
+
+        def aggregate(records):
+            return [dict(D=item.get("D")) | r for r in _eligible(records, loss_key="L_F_cal")]
+
+        primary.append((item, aggregate(rows)))
+        historical = []
+        for old, view in zip(item["rungs"], rows):
+            if view.get("L_F_cal_h_selected") is None:
+                continue
+            if "f_selection_source" in old:
+                se = old.get("L_F_cal_se_h_selected")
+                old = dict(old, L_F_cal=old["L_F_cal_h_selected"], L_F_cal_se=se, SE_3_F=se, selected_folds=None)
+            historical.append(old)
+        if historical:
+            legacy.append((item, aggregate(historical)))
+
+    width, cells, curves = _singleton_cells(primary, min_rungs, bootstrap_draws, control_fits)
+    h_width, historical, _ = _singleton_cells(legacy, min_rungs, bootstrap_draws)
+    comparisons = {r["dataset"]: r for r in historical}
+    for cell, diagnostic in zip(cells, diagnostics):
+        prior = comparisons.get(cell["dataset"], {})
+        cell.update(diagnostic, L_F_cal_min_h_selected=prior.get("L_F_cal_min"),
+                    P_star_global_h_selected=prior.get("P_star_global"))
+    free = [dict(M=c["M"], dataset=c["dataset"], P_star_global=c["free_width_P_star_global"],
+                 status=c["free_width_status"], w=c["free_width_w"]) for c in cells]
+    return dict(_singleton_summary(cells), selection_tier="F", w_shared=width, free_width_cells=free,
+                h_selected=dict(_singleton_summary(historical), w_shared=h_width),
+                iso_loss_contours=_iso_loss_contours(curves),
+                **{key: sum(r[key] for r in diagnostics)
+                   for key in ("n_native_F_receipts", "n_retroactive_F_receipts", "n_fallback_receipts")})
 
 
 def _tracking_stats(rows):
@@ -1341,16 +1548,17 @@ def _seed_variance(ladders, sem_key="SEM"):
     return float(np.median(estimates)) if estimates else 0.0
 
 
-def _surface_rows(rows, seed_variance=0.0):
+def _surface_rows(rows, seed_variance=0.0, *, loss_key="L_H_cal"):
     if not rows:
         raise ValueError("No calibrated rungs")
-    raw = np.array([r["L_H_cal"] for r in rows], float)
-    se = np.array([r.get("SE_3", r.get("SE")) for r in rows], float)
+    raw = np.array([r[loss_key] for r in rows], float)
+    se = np.array([_rung_se(r, loss_key) for r in rows], float)
     x = np.log([r["P_total"] for r in rows])
     if not np.all(np.isfinite(raw + se + x)) or np.any(se < 0):
         raise ValueError("Invalid surface measurements")
     env, sigma = _suppress_overcapacity_rebound(raw, np.hypot(se, 0.001))
-    return rows, x, env, _seed_adjusted_sigma(rows, sigma, seed_variance)
+    sem = "SEM_F" if loss_key == "L_F_cal" else "SEM"
+    return rows, x, env, _seed_adjusted_sigma(rows, sigma, seed_variance, sem)
 
 
 def _seed_adjusted_sigma(rows, sigma, seed_variance, sem_key="SEM"):
@@ -1451,6 +1659,9 @@ def pruned_top_rungs(item, rows, *, fit=None):
     if not prefix or prefix[-1].get("P_total", 0) < MIN_PRUNING_P or len(prefix) == len(LADDER_RUNGS):
         return ()
     remaining = LADDER_RUNGS[len(prefix):]
+    # A configured extension must be measured before certifying the rest of the tail.
+    if control and item.get("extended_max_rung") in remaining:
+        return ()
     if any(r.get("rung") in remaining and (control or r.get("n_seeds", 0) >= len(SEED_INDICES)) for r in rows):
         return ()  # A hole below a completed rung must be filled first.
     if fit is None:
@@ -1462,7 +1673,7 @@ def pruned_top_rungs(item, rows, *, fit=None):
     if fit["status"] != "ok" or fit.get("overcapacity_drift"):
         return ()
     upper = max(fit["P_sat"], fit.get("P_star_high") or 0, fit.get("ci_hi") or 0)
-    if not 0 < 5 * upper <= prefix[-1]["P_total"]:
+    if not 0 < SINGLETON_MIN_HEADROOM_RATIO * upper <= prefix[-1]["P_total"]:
         return ()
     return tuple(rung for rung in remaining if rung in TOP_RUNGS)
 
@@ -1503,8 +1714,8 @@ def _calibration_ladders(dataset_records):
     return [(item, rows) for item, rows in eligible if not _unfinished(item, rows, tops[item.get("alpha")])]
 
 
-def _stack_ladders(eligible, variance=0.0):
-    ladders = [_surface_rows(rows, variance) for _, rows in eligible]
+def _stack_ladders(eligible, variance=0.0, *, loss_key="L_H_cal"):
+    ladders = [_surface_rows(rows, variance, loss_key=loss_key) for _, rows in eligible]
     sizes = np.array([len(r[0]) for r in ladders])
     index = np.repeat(np.arange(len(ladders)), sizes)
     x, y, sigma = (np.concatenate(column) for column in list(zip(*ladders))[1:])
@@ -1667,7 +1878,11 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill", g
             identified &= len(np.unique(informative, axis=0)) >= len(spec) - 1
         exponent = next((k for k in ("alpha", "beta") if k in parameters), None)
         exponent_index = list(parameters).index(exponent) if exponent else None
-        at_bound = [name for name, hit in zip(parameters, _bound_mask(result, (lower, upper), exponent_index)) if hit]
+        pinned = _bound_mask(result, (lower, upper), exponent_index)
+        # A negligible global contribution is physical, just like a zero slice intercept.
+        if form == "clustered_hill" and global_scale_prior is None and result.x[0] - lower[0] <= 1e-5:
+            pinned[0] = False
+        at_bound = [name for name, hit in zip(parameters, pinned) if hit]
         report = dict(params=params, at_bound=at_bound, pinned=bool(at_bound),
                       **_surface_metrics(eligible, scale, p_min, phi),
                       status="ok" if identified else "refused_unidentified",
@@ -1833,7 +2048,8 @@ def compare_capacity_surfaces(calibration, blind, *, clustered_hill=None, global
     return results
 
 
-DEMAND_SURFACE_SCALES = ("K_global_over_c", "c", "eta", "w")
+DEMAND_P_REF = 10_000_000.0
+DEMAND_SURFACE_SCALES = ("P_0", "K_global_over_c", "C_ref_bits", "c_at_P_ref", "eta", "w")
 
 
 def _demand_inputs(eligible):
@@ -1956,10 +2172,9 @@ def fit_demand_capacity_surface(dataset_records, *, linear=False, post_ignition=
 def _fit_demand_ladders(eligible, linear):
     """Fit eligible rungs to the canonical saturation curve driven by analytical cluster demand.
 
-    ``L_hat(P) = L_inf + (L_0 - L_inf) phi(P; P*, w, P_min)`` with ``P* = K_global / c + (K_cluster_true / c)^(1/eta)``.
-    Here ``eta`` is the capacity-scaling exponent of the architecture, not the supply-demand ratio:
-    the parameters beyond ``K_global / c`` supply ``c (P - K_global / c)^eta`` bits, so ``eta = 1`` is the
-    linear matched scale ``P* = (K_global + K_cluster_true) / c`` and ``linear=True`` fixes it. The collapse
+    ``P* = P_0 + P_ref (K_cluster_true / C_ref_bits)^(1/eta)`` inverts
+    ``K_pred(P) = C_ref_bits (max(P - P_0, 0) / P_ref)^eta``. Here ``eta`` denotes the dimensionless
+    capacity exponent. Only the linear model has a constant capacity in bits per parameter. The collapse
     fit concentrates each cell's ``(L_0, L_inf)`` out by WLS. The joint fit predicts the floor from the
     cell's analytical saturation ``s = K_cluster_true / K_cluster_prior`` as ``L_inf = L_unsaturated - g_cluster s``
     and keeps only ``L_0`` free. Pool seed variance only within the selected cells.
@@ -1971,8 +2186,8 @@ def _fit_demand_ladders(eligible, linear):
         return dict(result, status="refused_insufficient_data")
     variance = _seed_variance(rows for _, rows in eligible)
     index, x, y, sigma, anchor, p_min = _stack_ladders(eligible, variance)
-    spec = dict(K_global_over_c=(max(2 * p_min, MIN_GLOBAL_SCALE), MIN_GLOBAL_SCALE, 1e10),
-                c=(0.1, 1e-6, 1e6), w=(0.5, 0.03, 5))
+    spec = dict(P_0=(max(2 * p_min, MIN_GLOBAL_SCALE), MIN_GLOBAL_SCALE, 1e10),
+                C_ref_bits=(0.1 * DEMAND_P_REF, 1e-6 * DEMAND_P_REF, 1e6 * DEMAND_P_REF), w=(0.5, 0.03, 5))
     if not linear:
         spec["eta"] = (1, 0.2, 5)
     floor = dict(L_unsaturated=(4, 0.01, H_0 + 0.5), g_cluster=(1, 1e-6, H_0))
@@ -1985,7 +2200,7 @@ def _fit_demand_ladders(eligible, linear):
 
         def solve(theta):
             params = dict(zip(parameters, np.exp(theta).tolist()))
-            scale = params["K_global_over_c"] + (demand / params["c"]) ** (1 / params.get("eta", 1))
+            scale = params["P_0"] + DEMAND_P_REF * (demand / params["C_ref_bits"]) ** (1 / params.get("eta", 1))
             phi = _phi(x, scale[index], params["w"], anchor)
             floors = params["L_unsaturated"] - params["g_cluster"] * saturation if joint else None
             top, floors = _profile_endpoints(phi, y, sigma, index, floors)
@@ -1993,7 +2208,7 @@ def _fit_demand_ladders(eligible, linear):
 
         starts = [np.log([warm[k] for k in parameters])] if warm else []
         for c in (0.01, 0.1, 1, 10):
-            start = dict(zip(parameters, initial), c=math.log(c))
+            start = dict(zip(parameters, initial), C_ref_bits=math.log(c * DEMAND_P_REF))
             starts.append(list(start.values()))
         candidates = []
         for start in starts:
@@ -2013,8 +2228,11 @@ def _fit_demand_ladders(eligible, linear):
         chi2 = float(residual @ residual)
         identified = dof > 0 and singular[-1] > singular[0] * 1e-8
         at_bound = [name for name, hit in zip(parameters, _bound_mask(best, (lower, upper))) if hit]
+        params.update(K_global_over_c=params["P_0"], P_ref=DEMAND_P_REF, c_at_P_ref=params["C_ref_bits"] / DEMAND_P_REF)
+        if linear:
+            params.update(eta=1.0, c=params["c_at_P_ref"])
         report = dict(status="ok" if identified else "refused_unidentified",
-                      params=dict(params, eta=params.get("eta", 1.0)),
+                      params=params,
                       at_bound=at_bound, pinned=bool(at_bound), **_curve_metrics(y, y + residual * sigma),
                       **_surface_metrics(eligible, scale, p_min, phi),
                       chi2=chi2, dof=dof, P_star=dict(zip(names, scale.tolist())),
@@ -2026,6 +2244,13 @@ def _fit_demand_ladders(eligible, linear):
                 name: dict(se=float(params[name] * error), ci95=interval.tolist())
                 for name, error, interval in zip(parameters, se, intervals.T) if name in DEMAND_SURFACE_SCALES
             }
+            uncertainty = report["uncertainty"]
+            uncertainty["K_global_over_c"] = uncertainty["P_0"]
+            capacity = uncertainty["C_ref_bits"]
+            uncertainty["c_at_P_ref"] = dict(se=capacity["se"] / DEMAND_P_REF,
+                                              ci95=[v / DEMAND_P_REF for v in capacity["ci95"]])
+            if linear:
+                uncertainty["c"] = uncertainty["c_at_P_ref"]
         return report
 
     collapse = fit(False)
@@ -2057,3 +2282,41 @@ def compare_demand_capacity_surfaces(dataset_records, *, post_ignition=False):
                            rmse_free=report["rmse"], rmse_linear=nested["rmse"],
                            chi2_free=report["chi2"], chi2_linear=nested["chi2"])
     return dict(free=free, linear=linear, eta_test=tests)
+
+
+def summarize_supply_measurement(supply_dir):
+    """Summarize recorded plateau decisions with at least 1.5 times the measured capacity in data."""
+    groups = {}
+    for path in sorted(Path(supply_dir).glob("supply_c_inf_*.json")):
+        row = read_sealed_json(path) if path.with_suffix(".json.sha256").exists() else json.loads(path.read_text())
+        capacity = float(row["c_inf"]) if row.get("c_inf") is not None else None
+        ceiling = row.get("D_H0_over_P")
+        if ceiling is None and row.get("D") and row.get("H_0") and row.get("P"):
+            ceiling = row["D"] * row["H_0"] / row["P"]
+        if ((capacity is not None and not 0 <= capacity < math.inf)
+                or (ceiling is not None and not 0 <= ceiling < math.inf)):
+            raise ValueError(f"Invalid supply measurement in {path.name}")
+        reasons = []
+        if row.get("converged_plateau") is not True or row.get("plateau") is False:
+            reasons.append("budget_unconverged")
+        if row.get("headroom_verified") is False or (
+                ceiling is not None and capacity is not None and ceiling < 1.5 * capacity):
+            reasons.append("data_starved")
+        elif ceiling is None and row.get("headroom_verified") is not True:
+            reasons.append("unknown_headroom")
+        if capacity is None and not reasons:
+            raise ValueError(f"Missing converged capacity in {path.name}")
+        group = groups.setdefault(row["objective"], dict(converged_rungs=[], filtered_rungs=[]))
+        rung = dict(source=path.name, n_layers=row.get("n_layers"), P=row.get("P"), c_inf=capacity,
+                    D_H0_over_P=ceiling)
+        if reasons:
+            group["filtered_rungs"].append(dict(rung, exclusion_reasons=reasons))
+        else:
+            group["converged_rungs"].append(rung)
+    if not groups:
+        raise ValueError("No supply measurements found")
+    for group in groups.values():
+        values = [r["c_inf"] for r in group["converged_rungs"]]
+        group["canonical_c_inf"] = dict(median=float(np.median(values)) if values else None,
+                                        mean=float(np.mean(values)) if values else None)
+    return dict(by_objective=groups)

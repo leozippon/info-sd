@@ -180,11 +180,12 @@ def test_blind_scores_use_only_endpoint_anchors_and_export_signed_errors(tmp_pat
         assert float(row[key]) == score[key] == target[key]
 
 
-def test_surface_forms_share_normalized_cells_and_score_knees_on_grid():
+@pytest.mark.parametrize("baseline", [2000, law.MIN_GLOBAL_SCALE])
+def test_surface_forms_share_normalized_cells_and_score_knees_on_grid(baseline):
     def dataset(m, n):
         t = (law.effective_depth(n, m, 0.8, n_50=16, k=2) - 1) ** 2
         share = t / (t + 15**2)
-        scale = 2000 + 6e4 * (m * share) ** 0.8
+        scale = baseline + 6e4 * (m * share) ** 0.8
         # The n=4 ladders drop by just 0.025, below the observed signal threshold.
         floor = 4.075 if n == 4 else 3.9 - 0.6 * share
         rungs = [dict(P_total=p, SE=0.002, L_H_cal=canonical_loss(p, scale, 0.4, 4.1, floor, 5.6e4))
@@ -202,7 +203,7 @@ def test_surface_forms_share_normalized_cells_and_score_knees_on_grid():
     collapse = fit["collapse"]
     # P_min anchors the loss and does not set the lower bound of the global scale.
     assert collapse["status"] == "ok" and not collapse["pinned"]
-    assert collapse["params"]["K_global_over_c"] == pytest.approx(2000, rel=1e-4)
+    assert collapse["params"]["K_global_over_c"] == pytest.approx(baseline, rel=1e-4)
     assert fit["P_min"] == pytest.approx(5.6e4)
     assert collapse["rmse"] < 1e-7
     assert collapse["r2_log_p_star"] == pytest.approx(1)
@@ -459,7 +460,7 @@ def _demand_cells(eta, noise=0.0):
         for m in (8, 64, 512):
             for n, s in ((1, 0.0), (8, 0.25), (64, 0.8), (512, 1.0)):
                 k = 3600 * m**alpha * s
-                scale = 6e4 + (k / 0.35) ** (1 / eta)
+                scale = 6e4 + 1e7 * (k / (0.35 * 1e7 ** eta)) ** (1 / eta)
                 level = 3.9 - 1.1 * s
                 # Ladders of the most demanding cells end below their matched scale.
                 top = 1e6 if scale > 3e6 else 4.4e8
@@ -471,7 +472,9 @@ def _demand_cells(eta, noise=0.0):
 
 
 def test_demand_surface_recovers_capacity_exponent_excluding_unfinished_cells():
-    planted = dict(K_global_over_c=6e4, c=0.35, eta=0.8, w=0.45)
+    reference = 0.35 * 1e7**0.8
+    planted = dict(P_0=6e4, K_global_over_c=6e4, P_ref=1e7, C_ref_bits=reference,
+                   c_at_P_ref=reference / 1e7, eta=0.8, w=0.45)
     cells = _demand_cells(0.8)
     unsaturated = [c for c in cells if c["scale"] > c["rungs"][-1]["P_total"]]
     assert len(unsaturated) >= 3
@@ -565,7 +568,8 @@ def test_linear_demand_surface_is_accepted_when_capacity_scales_linearly():
         assert test["linear_within_ci95"] and abs(test["eta"] - 1) < 0.05
         assert test["z_linear"] == pytest.approx(math.log(test["eta"]) * test["eta"] / test["eta_se"])
         report = result["linear"][kind]
-        assert report["params"]["c"] == pytest.approx(0.35, rel=0.1)
+        assert report["params"]["c"] == report["params"]["c_at_P_ref"] == pytest.approx(0.35, rel=0.1)
+        assert report["uncertainty"]["c"] == report["uncertainty"]["c_at_P_ref"]
         low, high = report["uncertainty"]["c"]["ci95"]
         assert low < 0.35 < high and report["rmse"] < 0.004
 
@@ -696,16 +700,18 @@ def test_analysis_shares_calibrated_width_with_context_and_blind_ladders(tmp_pat
     point, = extended["singleton_global_track"]["cells"]
     assert point["P_star_global"] == control["P_sat"] == pytest.approx(2e6)
 
-    # Two independent F controls identify a flat baseline. Their H measurements never enter the grid.
+    # A distinct F plateau cannot change the H cohort intercept.
     config[SINGLETON_CONTROL]["widths"].append(16384)
-    controls = [dict(r, L_F_cal=canonical_loss(r["P_total"], 8e4, 0.45, 4.2, 3.6))
+    controls = [dict(r, L_F_cal=canonical_loss(r["P_total"], 2e6, 0.45, 4.2, 3.6))
                 for r in receipts if r["dataset"] == name]
     controls.extend([dict(r, dataset="mmseqs_natural_M16384_n1", cluster_counts={"1": 16384}) for r in controls])
     anchored = analyze([r for r in receipts if r["dataset"] != name] + controls, config=config, bootstrap_draws=25)
     surface = anchored["fits"]["continuous"]["clustered_hill"]
     assert surface["collapse"]["status"] == "ok" and surface["collapse"]["at_bound"] == []
     assert surface["collapse"]["params"]["K_global_over_c"] == pytest.approx(8e4)
-    assert surface["global_scale_prior"] == anchored["singleton_global_track"]["plateau_fit"]["P_star_global_inf"]
+    assert "global_scale_prior" not in surface
+    assert surface == summary["fits"]["continuous"]["clustered_hill"]
+    assert anchored["singleton_global_track"]["plateau_fit"]["P_star_global_inf"] == pytest.approx(2e6)
     assert name not in surface["datasets"]
 
 
@@ -971,3 +977,24 @@ def test_flat_ladders_keep_zero_amplitude_and_nonnegative_floors():
     top, floor = law._profile_endpoints(phi, np.array([5, 4, 3]), np.ones(3), np.zeros(3, int))
     assert top[0] == pytest.approx(law.H_0)
     assert floor[0] == pytest.approx((0.5 * (4 - 0.5 * law.H_0) + 3) / 1.25)
+
+
+def test_supply_summary_filters_budget_and_ceiling_and_checks_seals(tmp_path):
+    import json
+
+    base = dict(objective="ar", converged_plateau=True, D_H0_over_P=6, c_inf=4)
+    for i, changes in enumerate(({}, dict(c_inf=2), dict(c_inf=3), dict(plateau=False, c_inf=None),
+                                 dict(converged_plateau=False),
+                                 dict(headroom_verified=False), dict(D_H0_over_P=5.99))):
+        path = tmp_path / f"supply_c_inf_ar_L{i}.json"
+        write_json_with_sha256(path, dict(base, **changes))
+    (tmp_path / "supply_c_inf_mlm_15_L2.json").write_text(json.dumps(dict(base, objective="mlm_15", plateau=False)))
+    groups = law.summarize_supply_measurement(tmp_path)["by_objective"]
+    assert groups["mlm_15"]["canonical_c_inf"] == dict(mean=None, median=None)
+    assert groups["ar"]["canonical_c_inf"] == dict(mean=3, median=3)
+    assert len(groups["ar"]["converged_rungs"]) == 3
+    reasons = [r["exclusion_reasons"] for r in groups["ar"]["filtered_rungs"]]
+    assert reasons == [["budget_unconverged"]] * 2 + [["data_starved"]] * 2
+    path.write_text("{}")
+    with pytest.raises(ValueError, match="sealed"):
+        law.summarize_supply_measurement(tmp_path)

@@ -73,7 +73,7 @@ DECADES = (1e5, 1e6, 1e7, 1e8)
 P_LABEL = r"Parameters $P$"
 LOSS_LABEL = r"Calibrated loss $L_H^{\mathrm{cal}}$ (bits/res)"
 STAR_LABEL = r"$P^*$ (parameters)"
-RIGHT_CENSORED = {"refused_unsaturated", "refused_bootstrap_censored"}
+RIGHT_CENSORED = {"refused_unsaturated", "refused_bootstrap_censored", "refused_insufficient_headroom"}
 NOTE_CHARACTERS = 22
 NOTE_LEADING = 7.4
 SCORE_DROP = 31
@@ -109,9 +109,12 @@ def load_study(name, *, synthetic_root=None, truth=None):
         summary = study.read_sealed_json(path)
         groups = ([summary["fits"].get(str(a), {}) for a in config["alphas"]]
                   if "alphas" in config else [summary["fits"]])
-        plateau = summary.get("singleton_global_track", {}).get("plateau_fit", {})
+        track = summary.get("singleton_global_track", {})
+        plateau = track.get("plateau_fit", {})
+        # A summary-only export still renders without the new diagnostics.
+        stale_selection = "w_shared" not in track and any(root.glob("seed_*/*_n1/*/*/*.json"))
         refresh = (summary.get("effective_depth_model") != EFFECTIVE_DEPTH_MODEL
-                   or study.SINGLETON_CONTROL in config and "model" not in plateau
+                   or study.SINGLETON_CONTROL in config and ("model" not in plateau or stale_selection)
                    or any("w_shared" not in g or "constant_p_star" not in g["continuous"]
                           or any("x_axis" not in f for f in g.get("inter_cluster", {}).values())
                           for g in groups))
@@ -793,6 +796,12 @@ def plot_singleton_scales(fig, slot, track):
     plateau = fit.get("P_star_global_inf")
     ax.set_ylim(scale_limits([*rows, fit], plateau))
     acquisition = all(fit.get(key) is not None for key in ("P_0", "M_sat", "gamma", "P_star_global_inf"))
+    contours = track.get("iso_loss_contours", [])
+    for level in contours:
+        points = level["points"]
+        if sum(not r["censored"] for r in points) >= 2:
+            ax.plot([r["M"] for r in points], [np.nan if r["censored"] else r["P"] for r in points],
+                    color=TOKEN, alpha=0.35, lw=0.75, zorder=1, label="iso-loss")
     if acquisition:
         widths = [r["M"] for r in rows if fit["scope"] == "all" or r["role"] == study.SINGLETON_CONTROL]
         m = np.geomspace(min(widths), max(widths), 200)
@@ -852,13 +861,18 @@ def plot_singleton_scales(fig, slot, track):
 
 
 def plot_singletons(fig, slot, cells, inventory, items, track):
-    """Show measured F loss and its rebound directly, without the H envelope or a shared width."""
+    """Show measured F loss, its rebound and the global capacity scales."""
     cells = sorted(cells, key=lambda c: c["M"])
     panel = slot.subgridspec(2, 1, height_ratios=[0.4, 3.5], hspace=0.34)
     widths = f"{singleton_width(cells[0]['M'])}–{singleton_width(cells[-1]['M'])}"
     header = fig.add_subplot(panel[0])
+    detail = r"$P^*_{\mathrm{global}}(M)$    ·    256× beyond $M=2{,}048$"
+    if track.get("w_shared") is not None:
+        detail = rf"$L_F^{{\mathrm{{cal}}}}$ selection   ·   shared $w={track['w_shared']:.3f}$"
+        if track.get("iso_loss_contours"):
+            detail += "   ·   pale lines show equal loss"
     heading(header, r"c   Pure-singleton global control    $n=1$   ·   $K_{\mathrm{cluster}}=0$"
-            rf"   ·   $M=$ {widths}", r"$P^*_{\mathrm{global}}(M)$    ·    256× beyond $M=2{,}048$")
+            rf"   ·   $M=$ {widths}", detail)
     header.legend(handles=[
         Line2D([], [], color=TEAL, marker=".", label=r"Measured $L_F^{\mathrm{cal}}$"),
         Patch(facecolor=UNCERTAINTY, label=r"$\mathrm{SE}_{3,F}$ band"),
@@ -998,7 +1012,11 @@ def plot_demand_surface(ax, header, config, summary, empirical, demand_label):
         k = np.geomspace(min(measured), max(measured), 200)
         p = fit["params"]
         label = rf"Free $\eta={p['eta']:.2f}$" if key == "free" else r"Linear $\eta=1$"
-        curve, = ax.plot(k, p["K_global_over_c"] + (k / p["c"])**(1 / p["eta"]), color=INK, ls=ls, label=label)
+        if "C_ref_bits" in p:
+            predicted = p["P_0"] + p["P_ref"] * (k / p["C_ref_bits"]) ** (1 / p["eta"])
+        else:
+            predicted = p["K_global_over_c"] + (k / p["c"]) ** (1 / p["eta"])
+        curve, = ax.plot(k, predicted, color=INK, ls=ls, label=label)
         handles.append(curve)
     truth_axis(ax, demand_label, STAR_LABEL)
     if not ax.has_data():

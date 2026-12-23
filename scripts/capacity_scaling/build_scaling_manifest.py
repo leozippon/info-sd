@@ -17,8 +17,9 @@ from src.infosd.capacity_scaling.backbones import (
     build_adaptive_rungs_in_bracket,
     ladder_config,
 )
+from src.infosd.capacity_scaling.evaluator import rescore_singleton_receipt_on_F
+from src.infosd.capacity_scaling.global_calibration import validate_calibration_gate_verdict
 from src.infosd.capacity_scaling.scaling_law import (
-    SINGLETON_TAIL_MIN_M,
     TOP_RUNGS,
     aggregate_multiseed_rungs,
     complete_spine_prefix,
@@ -33,7 +34,11 @@ from src.infosd.capacity_scaling.study import (
     CROSS_DOMAIN,
     CROSS_DOMAIN_CONFIG,
     DEFAULT_CONFIG,
+    DENOVO_SHOWDOWN,
+    EXPLICIT_PRIORS,
     FROZEN_STUDIES,
+    GLOBAL_CALIBRATION,
+    GLOBAL_CALIBRATION_CONFIG,
     INDEX,
     JOINT_STUDIES,
     MIN_CALIBRATION_TOKENS,
@@ -43,9 +48,12 @@ from src.infosd.capacity_scaling.study import (
     UNSTAGEABLE,
     WAVES,
     cell_directory,
+    extra_f_paths,
+    fold_paths,
     gpu_allocation,
     load_config,
     moe_sweep_variants,
+    read_sealed_json,
     seed_count,
     seed_token_bound,
     select_cells,
@@ -78,21 +86,32 @@ def make_task(config, cell, seed_idx, rung, p, d, slots_per_gpu, model=None):
     arch, objective = config["arch"], config["objective"]
     paths = [receipt_path(Path(config[root]), config, cell["name"], seed_idx, rung, model)
              for root in ("output_root", "checkpoint_root")]
-    data = Path(config["data_root"]) / cell_directory(cell["name"], seed_idx)
+    data = Path(config["data_root"]) / cell_directory(cell.get("dataset_source", cell["name"]), seed_idx)
     gpus, slots = gpu_allocation(p, d, slots_per_gpu)
     steps = compute_adaptive_schedule(d, **config.get("schedule", {}))["S_total"]
-    return dict(
+    task = dict(
         dataset=cell["name"], role=cell["role"], benchmark=config["benchmark"], arch=arch,
         priority=0 if config["benchmark"] in P0_STUDIES else 1,
         objective=objective, rung=rung, model=model or {}, compile=p >= MIN_COMPILE_PARAMETERS,
         early_stop=True, seed=config["seed"] + seed_idx, seed_idx=seed_idx,
         train_path=str(data / "train.npz"),
-        holdout_H_paths=[str(data / f"holdout_H_set{i}.npz") for i in range(3)],
-        holdout_F_paths=[str(data / f"holdout_F_set{i}.npz") for i in range(3)],
+        holdout_H_paths=fold_paths(data, "H"), holdout_F_paths=fold_paths(data, "F"),
         loader={"min_homolog_sequences": 8} if "alpha" not in cell else {},
         D=d, P_total=p, estimated_steps=steps, gpus_per_task=gpus, gpu_slots=slots,
         output_path=str(paths[0]), checkpoint_path=str(paths[1].with_suffix(".pt")),
     )
+    showdown = config.get(DENOVO_SHOWDOWN)
+    if showdown and cell["role"] == SINGLETON_CONTROL and cell["M"] in showdown["singleton_widths"]:
+        _benchmark_task(task, showdown)
+    return task
+
+
+def _benchmark_task(task, showdown):
+    task["save_final_checkpoint"] = True
+    task["final_checkpoint_path"] = str(Path(task["checkpoint_path"]).with_suffix(".final.pt"))
+    task["eval_benchmarks"] = {key: showdown[key] for key in ("megascale_path", "proteingym_path")}
+    if showdown.get("exact_variant_pll"):
+        task["eval_benchmarks"]["exact_variant_pll"] = True
 
 
 def ladder_receipts(root, config, cell, indices, rungs, measured, *, partial=False):
@@ -129,6 +148,8 @@ def read_spine(root, config, cell, spine, measured):
     rows = ladder_receipts(root, config, cell, indices, spine, measured, partial=True)
     received = {(r["rung"], r["seed_idx"]) for r in rows}
     loss_key = ladder_loss_key(cell)
+    if cell["role"] == SINGLETON_CONTROL:
+        rows = [rescore_singleton_receipt_on_F(row) for row in rows]
     aggregated = aggregate_multiseed_rungs(rows, loss_key=loss_key)
     prefix = complete_spine_prefix(aggregated, loss_key=loss_key)
     if cell["role"] == "blind" and len(prefix) < len(spine):
@@ -274,53 +295,163 @@ def estimate_manifest_gpu_hours(tasks):
     return hours
 
 
-def _cross_domain_manifest(config, wave, stage, receipts, slots_per_gpu, inventory, names):
+def _singleton_task(task, extra):
+    task["selection_tier"] = "F"
+    if extra:
+        task["extra_holdout_F_paths"] = extra
+    if task["objective"] == "ar":
+        isolated = extra.get("F_pairwise_isolated")
+        task.update(holdout_H_paths=[], require_disjoint_F_clusters=bool(isolated))
+        if isolated:
+            task["holdout_F_paths"] = isolated
+    return task
+
+
+def _reference_tasks(config, cell, measured, root, slots_per_gpu, extras):
+    reference = config["singleton_ar_reference"]
+    ar = dict(config, objective=reference["objective"])
+    counts = rung_counts(ar)
+    for rung in LADDER_RUNGS[:LADDER_RUNGS.index(reference["max_rung"]) + 1]:
+        for i in reference["seed_indices"]:
+            if valid_receipt(receipt_path(root, ar, cell["name"], i, rung)):
+                continue
+            task = make_task(ar, cell, i, rung, counts[rung], measured[str(i)], slots_per_gpu)
+            yield _singleton_task(task, extras[i])
+
+
+def _has_benchmark_eval(path):
+    return valid_receipt(path) and "benchmark_eval" in json.loads(path.read_text())
+
+
+def _showdown_target(study, root, cell, i, rung):
+    """Protect both the configured output and any separately mirrored receipt."""
+    relative = receipt_path(Path(), study, cell["name"], i, rung)
+    checkpoint = (Path(study["checkpoint_root"]) / relative).with_suffix(".pt")
+    final_checkpoint = checkpoint.with_suffix(".final.pt")
+    roots = {root, Path(study["output_root"])}
+    complete = any(valid_receipt(path / relative) for path in roots)
+    if cell["role"] == SINGLETON_CONTROL and not complete:
+        return None
+    if complete and (final_checkpoint.is_file() or any(
+            valid_receipt((path / relative).with_suffix(".benchmarks.npz")) or _has_benchmark_eval(path / relative)
+            for path in roots)):
+        return None
+    if any(valid_receipt(path / DENOVO_SHOWDOWN / relative) for path in roots):
+        return None
+    if not complete and final_checkpoint.is_file() and checkpoint.is_file():
+        return study  # Interrupted between final weight publication and receipt sealing.
+    if checkpoint.exists() or final_checkpoint.exists() or any((path / relative).exists() for path in roots):
+        return dict(study, **{key: str(Path(study[key]) / DENOVO_SHOWDOWN)
+                             for key in ("output_root", "checkpoint_root")})
+    return study
+
+
+def build_denovo_showdown_manifest(config, *, receipts=None, slots_per_gpu=3, inventory=None):
+    """Fill clustered ladders and recover missing singleton MLM anchors without replacing receipts."""
+    if DENOVO_SHOWDOWN not in config:
+        raise ValueError("The study has no de novo showdown settings")
+    policy = config[DENOVO_SHOWDOWN]
+    root = Path(receipts or config["output_root"])
+    inventory = staged_cells(config) if inventory is None else inventory
+    cells = list(study_cells(config))
+    clustered = select_cells(cells, names=policy["clustered_cells"])
+    singletons = [c for c in cells if c["role"] == SINGLETON_CONTROL and c["M"] in policy["singleton_widths"]]
+    tasks = []
+    for cell in clustered + singletons:
+        name = cell["name"]
+        singleton = cell["role"] == SINGLETON_CONTROL
+        for i in policy["clustered_seed_indices"]:
+            d = inventory.get(name, {}).get(str(i))
+            if d is None and singleton:
+                continue
+            if type(d) is not int or d <= 0:
+                raise ValueError(f"Stage {name}, seed {i} before building the showdown")
+            for objective in ([config["objective"]] if singleton else policy["clustered_objectives"]):
+                study = dict(config, objective=objective)
+                counts = rung_counts(study)
+                for rung in LADDER_RUNGS if singleton else policy["clustered_rungs"]:
+                    target = _showdown_target(study, root, cell, i, rung)
+                    if target is None:
+                        continue
+                    task = make_task(target, cell, i, rung, counts[rung], d, slots_per_gpu)
+                    if singleton:
+                        _singleton_task(task, extra_f_paths(study, cell, i))
+                    else:
+                        _benchmark_task(task, policy)
+                    tasks.append(task)
+    tasks.sort(key=lambda t: t["P_total"])
+    return dict(benchmark=config["benchmark"], wave="all", stage=DENOVO_SHOWDOWN, tasks=tasks)
+
+
+def _f_only_manifest(config, wave, stage, receipts, slots_per_gpu, inventory, names):
+    """Emit only staged seeds for fixed singleton ladders without an H panel."""
+    pilot = config["benchmark"] == CROSS_DOMAIN
     if (config["arch"], config["objective"], config["selection_tier"]) != ("dense_transformer", "ar", "F"):
         raise ValueError("Expected dense AR with F selection")
-    allowed = LADDER_RUNGS[:11]
-    if config["max_rung"] != allowed[-1] or tuple(config["rungs"]) != allowed:
+    if pilot and (config["max_rung"] != LADDER_RUNGS[10] or tuple(config["rungs"]) != LADDER_RUNGS[:11]):
         raise ValueError("Cross-domain pilot requires the first eleven rungs")
+    allowed = LADDER_RUNGS[:LADDER_RUNGS.index(config["max_rung"]) + 1]
     inventory = staged_cells(config) if inventory is None else inventory
     root = Path(receipts or config["output_root"])
     tasks = []
-    for cell in select_cells(study_cells(config), wave, names):
-        name = cell["name"]
-        model = {key: cell[key] for key in ("vocab_size", "prior_vocab_size")}
-        for i in config["seed_indices"]:
-            d = inventory.get(name, {}).get(str(i))
-            if stage != "base" or d is None or name in inventory.get(UNSTAGEABLE, {}):
-                continue
-            if type(d) is not int or d <= 0:
-                raise ValueError(f"Invalid staged token count for {name}")
-            for rung in allowed:
-                if valid_receipt(receipt_path(root, config, name, i, rung)):
+    cells = select_cells(study_cells(config), wave, names)
+    for objective in config.get("objectives", [config["objective"]]):
+        study = dict(config, objective=objective)
+        for cell in cells:
+            name = cell["name"]
+            options = ("vocab_size", "prior_vocab_size") if pilot else ("use_input_3di",)
+            model = {key: cell[key] for key in options if key in cell}
+            for i in config["seed_indices"]:
+                d = inventory.get(name, {}).get(str(i))
+                if stage != "base" or d is None or name in inventory.get(UNSTAGEABLE, {}):
                     continue
-                p = backbone_parameter_count(ladder_config(config["arch"], rung, "ar", **model))
-                task = make_task(config, cell, i, rung, p, d, slots_per_gpu, model)
-                folder = Path(task["train_path"]).parent
-                task.update(**model, priority=3, selection_tier="F", holdout_H_paths=[],
-                            schedule=config["schedule"], max_rung=config["max_rung"],
-                            loader=dict(require_disjoint_F_clusters=True, min_holdout_sequences=config["fold_size"],
-                                        max_eval_seqs_per_fold=config["fold_size"]),
-                            extra_holdout_F_paths={
-                                key: [str(folder / f"holdout_{key}_set{fold}.npz") for fold in range(3)]
-                                for key in cell["extra_holdout_F"]
-                            })
-                tasks.append(task)
-    tasks.sort(key=lambda task: task["P_total"])
-    return dict(benchmark=CROSS_DOMAIN, wave=wave or "all", stage=stage, tasks=tasks)
+                if type(d) is not int or d <= 0:
+                    raise ValueError(f"Invalid staged token count for {name}")
+                truth = inventory.get("calibration_truth", {}).get(name, {}).get(str(i))
+                for rung in allowed:
+                    if valid_receipt(receipt_path(root, study, name, i, rung)):
+                        continue
+                    p = backbone_parameter_count(ladder_config(study["arch"], rung, objective, **model))
+                    task = make_task(study, cell, i, rung, p, d, slots_per_gpu, model)
+                    folder = Path(task["train_path"]).parent
+                    if truth is not None:
+                        task["calibration_truth"] = truth
+                    task.update(**model, priority=3 if pilot else 2, selection_tier="F", holdout_H_paths=[],
+                                schedule=config["schedule"], max_rung=config["max_rung"],
+                                loader=dict(require_disjoint_F_clusters=True, min_holdout_sequences=config["fold_size"],
+                                            max_eval_seqs_per_fold=config["fold_size"]),
+                                extra_holdout_F_paths={key: fold_paths(folder, key)
+                                                       for key in cell.get("extra_holdout_F", [])})
+                    if "base_prior" in cell:
+                        artifact = inventory["prior_artifacts"][name][str(i)]
+                        if artifact["kind"] != cell["base_prior"]:
+                            raise ValueError(f"Staged prior does not match {name}")
+                        task.update(train_path=artifact["train_path"], holdout_F_paths=artifact["holdout_F_paths"],
+                                    base_prior_path=artifact["path"], base_prior_sha256=artifact["sha256"])
+                    tasks.append(task)
+    tasks.sort(key=lambda task: (task["objective"] != "ar", task["P_total"]))
+    return dict(benchmark=config["benchmark"], wave=wave or "all", stage=stage, tasks=tasks)
 
 
 def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_gpu=3, inventory=None,
-                   names=None, defer_unstaged=False, spine_cache=None):
+                   names=None, defer_unstaged=False, spine_cache=None, gate_verdict_path=None):
+    if stage not in ("base", "refine", MOE_SWEEP, DENOVO_SHOWDOWN) or (wave is not None and wave not in WAVES):
+        raise ValueError("Unknown stage or wave")
+    if config["benchmark"] == CROSS_DOMAIN:
+        root = Path(receipts) if receipts is not None else Path(config["output_root"]).parent
+        verdict = read_sealed_json(gate_verdict_path or root / GLOBAL_CALIBRATION / "summary.json")
+        validate_calibration_gate_verdict(verdict, load_config(GLOBAL_CALIBRATION_CONFIG))
+    if stage == DENOVO_SHOWDOWN:
+        if wave is not None or names:
+            raise ValueError("The de novo showdown runs on its configured anchor cells")
+        return build_denovo_showdown_manifest(config, receipts=receipts, slots_per_gpu=slots_per_gpu,
+                                               inventory=inventory)
     if stage == MOE_SWEEP:
         if wave is not None or names:
             raise ValueError("The expert sweep runs on its configured anchor cells")
         return build_moe_sweep_manifest(config, receipts=receipts, slots_per_gpu=slots_per_gpu, inventory=inventory)
-    if stage not in ("base", "refine") or (wave is not None and wave not in WAVES):
-        raise ValueError("Unknown stage or wave")
-    if config["benchmark"] == CROSS_DOMAIN:
-        return _cross_domain_manifest(config, wave, stage, receipts, slots_per_gpu, inventory, names)
+    if config["benchmark"] in (GLOBAL_CALIBRATION, CROSS_DOMAIN, EXPLICIT_PRIORS):
+        return _f_only_manifest(config, wave, stage, receipts, slots_per_gpu, inventory, names)
     if slots_per_gpu < 1 or (config["arch"], config["objective"]) != ("dense_transformer", "mlm_15"):
         raise ValueError("Expected dense MLM and at least one GPU slot")
     if inventory is None:
@@ -379,6 +510,10 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
             if wave == "ignition_gate":
                 rungs = rungs[: rungs.index(config[wave]["max_rung"]) + 1]
             variants = [(r, spine[r], i) for r in rungs for i in range(seed_count(cell, d))]
+        if cell["role"] == SINGLETON_CONTROL:
+            extras = {i: extra_f_paths(config, cell, i) for i in seeds}
+            if stage == "base" and cell["M"] in config.get("singleton_ar_reference", {}).get("widths", ()):
+                tasks.extend(_reference_tasks(config, cell, measured, root, slots_per_gpu, extras))
         for rung, p, i in variants:
             if i not in seeds:
                 continue
@@ -387,7 +522,10 @@ def build_manifest(config, wave=None, *, stage="base", receipts=None, slots_per_
                     continue
             elif valid_receipt(receipt_path(root, config, name, i, rung)):
                 continue
-            tasks.append(make_task(config, cell, i, rung, p, measured[str(i)], slots_per_gpu))
+            task = make_task(config, cell, i, rung, p, measured[str(i)], slots_per_gpu)
+            if cell["role"] == SINGLETON_CONTROL:
+                _singleton_task(task, extras[i])
+            tasks.append(task)
     by_name = {c["name"]: c for c in cells}
     if stage == "refine":
         tasks.sort(key=lambda task: refinement_order(by_name[task["dataset"]], task))
@@ -421,24 +559,36 @@ def merge_wave(*groups):
 
 
 def joint_waves(config, base, refined, options, *, grouped=False):
-    """Seal the singleton tail, then finish natural and synthetic figures before interpolation and heavy rungs."""
-    waves = tuple(defaultdict(list) for _ in range(5))
+    """Prioritize singleton extensions, figure anchors, then the calibration gate before interpolation."""
+    waves = tuple(defaultdict(list) for _ in range(6))
+    singletons, natural, synthetic, calibration, interpolation, heavy = waves
+    if config["benchmark"] == GLOBAL_CALIBRATION:
+        for task in base:
+            calibration[0, task["objective"] != "ar", task["P_total"]].append(task)
+    elif config["benchmark"] == EXPLICIT_PRIORS:
+        for task in base:
+            calibration[2, task["objective"] != "ar", task["P_total"]].append(task)
     if config["benchmark"] not in P0_STUDIES or config["benchmark"] in FROZEN_STUDIES:
-        return waves if grouped else ([], [], [], [], [])
+        return waves if grouped else tuple(merge_wave(wave) for wave in waves)
 
-    singletons, natural, synthetic, interpolation, heavy = waves
     inventory = options.get("inventory", {})
     spines = options.get("spine_cache", {})
     cells = {c["name"]: dict(c, D=seed_token_bound(c, inventory)) if c["name"] in inventory else c
              for c in study_cells(config)}
     counts = rung_counts(config)
 
-    def priority(cell, p):
+    def priority(cell, task):
+        p = task["P_total"]
+        if cell["role"] == SINGLETON_CONTROL:
+            if task["objective"] == "ar":
+                return singletons, 1
+            if cell.get("extended_max_rung") and p <= counts[cell["extended_max_rung"]]:
+                return singletons, 0
         if p > counts["p54p6m"]:
             return heavy, 0
         if cell["role"] == SINGLETON_CONTROL:
             if p <= counts["p36p6m"]:
-                return singletons, int(cell["M"] < SINGLETON_TAIL_MIN_M)
+                return singletons, 2
             return interpolation, 0
         if cell["role"] == "blind":
             return natural, 0
@@ -455,13 +605,14 @@ def joint_waves(config, base, refined, options, *, grouped=False):
     # Apply one P ordering to base and adaptive rungs, even when a bracket spans several pending rungs.
     for task in chain(refined, base):
         cell = cells[task["dataset"]]
-        group, rank = priority(cell, task["P_total"])
+        group, rank = priority(cell, task)
         group[(rank, *refinement_order(cell, task))].append(task)
     return waves if grouped else tuple(merge_wave(wave) for wave in waves)
 
 
 def build_joint_manifest(
     *, output_root, checkpoint_root, receipts=None, inventory_root=None, stage="refine", slots_per_gpu=3,
+    include_cross_domain=False, gate_verdict_path=None, include_denovo_showdown=False,
 ):
     if stage not in {"base", "refine"}:
         raise ValueError("Unknown joint manifest stage")
@@ -473,9 +624,11 @@ def build_joint_manifest(
         config = load_config(CONFIGS / f"{benchmark}_study.json")
         config.update(output_root=str(output_root / benchmark), checkpoint_root=str(checkpoint_root / benchmark))
         index = Path(inventory_root) / benchmark / INDEX if inventory_root is not None else None
+        if index is not None:
+            config["inventory_dir"] = str(index.parent)
         if index is None:
             inventory = staged_cells(config)
-        elif benchmark in FROZEN_STUDIES and not index.exists():
+        elif benchmark in (*FROZEN_STUDIES, GLOBAL_CALIBRATION, EXPLICIT_PRIORS) and not index.exists():
             inventory = {}
         else:
             inventory = json.loads(index.read_text())
@@ -488,8 +641,29 @@ def build_joint_manifest(
         options = dict(receipts=receipts / benchmark, slots_per_gpu=slots_per_gpu, inventory=inventory, spine_cache={},
                        defer_unstaged=True)
         base = build_manifest(config, **options)
+        if benchmark in (GLOBAL_CALIBRATION, EXPLICIT_PRIORS):
+            waves.append(joint_waves(config, base["tasks"], [], options, grouped=True))
+            milestones[benchmark] = dict(priority=2, pending_tasks=len(base["tasks"]))
+            continue
         refined = build_manifest(config, stage="refine", **options) if stage == "refine" else {"tasks": []}
-        waves.append(joint_waves(config, base["tasks"], refined["tasks"], options, grouped=True))
+        study_waves = joint_waves(config, base["tasks"], refined["tasks"], options, grouped=True)
+        if include_denovo_showdown and DENOVO_SHOWDOWN in config:
+            policy = config[DENOVO_SHOWDOWN]
+            if all(str(i) in inventory.get(name, {}) for name in policy["clustered_cells"]
+                   for i in policy["clustered_seed_indices"]):
+                showdown = build_denovo_showdown_manifest(
+                    config, receipts=receipts / benchmark, slots_per_gpu=slots_per_gpu, inventory=inventory,
+                )["tasks"]
+                by_output = {task["output_path"]: task for task in chain(base["tasks"], refined["tasks"])}
+                extra_showdown = []
+                for task in showdown:
+                    if existing := by_output.get(task["output_path"]):
+                        _benchmark_task(existing, policy)
+                    else:
+                        study_waves[3][1, task["objective"] != "ar", task["P_total"]].append(task)
+                        extra_showdown.append(task)
+                milestones[DENOVO_SHOWDOWN] = dict(priority=2, pending_tasks=len(extra_showdown))
+        waves.append(study_waves)
         milestones[benchmark] = {
             "saturated_depth_cells": base["saturated_depth_cells"],
             "unrefined_cells": refined.get("unrefined_cells", []),
@@ -499,16 +673,17 @@ def build_joint_manifest(
             "pruned_top_rung_cells": base["pruned_top_rung_cells"],
         }
     tasks = list(chain.from_iterable(merge_wave(*wave) for wave in zip(*waves, strict=True)))
-    # Optional inventory is independent of the mandatory inventories mirrored by existing workers.
-    pilot = load_config(CROSS_DOMAIN_CONFIG)
-    pilot.update(output_root=str(output_root / CROSS_DOMAIN), checkpoint_root=str(checkpoint_root / CROSS_DOMAIN))
-    source = pilot if inventory_root is None else dict(pilot, data_root=str(Path(inventory_root) / CROSS_DOMAIN))
-    inventory = staged_cells(source)
-    if inventory:
+    if include_cross_domain:
+        pilot = load_config(CROSS_DOMAIN_CONFIG)
+        pilot.update(output_root=str(output_root / CROSS_DOMAIN), checkpoint_root=str(checkpoint_root / CROSS_DOMAIN))
+        source = pilot if inventory_root is None else dict(pilot, data_root=str(Path(inventory_root) / CROSS_DOMAIN))
+        inventory = staged_cells(source)
         trailing = build_manifest(pilot, inventory=inventory, receipts=receipts / CROSS_DOMAIN,
+                                  gate_verdict_path=gate_verdict_path or receipts / GLOBAL_CALIBRATION / "summary.json",
                                   slots_per_gpu=slots_per_gpu)["tasks"]
-        tasks.extend(trailing)
-        milestones[CROSS_DOMAIN] = dict(priority=3, pending_tasks=len(trailing))
+        if inventory:
+            tasks.extend(trailing)
+            milestones[CROSS_DOMAIN] = dict(priority=3, pending_tasks=len(trailing))
     pruned = {name: rungs for report in milestones.values()
               for name, rungs in report.get("pruned_top_rung_cells", {}).items()}
     return dict(benchmark="joint", wave="all", stage=stage, studies=milestones, tasks=tasks,
@@ -519,36 +694,42 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--study", "--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--joint", action="store_true", help="Schedule active studies and report frozen study milestones")
+    parser.add_argument("--include-cross-domain", action="store_true",
+                        help="Append the cross-domain pilot after a sealed passing calibration verdict")
+    parser.add_argument("--include-denovo-showdown", action="store_true",
+                        help="Include Priority-3A de novo showdown tasks in the joint manifest")
     parser.add_argument("--data-root", type=Path)
     parser.add_argument("--output-root", type=Path)
     parser.add_argument("--checkpoint-root", type=Path)
     parser.add_argument("--receipts", type=Path)
+    parser.add_argument("--gate-verdict-path", type=Path, help="Sealed global calibration summary for cross-domain work")
     parser.add_argument("--inventory-root", type=Path, help="Root of locally mirrored staged inventories for --joint")
     parser.add_argument("--wave", choices=WAVES)
     parser.add_argument("--cells", nargs="+", help="Cell names or suffixes such as M64_n128")
-    parser.add_argument("--stage", choices=("base", "refine", MOE_SWEEP), default="base")
+    parser.add_argument("--stage", choices=("base", "refine", MOE_SWEEP, DENOVO_SHOWDOWN), default="base")
     parser.add_argument("--slots-per-gpu", type=int, default=3)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.joint:
-        if args.wave or args.cells or args.data_root or args.stage == MOE_SWEEP:
+        if args.wave or args.cells or args.data_root or args.stage in (MOE_SWEEP, DENOVO_SHOWDOWN):
             parser.error("--joint uses each study's configured data root and Dense waves only")
         root = args.output_root or Path("results/capacity_scaling")
         manifest = build_joint_manifest(
             output_root=root, checkpoint_root=args.checkpoint_root or Path("checkpoints/capacity_scaling"),
             receipts=args.receipts, inventory_root=args.inventory_root, stage=args.stage,
-            slots_per_gpu=args.slots_per_gpu,
+            slots_per_gpu=args.slots_per_gpu, include_cross_domain=args.include_cross_domain,
+            gate_verdict_path=args.gate_verdict_path, include_denovo_showdown=args.include_denovo_showdown,
         )
         write_json_with_sha256(args.output or root / "manifests" / "joint_priority.json", manifest)
         return
-    if args.inventory_root:
-        parser.error("--inventory-root requires --joint")
+    if args.inventory_root or args.include_cross_domain:
+        parser.error("--inventory-root and --include-cross-domain require --joint")
     config = load_config(args.study)
     for key in ("data_root", "output_root", "checkpoint_root"):
         if path := getattr(args, key):
             config[key] = str(path)
     manifest = build_manifest(config, args.wave, stage=args.stage, receipts=args.receipts,
-                              slots_per_gpu=args.slots_per_gpu, names=args.cells)
+                              slots_per_gpu=args.slots_per_gpu, names=args.cells, gate_verdict_path=args.gate_verdict_path)
     stem = f"{args.wave or ('cells' if args.cells else 'all')}_{args.stage}"
     write_json_with_sha256(args.output or Path(config["output_root"]) / "manifests" / f"{stem}.json", manifest)
 

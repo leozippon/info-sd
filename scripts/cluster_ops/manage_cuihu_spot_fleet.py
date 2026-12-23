@@ -25,7 +25,8 @@ from scripts.capacity_scaling.build_scaling_manifest import build_joint_manifest
 from scripts.capacity_scaling.run_capacity_scaling import read_manifest
 from scripts.capacity_scaling.run_spot_queue import find_slots, task_resources
 from src.infosd.capacity_scaling.study import (
-    CONFIGS, FROZEN_STUDIES, INDEX, JOINT_STUDIES, ROOT, TRUTH, is_priority_task, load_config,
+    CONFIGS, DENOVO_SHOWDOWN, EXPLICIT_PRIORS, FROZEN_STUDIES, GLOBAL_CALIBRATION, INDEX, JOINT_STUDIES, ROOT, TRUTH,
+    is_priority_task, load_config,
 )
 from src.infosd.capacity_scaling.trainer import valid_receipt
 from src.infosd.core.io import write_json_with_sha256
@@ -363,8 +364,12 @@ def synced_inputs(local, inventory_root):
         receipts[benchmark] = sorted(root.glob("seed_*/*/*/*/*.json"))
         seals = sorted(root.glob("seed_*/*/*/*/*.json.sha256"))
         paths = [*receipts[benchmark], *seals]
-        if benchmark not in FROZEN_STUDIES or inventory.is_file():
+        if benchmark not in (*FROZEN_STUDIES, GLOBAL_CALIBRATION, EXPLICIT_PRIORS) or inventory.is_file():
             paths.append(inventory)
+        if benchmark == "mmseqs_natural":
+            paths.extend(inventory.parent.glob("standalone_F/splits.json*"))
+            paths.extend(sorted(root.glob(f"{DENOVO_SHOWDOWN}/seed_*/*/*/*/*.json")))
+            paths.extend(sorted(root.glob(f"{DENOVO_SHOWDOWN}/seed_*/*/*/*/*.json.sha256")))
         stamps[benchmark] = file_stamp(paths)
     return receipts, stamps
 
@@ -379,6 +384,13 @@ def summary_truth_path(root, benchmark, inventory_dir):
 
 def refresh_summary(root, benchmark, receipts, inventory_dir):
     config = load_config(CONFIGS / f"{benchmark}_study.json")
+    if benchmark == EXPLICIT_PRIORS:
+        return
+    if benchmark == GLOBAL_CALIBRATION:
+        from scripts.capacity_scaling.analyze_global_calibration_gate import analyze
+
+        write_json_with_sha256(root / "summary.json", analyze(config, receipts=root))
+        return
     config["data_root"] = str(inventory_dir)
     truth_path = summary_truth_path(root, benchmark, inventory_dir)
     truth = (
@@ -402,11 +414,14 @@ def run_fleet(client, args, stopped):
             client.sync_receipts(args.remote_receipts, args.local_receipts)
             receipts, current = synced_inputs(args.local_receipts, args.inventory_root)
             if current != stamp:
-                manifest = build_joint_manifest(
+                options = dict(
                     output_root=args.remote_receipts, checkpoint_root=checkpoint_root,
                     receipts=args.local_receipts, inventory_root=args.inventory_root,
                     stage="refine", slots_per_gpu=args.slots_per_gpu,
                 )
+                if getattr(args, "include_denovo_showdown", False):
+                    options["include_denovo_showdown"] = True
+                manifest = build_joint_manifest(**options)
                 ready = current_priority(manifest["tasks"])
                 updated = list(receipt_mapping(ready, args.repo, args.remote_receipts))
                 if any(task_resources(task, args.slots_per_gpu)[0] > max(SPOT_SPECS) for _, task in updated):
@@ -461,6 +476,8 @@ def main():
     parser.add_argument("--interval", type=float, default=720)
     parser.add_argument("--cli-pacing", type=float, default=CLI_CALL_PACING_SECONDS,
                         help="Seconds to wait between Cuihu CLI calls")
+    parser.add_argument("--include-denovo-showdown", action="store_true",
+                        help="Schedule Priority-3A de novo showdown tasks in the joint manifest")
     parser.add_argument("--log", type=Path, default=Path("/tmp/infosd_cuihu_fleet.log"))
     args = parser.parse_args()
     if args.interval <= 0 or args.slots_per_gpu < 1:

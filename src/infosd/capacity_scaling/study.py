@@ -17,7 +17,11 @@ MIN_CALIBRATION_TOKENS = 1_000_000
 MAX_SEQUENCE_LENGTH = 384
 P0_STUDIES = ("mmseqs_natural", "synthetic_benchmark")
 FROZEN_STUDIES = ("cath_pfam_benchmark",)
-JOINT_STUDIES = (*P0_STUDIES, "cath_pfam_benchmark")
+GLOBAL_CALIBRATION = "global_calibration_gate"
+GLOBAL_CALIBRATION_CONFIG = CONFIGS / f"{GLOBAL_CALIBRATION}_study.json"
+EXPLICIT_PRIORS = "explicit_priors"
+EXPLICIT_PRIORS_CONFIG = CONFIGS / f"{EXPLICIT_PRIORS}_study.json"
+JOINT_STUDIES = (*P0_STUDIES, GLOBAL_CALIBRATION, EXPLICIT_PRIORS, *FROZEN_STUDIES)
 CROSS_DOMAIN = "cross_domain_k_global"
 CROSS_DOMAIN_CONFIG = CONFIGS / f"{CROSS_DOMAIN}_study.json"
 INDEX = "staged_datasets.json"
@@ -30,6 +34,7 @@ SINGLETON_CONTROL = "singleton_control"
 WAVES = ("ignition_gate", PILOT_WAVE, *GRID_WAVES, "blind", SINGLETON_CONTROL)
 SEED_INDICES = (0, 1, 2)
 MOE_SWEEP = "moe_sweep"
+DENOVO_SHOWDOWN = "denovo_showdown"
 
 
 def load_config(path=DEFAULT_CONFIG):
@@ -38,6 +43,16 @@ def load_config(path=DEFAULT_CONFIG):
 
 def study_cells(config):
     """Enumerate coordinates once while retaining their membership on both axes."""
+    if config["benchmark"] == EXPLICIT_PRIORS:
+        for name, arm in config["arms"].items():
+            yield dict(name=name, n=1, role=SINGLETON_CONTROL, waves=[SINGLETON_CONTROL],
+                       objective=config["objective"], selection_tier=config["selection_tier"], **arm)
+        return
+    if config["benchmark"] == GLOBAL_CALIBRATION:
+        from .global_calibration import calibration_cells
+
+        yield from calibration_cells(config)
+        return
     if config["benchmark"] == CROSS_DOMAIN:
         common = dict(n=1, waves=[SINGLETON_CONTROL], role=SINGLETON_CONTROL,
                       objective="ar", selection_tier="F", max_rung=config["max_rung"])
@@ -125,9 +140,15 @@ def study_cells(config):
         if (not isinstance(full, list) or any(type(m) is not int for m in full)
                 or not set(full).issubset(widths)):
             raise ValueError("Expected full_spine_widths to be a subset of singleton_control widths")
+        extended = control.get("extended_widths", [])
+        reference = config.get("singleton_ar_reference", {})
+        if not set(extended).union(reference.get("widths", [])).issubset(widths):
+            raise ValueError("Extension and reference widths must be staged singleton controls")
         for m in widths:
             yield dict(name=f"{config['benchmark']}_M{m}_n1", M=m, n=1, breadth=[], depth=[],
-                       waves=[SINGLETON_CONTROL], role=SINGLETON_CONTROL, full_spine=m in full)
+                       waves=[SINGLETON_CONTROL], role=SINGLETON_CONTROL, full_spine=m in full,
+                       selection_tier=control.get("selection_tier", "F"),
+                       extended_max_rung=control["extended_max_rung"] if m in extended else None)
 
 
 def select_cells(cells, wave=None, names=None):
@@ -169,6 +190,8 @@ def cell_directory(name, seed_idx):
 
 def staged_cells(config):
     path = Path(config["data_root"]) / INDEX
+    if config["benchmark"] == EXPLICIT_PRIORS:
+        return read_sealed_json(path) if path.is_file() else {}
     if config["benchmark"] == CROSS_DOMAIN:
         return json.loads(path.read_text().strip() or "{}") if path.is_file() else {}
     inventory = json.loads(path.read_text()) if path.exists() else {}
@@ -194,6 +217,27 @@ def read_sealed_json(path):
     return json.loads(Path(path).read_text())
 
 
+def fold_paths(folder, track):
+    return [str(folder / f"holdout_{track}_set{i}.npz") for i in range(3)]
+
+
+def extra_f_paths(config, cell, seed_idx):
+    """Find complete paired views in the cell or the shared standalone panel."""
+    root = Path(config["data_root"])
+    inventory = Path(config.get("inventory_dir", root))
+    shared = Path("standalone_F")
+    metadata = inventory / shared / "splits.json"
+    declared = read_sealed_json(metadata)["tracks"] if metadata.is_file() else ()
+    paths = {}
+    for track in ("F_pairwise_isolated", "F_len_matched"):
+        for relative in (cell_directory(cell["name"], seed_idx), shared):
+            if ((relative == shared and track in declared)
+                    or all(Path(p).is_file() for p in fold_paths(inventory / relative, track))):
+                paths[track] = fold_paths(root / relative, track)
+                break
+    return paths
+
+
 def completes_right_edge(cell):
     """The widest MMseqs2 calibration cells and the largest blind budgets fix the large-M asymptote."""
     if cell["role"] == "blind":
@@ -202,7 +246,7 @@ def completes_right_edge(cell):
 
 
 def is_priority_task(task):
-    return task.get("benchmark") in P0_STUDIES
+    return task.get("benchmark") in (*P0_STUDIES, GLOBAL_CALIBRATION, EXPLICIT_PRIORS)
 
 
 def seed_count(cell, d, *, turning=False):

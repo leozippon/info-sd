@@ -2329,3 +2329,77 @@ def build_synthetic_hamiltonian(
         log_z_fams[start:end] = lz.cpu().numpy()
     ham.log_z_families = log_z_fams
     return ham
+
+
+RULEBOOK_ADDRESS = 4
+RULEBOOK_TARGETS = 28
+RULEBOOK_BLOCKS = 12
+RULEBOOK_LENGTH = RULEBOOK_BLOCKS * (RULEBOOK_ADDRESS + RULEBOOK_TARGETS)
+RULEBOOK_MAX_BITS = 1_500_000
+
+
+def global_rulebook_layout(B_bits):
+    """Return active symbol count and public number of address words per row.
+
+    A uniform draw from all 20**4 words cannot give equiprobable rows when N
+    does not divide 20**4. Order words by three differences from the first
+    digit, then the first digit. Each consecutive orbit of 20 words contains
+    every symbol once per position. Give groups of 20 rows equal alias counts
+    and leftover rows whole orbits. Sampling a uniform row then a uniform alias
+    keeps every address digit uniform and makes row acquisition exact.
+    The unshared control uses the largest dial's local layout.
+    """
+    if type(B_bits) is not int or not 0 <= B_bits <= RULEBOOK_MAX_BITS:
+        raise ValueError("Invalid global rulebook bit budget")
+    symbols = round((B_bits or RULEBOOK_MAX_BITS) / H0_BITS)
+    if not symbols:
+        raise ValueError("Budget too small for a shared symbol")
+    n = math.ceil(symbols / RULEBOOK_TARGETS)
+    orbits = VOCAB_AA ** (RULEBOOK_ADDRESS - 1)
+    groups, tail = divmod(n, VOCAB_AA)
+    if not groups:
+        counts = np.full(n, orbits // n)
+        counts[:orbits % n] += 1
+        return symbols, counts * VOCAB_AA
+    per_tail = max(1, orbits // n)
+    size, extra = divmod(orbits - tail * per_tail, groups)
+    counts = np.full(n, per_tail * VOCAB_AA)
+    counts[:groups * VOCAB_AA] = size
+    counts[:extra * VOCAB_AA] += 1
+    return symbols, counts
+
+
+def global_rulebook_indices(addresses, B_bits):
+    """Decode each public four-symbol address independently of its targets."""
+    _, counts = global_rulebook_layout(B_bits)
+    words = np.asarray(addresses, dtype=np.int64)
+    if words.shape[-1] != RULEBOOK_ADDRESS or np.any((words < 0) | (words >= VOCAB_AA)):
+        raise ValueError("Invalid global rulebook address")
+    first = words[..., :1]
+    digits = np.concatenate((first, (words[..., 1:] - first) % VOCAB_AA), axis=-1)
+    return np.searchsorted(counts.cumsum(), digits @ (VOCAB_AA ** np.arange(RULEBOOK_ADDRESS)), side="right")
+
+
+def sample_global_rulebook(B_bits, n_sequences, *, seed=0, split_index=0):
+    """Draw singleton rows. Only the shared table stream is common to T and F."""
+    symbols, counts = global_rulebook_layout(B_bits)
+    if type(n_sequences) is not int or n_sequences <= 0:
+        raise ValueError("Expected a positive number of sequences")
+    rng = np.random.default_rng([seed, 1, split_index])
+    keys = rng.integers(len(counts), size=(n_sequences, RULEBOOK_BLOCKS))
+    codes = (counts.cumsum() - counts)[keys] + rng.integers(counts[keys])
+    digits = codes[..., None] // (VOCAB_AA ** np.arange(RULEBOOK_ADDRESS)) % VOCAB_AA
+    digits[..., 1:] = (digits[..., 1:] + digits[..., :1]) % VOCAB_AA
+    if B_bits:
+        table = np.random.default_rng([seed, 0]).integers(
+            VOCAB_AA, size=(len(counts), RULEBOOK_TARGETS), dtype=np.uint8)
+        targets = table[keys]
+    else:
+        # Materialize only the visited rows of each independent private table.
+        unique, inverse = np.unique(keys + len(counts) * np.arange(n_sequences)[:, None], return_inverse=True)
+        table = rng.integers(VOCAB_AA, size=(len(unique), RULEBOOK_TARGETS), dtype=np.uint8)
+        targets = table[inverse.reshape(keys.shape)]
+    tail = symbols - (len(counts) - 1) * RULEBOOK_TARGETS
+    last = keys == len(counts) - 1
+    targets[last, tail:] = rng.integers(VOCAB_AA, size=(last.sum(), RULEBOOK_TARGETS - tail), dtype=np.uint8)
+    return np.concatenate((digits.astype(np.uint8), targets), axis=-1).reshape(n_sequences, RULEBOOK_LENGTH)

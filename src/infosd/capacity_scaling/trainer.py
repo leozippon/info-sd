@@ -29,6 +29,7 @@ from .data import (
     merge_batches,
     plan_batches,
     train_eval_sets,
+    train_unigram_logp,
     use_packed_batches,
 )
 from .evaluator import (
@@ -164,11 +165,12 @@ def _prune_snapshots(directory, steps):
 
 
 def _training_config(config):
-    ignored = {"gpus_per_task", "gpu_slots", "priority", "checkpoint_interval", "timed_checkpoint_sec"}
+    ignored = {"gpus_per_task", "gpu_slots", "priority", "checkpoint_interval", "timed_checkpoint_sec",
+               "eval_benchmarks", "save_final_checkpoint", "benchmark_sidecar_path", "final_checkpoint_path"}
     # Old manifests requested compilation even on the smallest rungs.
     if config.get("P_total", math.inf) < MIN_COMPILE_PARAMETERS:
         ignored.add("compile")
-    return {key: value for key, value in config.items() if key not in ignored}
+    return {"selection_tier": "H", **{key: value for key, value in config.items() if key not in ignored}}
 
 
 def save_checkpoint(path, model, optimizer, config, **progress):
@@ -196,6 +198,13 @@ def save_checkpoint(path, model, optimizer, config, **progress):
 def load_checkpoint(path, model, optimizer, config):
     path = Path(path)
     state = torch.load(path, map_location="cpu", weights_only=False)
+    saved, requested = _training_config(state["config"]), _training_config(config)
+    if saved["selection_tier"] != requested["selection_tier"]:
+        legacy = "legacy " if "selection_tier" not in state["config"] else ""
+        raise ValueError(
+            f"Checkpoint selection_tier mismatch: {legacy}{saved['selection_tier']}-selected checkpoint "
+            f"cannot be resumed under {requested['selection_tier']}-selection"
+        )
     world = dist.get_world_size() if dist.is_initialized() else 1
     old_world = len(state["rng"])
     # The single rank can replay the saved global microbatch groups in order.
@@ -204,7 +213,7 @@ def load_checkpoint(path, model, optimizer, config):
         old_world > 1 and world == 1 and config.get("arch") == "dense_transformer"
         and config.get("objective") == "mlm_15" and model.config.dropout == 0
     )
-    if _training_config(config) != _training_config(state["config"]) or not (old_world == world or can_consolidate):
+    if saved != requested or not (old_world == world or can_consolidate):
         raise ValueError("Checkpoint config or world size mismatch")
     progress = state["progress"]
     progress.setdefault("batch_world", old_world)
@@ -298,7 +307,7 @@ def _regime_stop(trajectory, total, *, selection_tier="H", vocab_size=VOCAB_SIZE
     def means(key):
         return np.array([np.mean([r[key] for r in point["folds"]]) for point in trajectory[-3:]])
 
-    pool, train, unseen = means(pool_key), means("L_T_test"), means("L_F_pool_cal")
+    pool, train = means(pool_key), means("L_T_test")
     # On the uniform plateau flat losses and their noise are a saddle point, not convergence or memorization.
     threshold = math.log2(vocab_size) - (H_0 - UNIGNITED_LOSS)
     if train[-1] > threshold or pool[-1] > threshold:
@@ -309,13 +318,17 @@ def _regime_stop(trajectory, total, *, selection_tier="H", vocab_size=VOCAB_SIZE
     plateau = step >= 0.50 * total and pool_span < 0.003 and train_span < 0.005
     # A model level with its unseen-family loss has learned the global structure only. Cluster
     # structure can ignite late, so that plateau has to outlast the ignition budget.
-    zero_gain = (unseen - pool < ZERO_CLUSTER_GAIN) & (unseen - train < ZERO_CLUSTER_GAIN)
     ignition_budget = max(MIN_IGNITION_STEPS, int(0.85 * total))
-    if zero_gain[-1] and step < ignition_budget:
-        plateau = False
+    sustained_gain = True
+    if selection_tier == "H":
+        unseen = means("L_F_pool_cal")
+        zero_gain = (unseen - pool < ZERO_CLUSTER_GAIN) & (unseen - train < ZERO_CLUSTER_GAIN)
+        sustained_gain = not zero_gain.any()
+        if zero_gain[-1] and step < ignition_budget:
+            plateau = False
     # On long runs with sustained gain, project both recent loss ranges over the remaining steps.
     # A slow drift can still matter early in the schedule or while the model is igniting.
-    if step >= max(25_000, ignition_budget) and not zero_gain.any():
+    if step >= max(25_000, ignition_budget) and sustained_gain:
         remaining_windows = (total - step) / (step - trajectory[-3]["step"])
         plateau = plateau or (pool_span * remaining_windows < 0.005 and train_span * remaining_windows < 0.020)
     return bool(rebound[-2:].all() or plateau)
@@ -403,6 +416,29 @@ def _retain_candidates(model, screening, snapshots, *, selection_tier="H", vocab
         }
 
 
+def _winning_snapshot(metrics, trajectory, tier):
+    """Break ties by calibrated complementary-pool loss, never by test loss."""
+    folds = metrics.get("selected_folds", [])
+    if metrics.get("calibration_status") != "ok" or not folds:
+        return None, None
+    votes = [row["step"] for row in folds]
+    candidates = [point for point in trajectory if point["step"] in votes]
+
+    def order(point):
+        loss = np.mean([r[f"L_{tier}_pool_cal"] for r in point["folds"]])
+        return -votes.count(point["step"]), loss, point["step"]
+
+    winner = min(candidates, key=order)
+    temperatures = [
+        tau for row in winner["folds"]
+        if not row.get(f"tau_{tier}_at_bound") and (tau := row.get(f"tau_{tier}")) is not None
+        and math.isfinite(tau) and tau > 0
+    ]
+    if not temperatures:
+        return None, None
+    return winner["step"], float(np.mean(temperatures))
+
+
 def run_capacity_scaling(task, *, device="cpu", selection_tier="H", vocab_size=VOCAB_SIZE):
     """Run a manifest task. Only rank zero publishes the receipt."""
     task = json.loads(json.dumps(task, default=str))
@@ -419,6 +455,9 @@ def run_capacity_scaling(task, *, device="cpu", selection_tier="H", vocab_size=V
             raise ValueError("Completed receipt config mismatch")
         return receipt
     checkpoint = Path(task.get("checkpoint_path", output.with_suffix(".pt")))
+    final_checkpoint = Path(task.get("final_checkpoint_path", checkpoint.with_suffix(".final.pt")))
+    if task.get("save_final_checkpoint") and final_checkpoint.resolve() in (checkpoint.resolve(), output.resolve()):
+        raise ValueError("Final checkpoint requires a separate path from the resumable checkpoint and receipt")
     seed = task.get("seed", 0)
     random.seed(seed)
     np.random.seed(seed)
@@ -437,9 +476,19 @@ def run_capacity_scaling(task, *, device="cpu", selection_tier="H", vocab_size=V
         task["train_path"], task.get("holdout_H_paths", []), task.get("holdout_F_paths", []),
         is_random_pool=random_pool, seed=seed, device=device, **loader,
     )
-    selection = dict(selection_tier=loader.get("selection_tier", "H"), vocab_size=bundle.train.vocab_size)
+    # Snapshot retention depends on the effective tier, even for tasks that omit it.
+    effective_tier = loader.get("selection_tier", "H")
+    if not random_pool and np.all(bundle.cluster_counts == 1):
+        effective_tier = "F"
+    selection = dict(selection_tier=effective_tier, vocab_size=bundle.train.vocab_size)
+    checkpoint_config = dict(task, selection_tier=effective_tier)
     options.update(vocab_size=bundle.train.vocab_size, prior_vocab_size=bundle.train.prior_vocab_size)
     model = build_backbone(task["arch"], task["rung"], task["objective"], **options).to(device)
+    if task.get("base_prior_path"):
+        from .explicit_priors import load_frozen_base_prior
+
+        prior = load_frozen_base_prior(task["base_prior_path"], expected_sha256=task.get("base_prior_sha256"))
+        model.set_base_prior(prior.to(device))
     counts = count_backbone_parameters(model)
     if random_pool:
         H_0_emp = _prepare_random_pool(bundle, task, counts["P_total"], seed)
@@ -476,9 +525,11 @@ def run_capacity_scaling(task, *, device="cpu", selection_tier="H", vocab_size=V
         )
     torch.manual_seed(seed + rank)
     screen = not random_pool and task["objective"] == "mlm_15"
+    export = task.get("save_final_checkpoint") or task.get("eval_benchmarks")
+    retain_snapshots = screen or (not random_pool and export)
     resuming = checkpoint.exists()
     if resuming:
-        state = load_checkpoint(checkpoint, model, optimizer, task)
+        state = load_checkpoint(checkpoint, model, optimizer, checkpoint_config)
     else:
         state = dict(step=0, epoch=0, cursor=0, trajectory=[], snapshots={}, stopped=False, batch_world=world)
         if rank == 0:
@@ -529,7 +580,7 @@ def run_capacity_scaling(task, *, device="cpu", selection_tier="H", vocab_size=V
                     state["stopped"] = step >= 0.25 * total and plateau["c_inf"] is not None
                 else:
                     state["stopped"] = _regime_stop(trajectory, total, **selection)
-            if screen:
+            if retain_snapshots:
                 _retain_candidates(model, trajectory, state["snapshots"], **selection)
         done = step == total or state["stopped"]
         due = interval and step - last_saved_step >= interval
@@ -541,8 +592,9 @@ def run_capacity_scaling(task, *, device="cpu", selection_tier="H", vocab_size=V
                 decision = torch.tensor(due, device=device)
                 dist.broadcast(decision, src=0)
                 due = decision.item()
-        if due:
-            save_checkpoint(checkpoint, model, optimizer, task, **state)
+        # Even a short run needs a recovery point before publishing separate artifacts.
+        if due or (done and export and not resuming and last_saved_step == 0):
+            save_checkpoint(checkpoint, model, optimizer, checkpoint_config, **state)
             last_saved_step, last_saved_at = step, time.monotonic()
         if done:
             break
@@ -594,6 +646,7 @@ def run_capacity_scaling(task, *, device="cpu", selection_tier="H", vocab_size=V
         cluster_counts = bundle.cluster_counts.tolist()
     receipt = dict(
         config=task,
+        selection_tier=effective_tier,
         dataset=task["dataset"],
         arch=task["arch"],
         rung=task["rung"],
@@ -613,6 +666,35 @@ def run_capacity_scaling(task, *, device="cpu", selection_tier="H", vocab_size=V
         **counts,
         **metrics,
     )
+    if model.base_prior is not None:
+        receipt["base_prior_meta"] = model.base_prior.meta
+    if metrics.get("calibration_status") == "refused_miscalibrated":
+        receipt.update(winning_step=None, temperature=None)
+    if export:
+        winning_step, temperature = _winning_snapshot(metrics, trajectory, effective_tier)
+        if winning_step is not None:
+            if winning_step not in state["snapshots"]:
+                raise ValueError("Winning snapshot unavailable in resumed checkpoint")
+            model.load_state_dict(state["snapshots"][winning_step])
+        status = "ok" if winning_step is not None else "refused_miscalibrated"
+        receipt.update(calibration_status=status, winning_step=winning_step, temperature=temperature)
+        frozen = dict(calibration_status=status, winning_step=winning_step, temperature=temperature,
+                      train_sha256=sha256_file(task["train_path"]), train_unigram_logp=train_unigram_logp(bundle.train))
+        benchmarks = task.get("eval_benchmarks")
+        if benchmarks and winning_step is None:
+            receipt["benchmark_eval"] = dict(status=status, winning_step=None, temperature=None)
+        elif benchmarks:
+            from .denovo_showdown import evaluate_showdown
+
+            sidecar = task.get("benchmark_sidecar_path", output.with_suffix(".benchmarks.npz"))
+            summary = evaluate_showdown(model, task, dict(sidecar_path=sidecar) | benchmarks, **frozen)
+            if rank == 0:
+                receipt["benchmark_eval"] = summary
+        if rank == 0 and task.get("save_final_checkpoint"):
+            final = dict(model=model.state_dict(), config=task, selection_tier=effective_tier, **frozen,
+                         metrics={k: v for k, v in metrics.items() if k != "selected_folds"})
+            _atomic_torch_save(final_checkpoint, final)
+            receipt["final_checkpoint_path"] = str(final_checkpoint)
     if rank == 0:
         write_json_with_sha256(output, receipt)
         checkpoint.unlink(missing_ok=True)

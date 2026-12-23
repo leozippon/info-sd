@@ -40,6 +40,7 @@ def cache_split_logits(model, split, objective, batch_tokens=65536, *, mask_pass
     vocab_size = model.config.vocab_size
     logits = torch.empty(n, vocab_size, device=split.device)
     targets = torch.empty(n, device=split.device, dtype=torch.long)
+    offsets = torch.empty_like(logits) if getattr(model, "base_prior", None) is not None else None
     offset = 0
     packed = use_packed_batches(split.device, model.config.arch)
     for plan in plans:
@@ -49,7 +50,12 @@ def cache_split_logits(model, split, objective, batch_tokens=65536, *, mask_pass
             if end == offset:
                 continue
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=split.device.type == "cuda"):
-                logits[offset:end] = model(batch.input_ids, **batch.model_args())
+                if offsets is None:
+                    logits[offset:end] = model(batch.input_ids, **batch.model_args())
+                else:
+                    logits[offset:end], offsets[offset:end] = model(
+                        batch.input_ids, **batch.model_args(), return_base_offset=True
+                    )
             targets[offset:end] = batch.targets.flatten()[batch.loss_indices]
             offset = end
     sizes = [n]
@@ -59,38 +65,50 @@ def cache_split_logits(model, split, objective, batch_tokens=65536, *, mask_pass
         sizes = counts.tolist()
     if offset != n or (full and sum(sizes) != split.total_tokens):
         raise RuntimeError("Incomplete residue coverage")
-    return _gather(logits, sizes), _gather(targets, sizes)
+    cache = _gather(logits, sizes), _gather(targets, sizes)
+    return cache if offsets is None else (*cache, _gather(offsets, sizes))
 
 
-def _nll(logits, targets):
-    return F.cross_entropy(logits.float(), targets) / LN2
+def _nll(logits, targets, base_offset=None):
+    scores = logits.float()
+    if base_offset is not None:
+        scores = scores + base_offset
+    return F.cross_entropy(scores, targets) / LN2
 
 
 @torch.no_grad()
-def score_at_frozen_temperature(logits, targets, tau_star):
+def score_at_frozen_temperature(logits, targets, tau_star, base_offset=None):
     if tau_star <= 0 or not math.isfinite(tau_star):
         raise ValueError("Invalid temperature")
-    raw, cal = torch.stack((_nll(logits, targets), _nll(logits.float() / tau_star, targets))).tolist()
+    raw, cal = torch.stack((
+        _nll(logits, targets, base_offset), _nll(logits.float() / tau_star, targets, base_offset)
+    )).tolist()
     return dict(L_raw=raw, L_cal=cal, delta_cal=raw - cal)
 
 
 @torch.no_grad()
-def solve_temperature_calibration(logits, targets, log_tau_bounds=LOG_TAU_BOUNDS):
+def solve_temperature_calibration(logits, targets, log_tau_bounds=LOG_TAU_BOUNDS, base_offset=None):
     """Bracket in log temperature, then use convexity in inverse temperature."""
     lo, hi = log_tau_bounds
     if not lo < hi or not len(targets):
         raise ValueError("Invalid calibration bounds or empty pool")
     x = logits.float()
-    raw = _nll(x, targets)
+    raw = _nll(x, targets, base_offset)
     centered = x - x.gather(1, targets[:, None])
+    base = None if base_offset is None else base_offset - base_offset.gather(1, targets[:, None])
     grid = torch.linspace(-hi, -lo, 41, device=x.device).exp()
     losses = grid.new_zeros(len(grid))
-    for chunk in centered.split(32768):
-        losses += (chunk.unsqueeze(0) * grid[:, None, None]).logsumexp(-1).sum(1)
+    for start in range(0, len(centered), 32768):
+        chunk = centered[start:start + 32768]
+        values = chunk.unsqueeze(0) * grid[:, None, None]
+        if base is not None:
+            values.add_(base[start:start + 32768])
+        losses += values.logsumexp(-1).sum(1)
     best = losses.argmin().view(1)
     left, inv, right = grid.index_select(0, (best + best.new_tensor([-1, 0, 1])).clamp(0, len(grid) - 1))
     for _ in range(16):
-        prob = (centered * inv).softmax(-1)
+        scaled = centered * inv
+        prob = (scaled if base is None else scaled + base).softmax(-1)
         mean = (prob * centered).sum(-1, keepdim=True)
         grad = mean.sum()
         curvature = (prob * (centered - mean).square()).sum()
@@ -98,10 +116,11 @@ def solve_temperature_calibration(logits, targets, log_tau_bounds=LOG_TAU_BOUNDS
         right = torch.where(grad > 0, inv, right)
         proposal = inv - grad / curvature.clamp_min(1e-20)
         inv = torch.where((proposal >= left) & (proposal <= right), proposal, (left + right) * 0.5)
-    cal = _nll(x * inv, targets)
+    cal = _nll(x * inv, targets, base_offset)
     # A flat objective has no evidence for rescaling.
     if lo <= 0 <= hi:
-        inv = torch.where(cal > raw, torch.ones_like(inv), inv)
+        reset = cal > raw if base is None else (cal > raw) | (centered == 0).all()
+        inv = torch.where(reset, torch.ones_like(inv), inv)
         cal = torch.minimum(cal, raw)
     raw, cal, log_tau = torch.stack((raw, cal, -inv.log())).tolist()
     if not math.isfinite(cal + raw):
@@ -129,8 +148,10 @@ def cross_fit_logits(train, homolog, fold, *, step, log_tau_bounds=LOG_TAU_BOUND
             continue
         for s, row in enumerate(rows):
             pool = [c for i, c in enumerate(caches) if i != s]
-            fit = solve_temperature_calibration(*(torch.cat(a) for a in zip(*pool)), log_tau_bounds)
-            test = score_at_frozen_temperature(*caches[s], fit["tau_star"])
+            x, y, *offset = (torch.cat(a) for a in zip(*pool, strict=True))
+            fit = solve_temperature_calibration(x, y, log_tau_bounds, *offset)
+            test_x, test_y, *test_offset = caches[s]
+            test = score_at_frozen_temperature(test_x, test_y, fit["tau_star"], *test_offset)
             row[f"tau_{tier}"] = fit["tau_star"]
             row[f"tau_{tier}_at_bound"] = fit["tau_at_bound"]
             for label, scores in (("pool", fit), ("test", test)):
@@ -155,10 +176,11 @@ def evaluate_milestone_three_tier(
         point = cross_fit_logits(train, cache(bundle.holdout_H), cache(bundle.holdout_F),
                                  step=step, log_tau_bounds=log_tau_bounds)
         for name, splits in bundle.extra_holdout_F.items():
-            track = cross_fit_logits(train, [], cache(splits), step=step, log_tau_bounds=log_tau_bounds)
+            track = (point if splits is bundle.holdout_F else
+                     cross_fit_logits(train, [], cache(splits), step=step, log_tau_bounds=log_tau_bounds))
             for row, extra in zip(point["folds"], track["folds"], strict=True):
                 row.setdefault("extra_holdout_F", {})[name] = {
-                    key: value for key, value in extra.items() if "_F" in key
+                    key: value for key, value in extra.items() if "_F" in key and key != "extra_holdout_F"
                 }
         return point
     finally:
@@ -242,3 +264,30 @@ def select_cross_fitted_trajectory_optimum(trajectory, *, f_collapse_margin=0.12
         delta_h_reuse=None if h is None else entropy - h,
         delta_h_instance=None if h is None else max(0.0, h - result["L_T"]),
     )
+
+
+def rescore_singleton_receipt_on_F(receipt):
+    """Return an in-memory F-selected view, keeping the legacy H-selected measurement for comparison.
+
+    A legacy MLM trajectory only contains full evaluations for H winners. Screening
+    covers all milestones but uses one mask pass, so its provenance must stay visible.
+    """
+    config = receipt.get("config", {})
+    screening = receipt.get("screening_trajectory")
+    trajectory = receipt.get("trajectory")
+    h_paths = receipt.get("holdout_H_paths", config.get("holdout_H_paths"))
+    h_pool_losses = (fold.get("L_H_pool_cal") for points in (screening, trajectory)
+                     for point in points or () for fold in point["folds"])
+    if (receipt.get("selection_tier") == "F" or config.get("selection_tier") == "F"
+            or (h_paths == [] and all(loss is None for loss in h_pool_losses))):
+        return dict(receipt, f_selection_source="native_F")
+    view = dict(receipt, L_F_cal_h_selected=receipt.get("L_F_cal"),
+                L_F_cal_se_h_selected=receipt.get("L_F_cal_se"))
+    points = screening or trajectory
+    if not points:
+        return dict(view, f_selection_source="receipt_fallback")
+    vocab = receipt.get("vocab_size", config.get("vocab_size", config.get("model", {}).get("vocab_size", VOCAB_SIZE)))
+    metrics = select_cross_fitted_trajectory_optimum(points, selection_tier="F", vocab_size=vocab)
+    view.update(metrics, f_selection_source="retroactive_screening_F" if screening else "trajectory_F")
+    view["L_F_cal_se"] = view["SE_3_F"] = metrics["SE_3"]
+    return view

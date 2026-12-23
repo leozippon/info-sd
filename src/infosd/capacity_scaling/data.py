@@ -22,6 +22,12 @@ DISJOINT_PASSES = 7
 MAX_TRAIN_EVAL_SEQS = 1024
 
 
+def train_unigram_logp(split):
+    """Empirical T marginal in nats. Give unseen symbols half a count for finite scores."""
+    counts = torch.bincount(split.tokens_flat, minlength=split.vocab_size).double().clamp_min_(0.5)
+    return (counts / counts.sum()).log().cpu()
+
+
 def coarse_targets(tokens):
     return (tokens.long() // 4).masked_fill(tokens >= VOCAB_SIZE, -100)
 
@@ -38,6 +44,7 @@ class SequenceSplit:
     vocab_size: int = VOCAB_SIZE
     prior_channel_flat: torch.Tensor | None = None
     prior_vocab_size: int = 0
+    component_ids: np.ndarray | None = None
 
     @property
     def n_sequences(self):
@@ -69,6 +76,7 @@ class SequenceSplit:
             self.vocab_size,
             None if self.prior_channel_flat is None else self.prior_channel_flat[flat],
             self.prior_vocab_size,
+            None if self.component_ids is None else self.component_ids[indices],
         )
 
     def prefix(self, n):
@@ -84,6 +92,7 @@ class SequenceSplit:
             self.vocab_size,
             None if self.prior_channel_flat is None else self.prior_channel_flat[:end],
             self.prior_vocab_size,
+            None if self.component_ids is None else self.component_ids[:n],
         )
 
     def to(self, device):
@@ -99,7 +108,12 @@ class SequenceSplit:
             self.vocab_size,
             None if self.prior_channel_flat is None else self.prior_channel_flat.to(device),
             self.prior_vocab_size,
+            self.component_ids,
         )
+
+    def parent_clusters(self):
+        # Negative IDs in a name-indexed archive are local singleton placeholders.
+        return set(self.cluster_ids if self.named_clusters is None else self.cluster_ids[self.named_clusters])
 
     def counts(self):
         return dict(
@@ -140,6 +154,9 @@ def load_archive(path: str | Path, device="cpu", *, vocab_size=None, prior_vocab
         struct = next((archive[key] for key in struct_keys if key in archive), None)
         n = len(lengths)
         seq_ids = archive.get("seq_ids", np.arange(n)).astype(str)
+        components = archive.get("component_ids")
+        if components is not None and (components.shape != (n,) or components.dtype.kind not in "iuSU"):
+            raise ValueError(f"Invalid component_ids in {path}")
         if offsets.shape == (n,):
             offsets = np.append(offsets, tokens.size)
         if (
@@ -182,6 +199,7 @@ def load_archive(path: str | Path, device="cpu", *, vocab_size=None, prior_vocab
             vocab_size,
             None if prior is None else torch.from_numpy(prior),
             prior_vocab_size,
+            components,
         ).to(device)
 
 
@@ -220,60 +238,73 @@ def load_dataset_bundle(
     if selection_tier not in ("H", "F"):
         raise ValueError("Expected selection_tier H or F")
     train = load_archive(train_path, vocab_size=vocab_size, prior_vocab_size=prior_vocab_size)
-    names, counts = np.unique(train.cluster_ids, return_counts=True)
-    # A negative archive ID is local to that archive. Its synthetic row name
-    # must never match a singleton with the same row index in another file.
-    seen_cluster_names = set(
-        names if train.named_clusters is None else train.cluster_ids[train.named_clusters]
-    )
+    _, counts = np.unique(train.cluster_ids, return_counts=True)
+    seen_cluster_names = train.parent_clusters()
     eff_min_h = min(min_holdout_sequences, max(8, 2 * len(seen_cluster_names)))
     if min_homolog_sequences is not None:
         eff_min_h = min_homolog_sequences
-    train_sequences = set() if is_random_pool else train.sequences()
     audit = {"train": train.counts()}
     tracks = extra_holdout_F_paths or {}
+    train_sequences = train.sequences() if holdout_H_paths or holdout_F_paths or tracks else set()
     if tracks.keys() & {"H", "F"}:
         raise ValueError("Reserved holdout track name")
     splits = {}
     homologs = set()
+    homolog_clusters = set()
+    seen_components = set() if train.component_ids is None else set(train.component_ids.astype(str))
     # Paired F views may share a sequence or cluster only within the same fold.
     fold_sequences = [set() for _ in range(3)]
     fold_clusters = [set() for _ in range(3)]
+    fold_components = [set() for _ in range(3)]
+    f_views = {}
     for tier, paths in (("H", holdout_H_paths), ("F", holdout_F_paths), *tracks.items()):
-        splits[tier] = []
-        optional = is_random_pool or (tier == "H" and (allow_empty_H or selection_tier == "F"))
+        optional = is_random_pool or (tier == "H" and (allow_empty_H or selection_tier == "F" or np.all(counts == 1)))
         if len(paths) != 3 and not (optional and not paths):
             raise ValueError(f"Expected three {tier} splits")
+        if tier != "H" and paths:
+            source = f_views.setdefault(tuple(map(Path, paths)), tier)
+            if source != tier:
+                splits[tier] = splits[source]
+                for i in range(3):
+                    audit[f"holdout_{tier}_set{i}"] = audit[f"holdout_{source}_set{i}"]
+                continue
+        splits[tier] = []
         for i, path in enumerate(paths):
             label = f"holdout_{tier}_set{i}"
             split = load_archive(path, vocab_size=train.vocab_size, prior_vocab_size=train.prior_vocab_size)
             before = split.counts()
-            if not is_random_pool:
-                sequences = split.sequences()
-                if not train_sequences.isdisjoint(sequences):
-                    raise ValueError(f"Exact train sequence overlap in {label}")
-                if tier == "H":
-                    if not homologs.isdisjoint(sequences):
-                        raise ValueError(f"Sequence overlap between H splits in {label}")
-                    homologs.update(sequences)
+            sequences = split.sequences()
+            if not train_sequences.isdisjoint(sequences):
+                raise ValueError(f"Exact train sequence overlap in {label}")
+            if tier == "H":
+                if not homologs.isdisjoint(sequences):
+                    raise ValueError(f"Sequence overlap between H splits in {label}")
+                homologs.update(sequences)
+                homolog_clusters.update(split.parent_clusters())
+                if split.component_ids is not None:
+                    seen_components.update(split.component_ids.astype(str))
+                if not is_random_pool:
                     keep = np.isin(split.cluster_ids, list(seen_cluster_names))
                     if split.named_clusters is not None:
                         keep &= split.named_clusters
                     split = split.subset(np.flatnonzero(keep))
-                else:
-                    if not homologs.isdisjoint(sequences):
-                        raise ValueError(f"Sequence overlap between H and {label}")
-                    if any(not other.isdisjoint(sequences) for j, other in enumerate(fold_sequences) if j != i):
-                        raise ValueError(f"Sequence overlap between F splits in {label}")
-                    fold_sequences[i].update(sequences)
-                    if require_disjoint_F_clusters:
-                        clusters = set(split.cluster_ids if split.named_clusters is None
-                                       else split.cluster_ids[split.named_clusters])
-                        if not seen_cluster_names.isdisjoint(clusters) or any(
-                            not other.isdisjoint(clusters) for j, other in enumerate(fold_clusters) if j != i
-                        ):
-                            raise ValueError(f"F cluster overlap in {label}")
-                        fold_clusters[i].update(clusters)
+            else:
+                if not homologs.isdisjoint(sequences):
+                    raise ValueError(f"Sequence overlap between H and {label}")
+                if any(not other.isdisjoint(sequences) for j, other in enumerate(fold_sequences) if j != i):
+                    raise ValueError(f"Sequence overlap between F splits in {label}")
+                fold_sequences[i].update(sequences)
+                fold_clusters[i].update(split.parent_clusters())
+                if i and (split.component_ids is None) != (splits[tier][0].component_ids is None):
+                    raise ValueError(f"Incomplete component_ids in {tier} folds")
+                if split.component_ids is not None:
+                    components = set(split.component_ids.astype(str))
+                    if not seen_components.isdisjoint(components) or any(
+                        not other.isdisjoint(components) for j, other in enumerate(fold_components) if j != i
+                    ):
+                        raise ValueError(f"F component overlap in {label}")
+                    fold_components[i].update(components)
+            if not is_random_pool:
                 minimum = eff_min_h if tier == "H" else min_holdout_sequences
                 if split.n_sequences < minimum:
                     raise ValueError(f"{label} below min_holdout_sequences ({minimum})")
@@ -288,6 +319,11 @@ def load_dataset_bundle(
                 split = split.subset(order[positions.astype(int)])
                 audit[label]["evaluated"] = split.counts()
             splits[tier].append(split.to(device))
+    if require_disjoint_F_clusters or any(fold_components):
+        for i, clusters in enumerate(fold_clusters):
+            if (not seen_cluster_names.isdisjoint(clusters) or not homolog_clusters.isdisjoint(clusters)
+                    or any(not other.isdisjoint(clusters) for other in fold_clusters[:i])):
+                raise ValueError(f"F cluster overlap in fold {i}")
     train = train.to(device)
     return DatasetBundle(
         train,

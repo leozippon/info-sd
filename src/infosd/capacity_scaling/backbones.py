@@ -423,6 +423,7 @@ class Backbone(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.config = cfg
+        self.base_prior = None
         d = cfg.d_model
         if cfg.arch != "gated_conv":
             self._set_rope(cfg.max_seq_len)
@@ -438,6 +439,16 @@ class Backbone(nn.Module):
             self.coarse_head = nn.Linear(d, 5, bias=False)
         if cfg.use_aux_3di:
             self.struct_head = nn.Linear(d, 20, bias=False)
+
+    def set_base_prior(self, prior):
+        """Attach a frozen, causal protein prior without changing the learned parameter count."""
+        if prior is not None:
+            if self.config.objective != "ar" or self.config.vocab_size != VOCAB_SIZE:
+                raise ValueError("A base prior requires an AR model over the protein alphabet")
+            if any(True for _ in prior.parameters()):
+                raise ValueError("A base prior must have zero parameters")
+            prior.to(self.tok_emb.weight.device)
+        self.base_prior = prior
 
     def _set_rope(self, length, device=None):
         h = self.config.head_dim
@@ -465,6 +476,7 @@ class Backbone(nn.Module):
         prior_channel=None,
         targets=None,
         packed=None,
+        return_base_offset=False,
     ):
         """Return sequence logits for inference, or a scalar optimization loss with targets."""
         cfg = self.config
@@ -529,6 +541,11 @@ class Backbone(nn.Module):
             x = x.reshape(-1, x.size(-1)).index_select(0, loss_indices)
         h = self.norm(x)
         logits = self.lm_head(h)
+        if self.base_prior is not None:
+            base = self.base_prior(input_ids, packed=packed, loss_indices=loss_indices)
+            if targets is None and return_base_offset:
+                return logits, base
+            logits = logits.float() + base
         if targets is None:
             return logits
         if loss_indices is None:

@@ -15,6 +15,7 @@ from src.infosd.capacity_scaling.data import H_0, SequenceSplit, load_archive
 from src.infosd.capacity_scaling.evaluator import (
     cache_split_logits,
     cross_fit_logits,
+    rescore_singleton_receipt_on_F,
     score_at_frozen_temperature,
     select_cross_fitted_trajectory_optimum,
     solve_temperature_calibration,
@@ -165,6 +166,51 @@ def test_regime_stop_waits_for_ignition():
     assert trainer._regime_stop(_plateau(early, h=3.80, f=3.916, train=3.91), total)
 
 
+def test_f_stop_ignores_h_plateau_and_cluster_ignition():
+    points = _plateau((10, 20, 40, 50), h=3.9, f=3.91, train=3.9)
+    assert trainer._regime_stop(points, 100, selection_tier="F")
+    assert not trainer._regime_stop(points, 100, selection_tier="H")
+    for i, point in enumerate(points):
+        for row in point["folds"]:
+            row.update(L_F_pool_cal=4.1 - i * 0.03, delta_cal_F_pool=0)
+    assert trainer._regime_stop(points, 100)
+    assert not trainer._regime_stop(points, 100, selection_tier="F")
+    for point in points[-2:]:
+        for row in point["folds"]:
+            row.update(L_F_pool_cal=4.12)
+    assert not trainer._regime_stop(points, 100, selection_tier="F")
+    for point in points[-2:]:
+        for row in point["folds"]:
+            row.update(delta_cal_F_pool=0.1)
+    assert trainer._regime_stop(points, 100, selection_tier="F")
+
+
+def test_singleton_rescore_preserves_native_and_legacy_measurements(tmp_path):
+    points = [_point(step, 3.0) for step in range(3)]
+    for step, point in enumerate(points):
+        for fold, row in enumerate(point["folds"]):
+            row.update(L_F_pool_cal=3.8 if step == fold else 4.0,
+                       L_F_test_cal=4 + fold / 10 if step == fold else 3.6)
+    original = dict(config={}, L_H_cal=3.0, L_F_cal=3.9, L_F_cal_se=0.01,
+                    screening_trajectory=points, trajectory=points[:1], selected_folds=[{"step": 0}])
+    path = tmp_path / "sealed.json"
+    write_json_with_sha256(path, original)
+    scored = rescore_singleton_receipt_on_F(original)
+    assert scored["f_selection_source"] == "retroactive_screening_F"
+    assert [r["step"] for r in scored["selected_folds"]] == [0, 1, 2]
+    assert scored["L_F_cal"] == pytest.approx(4.1)
+    assert scored["L_F_cal_se"] == pytest.approx(0.1 / math.sqrt(3))
+    assert (scored["L_F_cal_h_selected"], scored["L_F_cal_se_h_selected"]) == (3.9, 0.01)
+    assert trainer.valid_receipt(path) and original == json.loads(path.read_text())
+    for native in (dict(selection_tier="F"), dict(config={"selection_tier": "F"}),
+                   dict(config={"holdout_H_paths": []}, screening_trajectory=[], trajectory=[])):
+        row = dict(original, **native)
+        assert rescore_singleton_receipt_on_F(row) == dict(row, f_selection_source="native_F")
+    assert rescore_singleton_receipt_on_F(dict(original, screening_trajectory=[]))["f_selection_source"] == "trajectory_F"
+    fallback = rescore_singleton_receipt_on_F(dict(original, screening_trajectory=[], trajectory=[]))
+    assert fallback["f_selection_source"] == "receipt_fallback" and fallback["L_F_cal"] == 3.9
+
+
 def test_regime_stop_projects_slow_drift_only_late_in_long_runs():
     def drifting(steps, h_change=0.004, train_change=0.01):
         points = []
@@ -259,6 +305,28 @@ def _task(tmp_path, *, learnable=False):
         output_path=str(tmp_path / "tiny.json"),
         checkpoint_interval=1,
     )
+
+
+@pytest.mark.parametrize("singleton", [True, False])
+def test_f_selection_reaches_screening_and_final_evaluation(tmp_path, monkeypatch, singleton):
+    task = _task(tmp_path)
+    if singleton:
+        with np.load(task["train_path"]) as archive:
+            updated = dict(archive, cluster_ids=np.arange(12))
+        np.savez(task["train_path"], **updated)
+        task["holdout_H_paths"] = []
+    else:
+        task["selection_tier"] = "F"
+
+    def score(model, bundle, *, step, **kwargs):
+        return _point(step, 3.0 + step / 10, 4.0 - step / 10)
+
+    monkeypatch.setattr(trainer, "evaluate_milestone_three_tier", score)
+    result = trainer.run_capacity_scaling(task)
+    assert result["selection_tier"] == "F" and result["config"] == task
+    assert [r["step"] for r in result["trajectory"]] == [3]
+    assert [r["step"] for r in result["selected_folds"]] == [3] * 3
+    assert trainer.run_capacity_scaling(task) == result
 
 
 @pytest.mark.parametrize("objective", ["ar", "mlm_15"])
@@ -728,3 +796,18 @@ def test_snapshots_cover_only_fold_optima():
         trainer._retain_candidates(model, points, snapshots)
         assert len(snapshots) <= 3
     assert set(snapshots) == {1, 2, 3}
+
+
+def test_checkpoint_selection_tier_is_part_of_snapshot_identity(tmp_path):
+    model = build_backbone("dense_transformer", "p0056k", "mlm_15")
+    optimizer = torch.optim.AdamW(model.parameters())
+    path = tmp_path / "legacy.pt"
+    config = dict(arch="dense_transformer", objective="mlm_15")
+    trainer.save_checkpoint(path, model, optimizer, config, step=5)
+    assert trainer.load_checkpoint(path, model, optimizer, dict(config, selection_tier="H"))["step"] == 5
+    with pytest.raises(ValueError, match="Checkpoint selection_tier mismatch: legacy H-selected checkpoint "
+                                        "cannot be resumed under F-selection"):
+        trainer.load_checkpoint(path, model, optimizer, dict(config, selection_tier="F"))
+    trainer.save_checkpoint(path, model, optimizer, dict(config, selection_tier="F"), step=7)
+    with pytest.raises(ValueError, match="F-selected checkpoint cannot be resumed under H-selection"):
+        trainer.load_checkpoint(path, model, optimizer, config)

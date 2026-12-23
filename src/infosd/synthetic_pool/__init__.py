@@ -67,6 +67,8 @@ from .hamiltonian import (
     build_synthetic_hamiltonian,
     compute_multihop_circuit_targets,
     generate_compact_3d_scaffolds,
+    global_rulebook_indices,
+    sample_global_rulebook,
     unpack_family_contact_maps,
 )
 from .multimodal_tracks import (
@@ -84,6 +86,7 @@ from .true_demand import (
     DEFAULT_M_GRID,
     DEFAULT_N_GRID,
     compute_exact_block_tree_marginals,
+    compute_global_rulebook_true_demand,
     compute_synthetic_true_demand,
 )
 
@@ -141,6 +144,7 @@ __all__ = [
     "build_pure_random_coupled_channel",
     "build_synthetic_hamiltonian",
     "compute_exact_block_tree_marginals",
+    "compute_global_rulebook_true_demand",
     "compute_exact_multimodal_information_metrics",
     "compute_ground_truth_entropy_decomposition",
     "compute_max_train_similarity",
@@ -148,6 +152,8 @@ __all__ = [
     "compute_synthetic_true_demand",
     "encode_sequences_to_uint8",
     "generate_compact_3d_scaffolds",
+    "global_rulebook_indices",
+    "sample_global_rulebook",
     "pearson_corr",
     "quantize_x_cont_to_z1",
     "resolve_frozen_pools_root",

@@ -48,6 +48,8 @@ def write_archive(path, split, **metadata):
     fields = dict(tokens_flat=split.tokens_flat.numpy(), offsets=split.offsets.numpy(),
                   lengths=split.lengths.numpy(), cluster_ids=split.cluster_ids.astype(str),
                   seq_ids=split.seq_ids.astype(str), vocab_size=split.vocab_size, **metadata)
+    if split.component_ids is not None:
+        fields["component_ids"] = split.component_ids
     if split.prior_channel_flat is not None:
         fields.update(prior_channel_flat=split.prior_channel_flat.numpy(), prior_vocab_size=split.prior_vocab_size)
     stream = io.BytesIO()
