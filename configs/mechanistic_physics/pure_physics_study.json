@@ -1,0 +1,21 @@
+{
+  "dataset_root": "/mnt/c20250608/liuzipeng/infosd_datasets",
+  "checkpoint_root": "/mnt/c20250608/liuzipeng/checkpoints/capacity_scaling",
+  "new_checkpoints": "/mnt/c20250608/liuzipeng/checkpoints/mechanistic_physics/structural_singletons_M32768_n1",
+  "structural_train": "denovo_showdown/seed_0/structural_singletons_M32768_n1/train.npz",
+  "structural_folds": "denovo_showdown/F_struct/holdout_F_set{fold}.npz",
+  "denovo_folds": "denovo_showdown/F_denovo/holdout_F_denovo_set{fold}.npz",
+  "natural": "mmseqs_natural/seed_{seed}/mmseqs_natural_M131072_n1",
+  "natural_folds": "holdout_F_set{fold}.npz",
+  "megascale": "benchmarks/megascale_ddg.json.gz",
+  "structural_models": "structural_singletons/seed_0/structural_singletons_M32768_n1/dense_transformer/{objective}/{rung}.final.pt",
+  "natural_models": "dense_transformer/ar/{rung}.final.pt",
+  "structural_rungs": ["p0056k","p0163k","p0646k"],
+  "natural_rungs": ["p0056k","p0110k","p0163k","p0646k"],
+  "seeds": [0,1,2],
+  "jacobian_sequences": 4,
+  "probe_sequences": 128,
+  "anchor_sequences": 16,
+  "top_k": 8,
+  "symbolic_max_train_seqs": 32768
+}
