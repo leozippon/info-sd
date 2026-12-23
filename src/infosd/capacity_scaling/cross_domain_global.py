@@ -1,4 +1,4 @@
-"""Singleton AR pilots. All raw losses are bits per symbol, including byte symbols.
+"""Cross-domain singleton AR ladders. All raw losses are bits per symbol, including byte symbols.
 
 Rule budgets describe the ensemble conditional on its public construction. They
 are not claims that a particular finite sample reveals every randomized bit.
@@ -82,7 +82,7 @@ def _audit_bundle(root, train, folds, extra_holdout_F, metadata):
             paths[key].append(path)
     bundle = load_dataset_bundle(root / "train.npz", holdout_F_paths=paths.pop("F"), selection_tier="F",
                                  require_disjoint_F_clusters=True, min_holdout_sequences=1,
-                                 extra_holdout_F_paths=paths)
+                                 extra_holdout_F_paths=paths, min_extra_holdout_sequences=1)
     if not np.all(bundle.cluster_counts == 1) or len(train.sequences()) != train.n_sequences:
         raise ValueError("Expected singleton training data")
 

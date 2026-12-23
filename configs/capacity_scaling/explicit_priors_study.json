@@ -13,11 +13,11 @@
   "schedule": {},
   "source_M": 131072,
   "arms": {
-    "H_1": {"dataset_source": "mmseqs_natural_M131072_n1", "base_prior": "h1_unigram"},
-    "H_2": {"dataset_source": "mmseqs_natural_M131072_n1", "base_prior": "h2_biophysics"},
-    "H_2_shuffled": {"dataset_source": "mmseqs_natural_M131072_n1", "base_prior": "h2_shuffled"},
-    "H_0_struct": {"dataset_source": "structured_singleton", "use_input_3di": false},
-    "H_3": {"dataset_source": "structured_singleton", "use_input_3di": true},
-    "H_3_shuffled": {"dataset_source": "structured_singleton_shuffled_3di", "use_input_3di": true, "shuffle_3di": true}
+    "unigram": {"dataset_source": "mmseqs_natural_M131072_n1", "base_prior": "unigram"},
+    "local_biophysics": {"dataset_source": "mmseqs_natural_M131072_n1", "base_prior": "local_biophysics"},
+    "local_biophysics_shuffled": {"dataset_source": "mmseqs_natural_M131072_n1", "base_prior": "local_biophysics_shuffled"},
+    "structure_baseline": {"dataset_source": "structured_singleton", "use_input_3di": false},
+    "structural_3di": {"dataset_source": "structured_singleton", "use_input_3di": true},
+    "structural_3di_shuffled": {"dataset_source": "structured_singleton_shuffled_3di", "use_input_3di": true, "shuffle_3di": true}
   }
 }

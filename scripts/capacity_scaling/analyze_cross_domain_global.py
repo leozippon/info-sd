@@ -8,7 +8,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.capacity_scaling.build_scaling_manifest import receipt_path
 from src.infosd.capacity_scaling.backbones import backbone_parameter_count, ladder_config
-from src.infosd.capacity_scaling.cross_domain_k_global import (
+from src.infosd.capacity_scaling.cross_domain_global import (
     analyze_cross_domain_singleton_ladder, compute_prior_conditioning_subtraction,
     fit_differential_bit_ruler, log2_factorial,
 )
@@ -71,10 +71,12 @@ def analyze(config, receipts=None, *, bootstrap_draws=0):
     root = Path(receipts or config["output_root"])
     groups = defaultdict(lambda: defaultdict(list))
     dials = defaultdict(list)
+    n_receipts = 0
     for cell in study_cells(config):
         rows = list(_receipts(config, root, cell))
         if not rows:
             continue
+        n_receipts += len(rows)
         v = cell["vocab_size"]
         domain = cell["domain"]
         if domain == "bit_dial":
@@ -94,7 +96,7 @@ def analyze(config, receipts=None, *, bootstrap_draws=0):
     if not groups and not dials:
         raise ValueError("No cross-domain receipts found")
     rulers, results = {}, {}
-    for v in config["bit_dial"]["vocab_sizes"]:
+    for v in (config.get("bit_dial") or {}).get("vocab_sizes", []):
         resolved = [r for r in dials[v] if r["status"] == "ok"]
         if len(resolved) < 2:
             rulers[v] = dict(status="refused_insufficient_data")
@@ -105,11 +107,11 @@ def analyze(config, receipts=None, *, bootstrap_draws=0):
                 rulers[v] = dict(status="refused_invalid_ruler", reason=str(exc))
     for domain, cohorts in groups.items():
         v = config["domains"][domain]["vocab_size"]
-        ruler = rulers[v] if rulers[v]["status"] == "ok" else None
+        ruler = rulers[v] if rulers.get(v, {}).get("status") == "ok" else None
         tracks = {name: analyze_cross_domain_singleton_ladder(items, ruler=ruler, bootstrap_draws=bootstrap_draws)
                   for name, items in cohorts.items()}
         results[domain] = dict(tracks=tracks, comparisons=_comparisons(tracks, v))
-    return dict(benchmark=config["benchmark"], rulers=rulers, dials=dict(dials), domains=results)
+    return dict(benchmark=config["benchmark"], n_receipts=n_receipts, rulers=rulers, dials=dict(dials), domains=results)
 
 
 def main():

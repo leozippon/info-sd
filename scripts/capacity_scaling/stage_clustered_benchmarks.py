@@ -13,7 +13,9 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.capacity_scaling.stage_mmseqs_natural_benchmark import add_natural_arguments, natural_options
 from scripts.capacity_scaling.stage_mmseqs_natural_benchmark import stage as stage_natural
-from src.infosd.capacity_scaling.data import H_0
+from src.infosd.capacity_scaling.cross_domain_global import singleton_split, write_singleton_bundle
+from src.infosd.capacity_scaling.data import H_0, VOCAB_SIZE
+from src.infosd.capacity_scaling.global_rulebook_dial import rulebook_truth_matches
 from src.infosd.capacity_scaling.staging import (
     cell_ready,
     linked_archive,
@@ -37,6 +39,7 @@ from src.infosd.capacity_scaling.study import (
 )
 from src.infosd.capacity_scaling.trainer import valid_receipt
 from src.infosd.core.io import write_json_with_sha256
+from src.infosd.synthetic_pool import compute_global_rulebook_true_demand, sample_global_rulebook
 from src.infosd.synthetic_pool.hamiltonian import (
     ExactBlockTreeSolver,
     build_synthetic_hamiltonian,
@@ -76,7 +79,7 @@ def synthetic_archive(path, solver, ids, used, seed):
 
 def build_truth(config, cells, seed_indices=SEED_INDICES):
     """Exact analytical demand of every cell and seed. It follows from the table draws, not from sequences."""
-    seen = max(c["M"] for c in study_cells(config))
+    seen = max(c["M"] for c in study_cells(config) if "alpha" in c)
     records = []
     for i in seed_indices:
         for alpha in sorted({c["alpha"] for c in cells}):
@@ -126,6 +129,31 @@ def stage_alpha(config, ham, cells, folder, seed_idx, inventory, device):
         publish_cell(config, cell, seed_idx, inventory, m * n * solver.seq_len)
 
 
+def stage_rulebook(config, cell, seed_idx, inventory):
+    """Share each rulebook across objectives and draw independent training and F panels."""
+    name = cell["name"]
+    directory = Path(config["data_root"]) / cell_directory(name, seed_idx)
+    truth = compute_global_rulebook_true_demand(cell["B_bits"], cell["M"])
+    records = inventory.setdefault("calibration_truth", {}).setdefault(name, {})
+    key = str(seed_idx)
+    if key in inventory.get(name, {}):
+        stems = ["train", *(f"holdout_F_set{i}" for i in range(3))]
+        if (not rulebook_truth_matches(records.get(key, {}), truth)
+                or inventory[name][key] != cell["M"] * cell["seq_len"]
+                or not all(valid_receipt(directory / f"{stem}.npz") for stem in stems)):
+            raise ValueError(f"Missing or invalid published rulebook for {name}, seed {seed_idx}")
+        return
+
+    def draw(n, panel):
+        values = sample_global_rulebook(cell["B_bits"], n, seed=cell["seed_base"] + seed_idx, split_index=panel)
+        return singleton_split([row.tobytes() for row in values], [f"{panel}_{i}" for i in range(n)], VOCAB_SIZE)
+
+    folds = [draw(config["global_rulebook_dial"]["fold_size"], i + 1) for i in range(3)]
+    d = write_singleton_bundle(directory, draw(cell["M"], 0), folds, **truth)
+    records[key] = truth
+    publish_cell(config, cell, seed_idx, inventory, d)
+
+
 def stage_synthetic(config, *, wave=None, cells=None, device="cpu", truth=False, min_tokens=MIN_CALIBRATION_TOKENS):
     root = Path(config["data_root"])
     all_cells = list(study_cells(config))
@@ -133,9 +161,13 @@ def stage_synthetic(config, *, wave=None, cells=None, device="cpu", truth=False,
     if not selected:
         raise ValueError("No synthetic cells in the selected wave")
     by_alpha = defaultdict(list)
+    rulebooks = []
     for cell in selected:
-        by_alpha[cell["alpha"]].append(cell)
-    seen = max(c["M"] for c in all_cells)
+        if "alpha" in cell:
+            by_alpha[cell["alpha"]].append(cell)
+        else:
+            rulebooks.append(cell)
+    seen = max(c["M"] for c in all_cells if "alpha" in c)
     pool = synthetic_pool_config(config, config["alphas"][0])
     # An inventory staged from another pool geometry or contact law must never satisfy this study.
     geometry = dict(seq_len=pool.seq_len, contact_mode=pool.contact_mode, contact_betas=[
@@ -143,6 +175,9 @@ def stage_synthetic(config, *, wave=None, cells=None, device="cpu", truth=False,
     ])
     with staging_lock(root, dict(config, **geometry)):
         inventory = staged_cells(config)
+        for cell in rulebooks:
+            for i in config["global_rulebook_dial"]["seed_indices"]:
+                stage_rulebook(config, cell, i, inventory)
         for i in wave_seed_indices(config, wave):
             for alpha, alpha_cells in by_alpha.items():
                 pending = [c for c in alpha_cells if not cell_ready(config, c, i, inventory)

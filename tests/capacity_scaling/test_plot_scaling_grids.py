@@ -441,7 +441,7 @@ def test_natural_grid_blind_and_singleton_panels_have_separate_labels(full_matri
         assert label in [t.get_text() for t in first_col[depth].texts]
 
     # Midpoint measurements are present even when only the anchors have mini-curves.
-    widths = sorted({m for m, _ in by_coord})
+    widths = sorted({m for m, n in by_coord if n == 128})
     breadth = inter[depths.index(128)]
     expected_meff = [law.effective_clusters(dict(M=m, n=128), alpha=1, n_50=8, k=2) for m in widths]
     assert [line.get_xdata()[0] for line in breadth.lines] == pytest.approx(expected_meff)
@@ -451,7 +451,7 @@ def test_natural_grid_blind_and_singleton_panels_have_separate_labels(full_matri
         assert [line.get_xdata()[0] for line in ax.lines if line.get_marker() == "o"] == config["grid"]["breadth_depths"]
     assert intra[0].lines[config["grid"]["breadth_depths"].index(48)].get_alpha() == 0.28
     assert sum(line.get_marker() in ("o", "v") for ax in [collapse, *collapse.child_axes]
-               for line in ax.lines) == 225 - 3 - 1
+               for line in ax.lines) == 244 - 3 - 1
     cards = [a for a in fig.axes if a.get_xlim() == plot.BLIND_X]
     assert len(cards) == 11 and all(set(surfaces) <= {line.get_label() for line in a.lines} for a in cards)
     assert [a.get_title(loc="left") for a in cards[-3:]] == ["seq 16M", "seq 32M", "seq 64M"]
@@ -460,9 +460,7 @@ def test_natural_grid_blind_and_singleton_panels_have_separate_labels(full_matri
     ladders = [a for a in fig.axes if a.get_label() == "singleton-ladder"]
     scales, = [a for a in fig.axes if a.get_label() == "singleton-scales"]
     assert len(ladders) == 8 and ladders[0].get_position().y1 < cards[-1].get_position().y0
-    assert [a.get_title(loc="left") for a in ladders if "full" in a.get_title(loc="left")] == [
-        "M = 131k · full 436M", "M = 524k · full 436M",
-    ]
+    assert all("full" not in a.get_title(loc="left") for a in ladders)
     assert scales.get_xscale() == scales.get_yscale() == "log"
     assert any(line.get_label() == "grid-limit" and line.get_xdata()[0] == 2048 for line in scales.lines)
     for ax in ladders:
@@ -472,8 +470,8 @@ def test_natural_grid_blind_and_singleton_panels_have_separate_labels(full_matri
         assert lines["unseen-cluster-loss"].get_ydata()[-1] == pytest.approx(3.97)
         assert "observed-knee" in lines and "loss-envelope" not in lines
         assert {"scale-ci95", "se3-f-band"} <= {c.get_label() for c in ladders[-1].collections}
-        assert "16/16" in [t.get_text() for t in ladders[-1].texts]
-        assert "16/16 (2/3s)" in [t.get_text() for t in ladders[0].texts]
+        assert "13/13" in [t.get_text() for t in ladders[-1].texts]
+        assert "11/11 (2/3s)" in [t.get_text() for t in ladders[0].texts]
         assert {line.get_marker() for line in scales.lines} >= {"o", "^", "v"}
         assert {line.get_xdata()[0] for line in scales.lines if line.get_marker() == "o"} >= {2048, 524288}
         plateau, = [line for line in scales.lines if line.get_label() == "global-plateau"]
@@ -541,7 +539,7 @@ def test_full_matrix_cli_exports_only_active_diagnostics(tmp_path, monkeypatch):
     monkeypatch.setattr(plot.analyzer, "load_truth", lambda *args, **kwargs: {})
 
     def load(name, **kwargs):
-        assert name in study.P0_STUDIES
+        assert name in study.CLUSTERED_STUDIES
         return {}, {}, {"n_receipts": 0}
 
     def build(*args, **kwargs):

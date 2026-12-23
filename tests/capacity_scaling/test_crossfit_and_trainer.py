@@ -13,8 +13,10 @@ from src.infosd.capacity_scaling import trainer
 from src.infosd.capacity_scaling.backbones import build_backbone, count_backbone_parameters
 from src.infosd.capacity_scaling.data import H_0, SequenceSplit, load_archive
 from src.infosd.capacity_scaling.evaluator import (
+    _tau_at_lower_bound,
     cache_split_logits,
     cross_fit_logits,
+    recover_upper_bound_miscalibrated_receipt,
     rescore_singleton_receipt_on_F,
     score_at_frozen_temperature,
     select_cross_fitted_trajectory_optimum,
@@ -48,7 +50,8 @@ def test_calibration_and_independent_pool_selection():
         assert not wide["tau_at_bound"]
     assert not fit["tau_at_bound"] and fit["L_cal"] < fit["L_raw"]
     assert score_at_frozen_temperature(logits, targets, 0.1)["delta_cal"] < 0
-    assert solve_temperature_calibration(logits, logits.argmax(1))["tau_at_bound"]
+    lower = solve_temperature_calibration(logits, logits.argmax(1))
+    assert lower["tau_at_bound"] and lower["tau_at_lower_bound"] and not lower["tau_at_upper_bound"]
 
     def trajectory(perturb):
         rows = []
@@ -78,7 +81,7 @@ def test_calibration_and_independent_pool_selection():
     relaxed = select_cross_fitted_trajectory_optimum(original, f_collapse_margin=0.14)
     assert [r["step"] for r in relaxed["selected_folds"]] == [2] * 3
     for invalid in (
-        {"tau_H_at_bound": True}, {"tau_F_at_bound": True},
+        {"tau_H_at_lower_bound": True}, {"tau_F_at_lower_bound": True},
         {"L_F_pool_cal": H_0 + 0.06}, {"L_H_pool_cal": H_0 + 0.06},
         {"L_H_pool_cal": float("-inf")}, {"L_F_pool_cal": float("nan")},
     ):
@@ -93,6 +96,54 @@ def test_calibration_and_independent_pool_selection():
         )
 
 
+@pytest.mark.parametrize("prior", [False, True])
+def test_upper_temperature_shrinks_to_the_pool_and_test_priors(prior):
+    logits, targets = -3 * torch.eye(20), torch.arange(20)
+    offset = torch.eye(20) if prior else None
+    baseline = -math.log2(math.e / (math.e + 19)) if prior else H_0
+    fit = solve_temperature_calibration(logits, targets, base_offset=offset)
+    assert fit["tau_at_upper_bound"] and not fit["tau_at_lower_bound"] and not fit["tau_at_bound"]
+    assert fit["use_prior_only"]
+    assert fit["tau_star"] == pytest.approx(math.exp(5))
+    assert fit["L_cal"] == pytest.approx(baseline)
+    assert fit["delta_cal"] == pytest.approx(fit["L_raw"] - baseline)
+    # The blind split can have a different base loss, even above uniform entropy.
+    test_offset = -offset if prior else None
+    test_baseline = math.log2(1 + 19 * math.e) if prior else H_0
+    scored = score_at_frozen_temperature(logits, targets, fit["tau_star"], test_offset, tau_at_upper_bound=True)
+    assert scored["L_cal"] == pytest.approx(test_baseline)
+    assert scored["delta_cal"] == pytest.approx(scored["L_raw"] - test_baseline)
+    # Even when the residual helps on blind labels, the pool has already chosen the prior.
+    for flag in ("use_prior_only", "tau_at_upper_bound"):
+        blind = score_at_frozen_temperature(-logits, targets, fit["tau_star"], test_offset, **{flag: True})
+        assert blind["L_raw"] < blind["L_cal"] == pytest.approx(test_baseline)
+        assert blind["delta_cal"] == 0
+    caches = [(logits, targets, offset) if prior else (logits, targets)] * 3
+    blind_cache = (-logits, targets, test_offset) if prior else (-logits, targets)
+    first = cross_fit_logits(caches, [], [blind_cache, *caches[1:]], step=10)["folds"][0]
+    assert first["tau_F_use_prior_only"] and first["tau_H_use_prior_only"] is None
+    assert first["L_F_test_cal"] == pytest.approx(test_baseline)
+    point = cross_fit_logits(caches, [], caches, step=11)
+    for row in point["folds"]:
+        assert row["tau_H_at_lower_bound"] is row["tau_H_at_upper_bound"] is row["tau_H_at_bound"] is None
+        assert row["tau_F_at_upper_bound"] and not row["tau_F_at_lower_bound"] and not row["tau_F_at_bound"]
+        assert row["L_F_pool_cal"] == row["L_F_test_cal"] == pytest.approx(baseline)
+    metrics = select_cross_fitted_trajectory_optimum([point], selection_tier="F")
+    assert metrics["calibration_status"] == "ok"
+    assert trainer._winning_snapshot(metrics, [point], "F") == pytest.approx((11, math.exp(5)))
+
+
+def test_upper_temperature_keeps_residual_when_it_improves_pool_loss():
+    logits = torch.tensor([[2.0, 0.0]]).repeat(100, 1)
+    pool = logits, torch.tensor([0] * 65 + [1] * 35)
+    blind = logits, torch.ones(100, dtype=torch.long)
+    caches = [blind, pool, pool]
+    row = cross_fit_logits(caches, caches, caches, step=1, log_tau_bounds=(-2, 1))["folds"][0]
+    for tier in ("H", "F"):
+        assert row[f"tau_{tier}_at_upper_bound"] and not row[f"tau_{tier}_use_prior_only"]
+        assert row[f"L_{tier}_pool_cal"] < 1 < row[f"L_{tier}_test_cal"]
+
+
 def _point(step, h, f=4.0):
     folds = [
         dict(
@@ -104,6 +155,101 @@ def _point(step, h, f=4.0):
         for s in range(3)
     ]
     return dict(step=step, folds=folds)
+
+
+def test_legacy_temperature_recovery_is_paired_and_preserves_sealed_input(tmp_path):
+    tau = math.exp(2)
+    points = [_point(step, 3.8, 3.01) for step in (3, 2)]
+    for point in points:
+        for row in point["folds"]:
+            row.update(tau_F=tau, tau_F_at_bound=True, L_F_pool=3.5, L_F_test=3.4, L_F_test_cal=2.98)
+            row["extra_holdout_F"] = {"F_denovo": dict(row)}
+    receipt = dict(config=dict(holdout_H_paths=[], log_tau_bounds=[-2, 2], model=dict(vocab_size=8)),
+                   calibration_status="refused_miscalibrated", trajectory=[], screening_trajectory=points,
+                   winning_step=None, temperature=None)
+    path = tmp_path / "control.json"
+    write_json_with_sha256(path, receipt)
+    view = rescore_singleton_receipt_on_F(receipt)
+    assert view["upper_bound_recovered"] and view["calibration_status"] == "ok"
+    assert view["winning_step"] == 2 and view["temperature"] == pytest.approx(tau)
+    assert view["L_F_cal"] == 3 and view["delta_h_global"] == view["L_F_cal_se"] == view["SE_3"] == 0
+    assert view["L_T"] == 2 and view["L_H_cal"] == 3.5 and view["L_T_se"] == view["L_H_cal_se"] == 0
+    assert view["extra_holdout_F"]["F_denovo"]["calibration_status"] == "ok"
+    assert view["extra_holdout_F"]["F_denovo"]["L_F_cal"] == 3
+    for row in view["selected_folds"]:
+        assert row["tau_F_at_upper_bound"] and not row["tau_F_at_bound"] and not row["tau_F_at_lower_bound"]
+        assert row["delta_cal_F_pool"] == 0.5 and row["delta_cal_F_test"] == pytest.approx(0.4)
+    assert view == recover_upper_bound_miscalibrated_receipt(view)
+    assert trainer.valid_receipt(path) and receipt == json.loads(path.read_text())
+    frozen = recover_upper_bound_miscalibrated_receipt(dict(receipt, base_prior_meta={"kind": "unigram"}))
+    assert frozen["L_F_cal"] == pytest.approx(2.98)
+    for point in points:
+        point["folds"][0]["tau_F"] = math.exp(-2)
+    assert recover_upper_bound_miscalibrated_receipt(receipt)["calibration_status"] == "refused_miscalibrated"
+
+
+def test_refusal_needs_a_relevant_upper_pin_and_preserves_explicit_lower_flags():
+    point = _point(1, 3.8)
+    receipt = dict(trajectory=[point], selection_tier="F", calibration_status="refused_miscalibrated")
+    for row in point["folds"]:
+        row.update(tau_F=1.0)
+    assert recover_upper_bound_miscalibrated_receipt(receipt) == receipt
+    for row in point["folds"]:
+        row.update(tau_H=math.exp(5), tau_H_at_bound=True)
+    assert recover_upper_bound_miscalibrated_receipt(receipt)["calibration_status"] == "refused_miscalibrated"
+    for row in point["folds"]:
+        row.update(tau_F=math.exp(5), tau_F_at_bound=True)
+    point["folds"][0]["tau_F_at_lower_bound"] = True
+    view = recover_upper_bound_miscalibrated_receipt(receipt)
+    assert view["calibration_status"] == "refused_miscalibrated"
+    assert view["trajectory"][0]["folds"][0]["tau_F_at_lower_bound"]
+
+
+@pytest.mark.parametrize("h_loss", [None, H_0 + 0.1])
+def test_f_reselection_normalizes_both_trajectories_even_when_h_replay_fails(h_loss):
+    full, screening = _point(1, h_loss), _point(2, h_loss)
+    bounds = [-2, 2]
+    for point in (full, screening):
+        for row in point["folds"]:
+            row.update(tau_F=math.exp(2), tau_F_at_bound=True, L_F_pool=4.6, L_F_test=4.1)
+    receipt = dict(trajectory=[full], screening_trajectory=[screening], config=dict(log_tau_bounds=bounds),
+                   calibration_status="refused_miscalibrated")
+    live = select_cross_fitted_trajectory_optimum([full], selection_tier="F", log_tau_bounds=bounds)
+    assert live["calibration_status"] == "ok"
+    assert recover_upper_bound_miscalibrated_receipt(receipt)["calibration_status"] == "refused_miscalibrated"
+    view = rescore_singleton_receipt_on_F(receipt)
+    assert view["calibration_status"] == "ok" and view["L_F_cal"] == pytest.approx(H_0)
+    for key in ("trajectory", "screening_trajectory"):
+        for row in view[key][0]["folds"]:
+            assert row["L_F_pool_cal"] == row["L_F_test_cal"] == H_0
+            assert row["delta_cal_F_pool"] == pytest.approx(4.6 - H_0)
+            assert row["delta_cal_F_test"] == 0
+        assert receipt[key][0]["folds"][0]["L_F_test_cal"] == 4.0
+
+
+def test_legacy_bound_flags_and_partially_recorded_tracks():
+    point = _point(3, 3.9)
+    for row in point["folds"]:
+        row.update(tau_H=math.exp(5), tau_H_at_bound=True, tau_F=1.0)
+        row["extra_holdout_F"] = {"F_denovo": dict(row, tau_F=math.exp(5), tau_F_at_bound=True)}
+    assert not _tau_at_lower_bound(row, "H")
+    assert _tau_at_lower_bound(dict(row, tau_H_at_lower_bound=True), "H")
+    assert _tau_at_lower_bound(dict(row, tau_H=math.inf), "H")
+    assert _tau_at_lower_bound(dict(row, tau_H=None), "H")
+    result = select_cross_fitted_trajectory_optimum([point])
+    assert result["extra_holdout_F"]["F_denovo"]["calibration_status"] == "ok"
+    assert trainer._winning_snapshot(result, [point], "H") == pytest.approx((3, math.exp(5)))
+    point["folds"][1]["extra_holdout_F"] = {}
+    assert "extra_holdout_F" not in select_cross_fitted_trajectory_optimum([point])
+    receipt = dict(trajectory=[point], calibration_status="ok", extra_holdout_F=result["extra_holdout_F"])
+    recovered = recover_upper_bound_miscalibrated_receipt(receipt)
+    assert recovered["upper_bound_recovered"] and "extra_holdout_F" not in recovered
+    assert "extra_holdout_F" not in rescore_singleton_receipt_on_F(receipt)
+    # A custom, higher ceiling leaves a smaller bound pin ineligible.
+    refused = dict(receipt, config=dict(log_tau_bounds=[-7, 7]), calibration_status="refused_miscalibrated")
+    assert recover_upper_bound_miscalibrated_receipt(refused) == refused
+    random_pool = dict(trajectory=[dict(step=1, L_T=4.32)])
+    assert recover_upper_bound_miscalibrated_receipt(random_pool) == random_pool
 
 
 def test_regime_stop_requires_two_rebounds_or_stable_losses():
@@ -240,9 +386,11 @@ def test_rescore_receipt_trajectories(tmp_path, capsys):
     root, output = tmp_path / "receipts", tmp_path / "copies"
     relative = "dense_transformer/ar/p0056k.json"
     path = root / relative
-    doc = dict(config={}, trajectory=[_point(10, 3.0, H_0 + 0.01)], L_H_cal=None)
+    doc = dict(dataset="tiny", arch="dense_transformer", rung="p0056k", objective="ar", P_total=56256,
+               config={"log_tau_bounds": [-2, 2]}, trajectory=[_point(10, 3.0, H_0 + 0.01)], L_H_cal=None)
+    doc["trajectory"][0]["folds"][0].update(tau_H=math.exp(2), tau_H_at_bound=True)
     write_json_with_sha256(path, doc)
-    write_json_with_sha256(root / "random.json", {"config": {"is_random_pool": True}})
+    write_json_with_sha256(root / "random.json", dict(doc, config={"is_random_pool": True}))
     write_json_with_sha256(root / "wave.json", {"wave": "full", "tasks": []})
     write_json_with_sha256(root / "summary.json", {"saturation": [], "fits": []})
     (root / ".partial.json").write_text("{")
@@ -419,6 +567,7 @@ def test_adaptive_schedule_and_resume(tmp_path, monkeypatch, synthetic):
     assert select_cross_fitted_trajectory_optimum(result["trajectory"])["L_H_cal"] == result["L_H_cal"]
     (tmp_path / "train.npz").unlink()
     assert trainer.run_capacity_scaling(task) == result
+    assert trainer.run_capacity_scaling(dict(task, extra_holdout_F_paths={"F_denovo": []})) == result
 
 
 @pytest.mark.parametrize("winners", [(2, 2, 2), (1, 3, 1), (1, 2, 3), (1, None, 2)])
@@ -505,7 +654,7 @@ def test_checkpoint_reuses_snapshot_files_and_preserves_legacy_batch_groups(tmp_
     saved["rng"] *= 2
     saved["progress"] = dict(step=2001, cursor=7, snapshots=snapshots)
     torch.save(saved, path)
-    restored = trainer.load_checkpoint(path, model, optimizer, dict(task, gpus_per_task=1, priority="P0"))
+    restored = trainer.load_checkpoint(path, model, optimizer, dict(task, gpus_per_task=1, priority=0))
     assert restored["batch_world"] == 2
     assert restored["cursor"] == 7 and restored["snapshots"].keys() == snapshots.keys()
     for key, tensor in snapshots[1].items():
@@ -805,9 +954,59 @@ def test_checkpoint_selection_tier_is_part_of_snapshot_identity(tmp_path):
     config = dict(arch="dense_transformer", objective="mlm_15")
     trainer.save_checkpoint(path, model, optimizer, config, step=5)
     assert trainer.load_checkpoint(path, model, optimizer, dict(config, selection_tier="H"))["step"] == 5
+    resumed = dict(config, extra_holdout_F_paths={"F_denovo": ["a", "b", "c"]})
+    assert trainer.load_checkpoint(path, model, optimizer, resumed)["step"] == 5
     with pytest.raises(ValueError, match="Checkpoint selection_tier mismatch: legacy H-selected checkpoint "
                                         "cannot be resumed under F-selection"):
         trainer.load_checkpoint(path, model, optimizer, dict(config, selection_tier="F"))
     trainer.save_checkpoint(path, model, optimizer, dict(config, selection_tier="F"), step=7)
     with pytest.raises(ValueError, match="F-selected checkpoint cannot be resumed under H-selection"):
         trainer.load_checkpoint(path, model, optimizer, config)
+
+
+def test_resume_requires_each_eligible_fold_snapshot_under_custom_bounds(tmp_path, monkeypatch):
+    task = dict(_task(tmp_path), log_tau_bounds=[-2, 2])
+    save = trainer.save_checkpoint
+
+    def score(model, bundle, *, step, **kwargs):
+        point = _point(step, 3.8)
+        point["folds"][0].update(tau_H=math.exp(2), tau_H_at_bound=True)
+        for row in point["folds"][1:]:
+            row["tau_H_at_lower_bound"] = True
+        return point
+
+    def interrupt(path, model, optimizer, config, **state):
+        assert set(state.pop("snapshots")) == {1}
+        save(path, model, optimizer, config, **state)
+        raise InterruptedError
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(trainer, "evaluate_milestone_three_tier", score)
+        ctx.setattr(trainer, "save_checkpoint", interrupt)
+        with pytest.raises(InterruptedError):
+            trainer.run_capacity_scaling(task)
+    with pytest.raises(ValueError, match="Checkpoint missing retained snapshot for eligible winning step; restart run cleanly"):
+        trainer.run_capacity_scaling(task)
+
+
+def test_extra_panels_are_additive_for_checkpoints_and_completed_receipts(tmp_path):
+    output = tmp_path / "receipt.json"
+    checkpoint = tmp_path / "run.pt"
+    saved = {"F_pairwise_isolated": ["a", "b", "c"], "F_len_matched": ["d", "e", "f"]}
+    config = dict(output_path=str(output), extra_holdout_F_paths=saved)
+    receipt = dict(config=config)
+    write_json_with_sha256(output, receipt)
+    model = torch.nn.Linear(2, 2)
+    optimizer = torch.optim.AdamW(model.parameters())
+    trainer.save_checkpoint(checkpoint, model, optimizer, config, step=5)
+    new = dict(saved, F_pairwise_isolated=["./a", "b", "c"], F_denovo=["g", "h", "i"])
+    requested = dict(config, extra_holdout_F_paths=new)
+    assert trainer.load_checkpoint(checkpoint, model, optimizer, requested)["step"] == 5
+    assert trainer.run_capacity_scaling(requested) == receipt
+    for panels in ({"F_pairwise_isolated": saved["F_pairwise_isolated"]},
+                   dict(new, F_len_matched=["d", "f", "e"])):
+        requested = dict(config, extra_holdout_F_paths=panels)
+        with pytest.raises(ValueError, match="Checkpoint config"):
+            trainer.load_checkpoint(checkpoint, model, optimizer, requested)
+        with pytest.raises(ValueError, match="Completed receipt config"):
+            trainer.run_capacity_scaling(requested)

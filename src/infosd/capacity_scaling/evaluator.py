@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import math
 
 import numpy as np
@@ -76,13 +77,24 @@ def _nll(logits, targets, base_offset=None):
     return F.cross_entropy(scores, targets) / LN2
 
 
+def _prior_loss(x, targets, base_offset):
+    if base_offset is None:
+        return math.log2(x.shape[-1])
+    return float(_nll(torch.zeros_like(x), targets, base_offset))
+
+
 @torch.no_grad()
-def score_at_frozen_temperature(logits, targets, tau_star, base_offset=None):
+def score_at_frozen_temperature(
+    logits, targets, tau_star, base_offset=None, *, use_prior_only=False, tau_at_upper_bound=False
+):
     if tau_star <= 0 or not math.isfinite(tau_star):
         raise ValueError("Invalid temperature")
-    raw, cal = torch.stack((
-        _nll(logits, targets, base_offset), _nll(logits.float() / tau_star, targets, base_offset)
-    )).tolist()
+    raw = _nll(logits, targets, base_offset)
+    if use_prior_only or tau_at_upper_bound:
+        raw = float(raw)
+        cal = _prior_loss(logits, targets, base_offset)
+        return dict(L_raw=raw, L_cal=cal, delta_cal=max(0.0, raw - cal))
+    raw, cal = torch.stack((raw, _nll(logits.float() / tau_star, targets, base_offset))).tolist()
     return dict(L_raw=raw, L_cal=cal, delta_cal=raw - cal)
 
 
@@ -125,13 +137,22 @@ def solve_temperature_calibration(logits, targets, log_tau_bounds=LOG_TAU_BOUNDS
     raw, cal, log_tau = torch.stack((raw, cal, -inv.log())).tolist()
     if not math.isfinite(cal + raw):
         raise ValueError("Nonfinite calibration loss")
+    lower = abs(log_tau - lo) <= 1e-4
+    upper = abs(log_tau - hi) <= 1e-4
+    # Only the calibration pool can decide whether to discard the residual.
+    use_prior_only = bool(upper and (prior_loss := _prior_loss(x, targets, base_offset)) <= cal)
+    if use_prior_only:
+        cal = prior_loss
     return dict(
         L_raw=raw,
         L_cal=cal,
         delta_cal=max(0.0, raw - cal),
         tau_star=math.exp(log_tau),
         log_tau_star=log_tau,
-        tau_at_bound=min(abs(log_tau - lo), abs(log_tau - hi)) <= 1e-4,
+        tau_at_lower_bound=lower,
+        tau_at_upper_bound=upper,
+        tau_at_bound=lower,
+        use_prior_only=use_prior_only,
         log_tau_bounds=list(log_tau_bounds),
     )
 
@@ -142,7 +163,8 @@ def cross_fit_logits(train, homolog, fold, *, step, log_tau_bounds=LOG_TAU_BOUND
     if not homolog:
         for row in rows:
             row.update(L_H_pool=None, L_H_pool_cal=None, L_H_test=None, L_H_test_cal=None,
-                       delta_cal_H_pool=None, delta_cal_H_test=None, tau_H=None, tau_H_at_bound=None)
+                       delta_cal_H_pool=None, delta_cal_H_test=None, tau_H=None, tau_H_at_bound=None,
+                       tau_H_at_lower_bound=None, tau_H_at_upper_bound=None, tau_H_use_prior_only=None)
     for tier, caches in (("H", homolog), ("F", fold)):
         if tier == "H" and not caches:
             continue
@@ -151,9 +173,12 @@ def cross_fit_logits(train, homolog, fold, *, step, log_tau_bounds=LOG_TAU_BOUND
             x, y, *offset = (torch.cat(a) for a in zip(*pool, strict=True))
             fit = solve_temperature_calibration(x, y, log_tau_bounds, *offset)
             test_x, test_y, *test_offset = caches[s]
-            test = score_at_frozen_temperature(test_x, test_y, fit["tau_star"], *test_offset)
+            test = score_at_frozen_temperature(test_x, test_y, fit["tau_star"], *test_offset,
+                                               use_prior_only=fit["use_prior_only"])
             row[f"tau_{tier}"] = fit["tau_star"]
-            row[f"tau_{tier}_at_bound"] = fit["tau_at_bound"]
+            row[f"tau_{tier}_use_prior_only"] = fit["use_prior_only"]
+            for flag in ("at_bound", "at_lower_bound", "at_upper_bound"):
+                row[f"tau_{tier}_{flag}"] = fit[f"tau_{flag}"]
             for label, scores in (("pool", fit), ("test", test)):
                 row[f"L_{tier}_{label}_cal"] = scores["L_cal"]
                 row[f"L_{tier}_{label}"] = scores["L_raw"]
@@ -187,8 +212,24 @@ def evaluate_milestone_three_tier(
         model.train(was_training)
 
 
+def _tau_at_upper_bound(row, tier, log_tau_bounds):
+    if row.get(f"tau_{tier}_at_lower_bound") is True:
+        return False
+    tau = row.get(f"tau_{tier}")
+    return tau is not None and math.isfinite(tau) and tau >= 0.99 * math.exp(log_tau_bounds[1])
+
+
+def _tau_at_lower_bound(row, tier, *, log_tau_bounds=LOG_TAU_BOUNDS):
+    lower = row.get(f"tau_{tier}_at_lower_bound")
+    if lower is not None:
+        return bool(lower)
+    if not row.get(f"tau_{tier}_at_bound"):
+        return False
+    return not _tau_at_upper_bound(row, tier, log_tau_bounds)
+
+
 def eligible_pool_steps(trajectory, s, *, f_collapse_margin=0.12, max_loss_margin=0.05,
-                        selection_tier="H", vocab_size=VOCAB_SIZE):
+                        selection_tier="H", vocab_size=VOCAB_SIZE, log_tau_bounds=LOG_TAU_BOUNDS):
     """Return admissible steps using only the two complementary pools."""
     ordered = sorted(trajectory, key=lambda point: point["step"])
     if selection_tier not in ("H", "F"):
@@ -198,8 +239,9 @@ def eligible_pool_steps(trajectory, s, *, f_collapse_margin=0.12, max_loss_margi
     min_f_pool_cal = float("inf")
     for point in ordered:
         row = point["folds"][s]
-        primary, f = row[f"L_{selection_tier}_pool_cal"], row["L_F_pool_cal"]
-        if (row[f"tau_{selection_tier}_at_bound"] or row["tau_F_at_bound"] or primary is None
+        primary, f = row.get(f"L_{selection_tier}_pool_cal"), row.get("L_F_pool_cal")
+        if (_tau_at_lower_bound(row, selection_tier, log_tau_bounds=log_tau_bounds)
+                or _tau_at_lower_bound(row, "F", log_tau_bounds=log_tau_bounds) or primary is None or f is None
                 or not (math.isfinite(primary) and math.isfinite(f))):
             continue
         min_f_pool_cal = min(min_f_pool_cal, f)
@@ -209,13 +251,13 @@ def eligible_pool_steps(trajectory, s, *, f_collapse_margin=0.12, max_loss_margi
 
 
 def select_cross_fitted_trajectory_optimum(trajectory, *, f_collapse_margin=0.12, max_loss_margin=0.05,
-                                          selection_tier="H", vocab_size=VOCAB_SIZE):
+                                          selection_tier="H", vocab_size=VOCAB_SIZE, log_tau_bounds=LOG_TAU_BOUNDS):
     """Select on calibrated pool losses, then report the blind test folds."""
     selected = []
     for s in range(3):
         candidates = eligible_pool_steps(
             trajectory, s, f_collapse_margin=f_collapse_margin, max_loss_margin=max_loss_margin,
-            selection_tier=selection_tier, vocab_size=vocab_size
+            selection_tier=selection_tier, vocab_size=vocab_size, log_tau_bounds=log_tau_bounds
         )
         if not candidates:
             return dict(
@@ -248,13 +290,17 @@ def select_cross_fitted_trajectory_optimum(trajectory, *, f_collapse_margin=0.12
     entropy = math.log2(vocab_size)
     # Compare paired views at the same primary pool-selected step in each fold.
     for name in selected[0].get("extra_holdout_F", {}):
+        if not all(name in r.get("extra_holdout_F", {}) for r in selected):
+            continue
         rows = [r["extra_holdout_F"][name] for r in selected]
         losses = [r["L_F_test_cal"] for r in rows]
+        deltas = [r.get("delta_cal_F_test") for r in rows]
         loss = float(np.mean(losses))
+        lower = any(_tau_at_lower_bound(r, "F", log_tau_bounds=log_tau_bounds) for r in rows)
         result.setdefault("extra_holdout_F", {})[name] = dict(
             L_F_cal=loss, L_F_cal_se=float(np.std(losses, ddof=1) / math.sqrt(3)),
-            delta_h_global=entropy - loss, delta_cal_F=float(np.mean([r["delta_cal_F_test"] for r in rows])),
-            calibration_status="refused_miscalibrated" if any(r["tau_F_at_bound"] for r in rows) else "ok",
+            delta_h_global=entropy - loss, delta_cal_F=None if None in deltas else float(np.mean(deltas)),
+            calibration_status="refused_miscalibrated" if lower else "ok",
         )
     return dict(
         result,
@@ -262,8 +308,107 @@ def select_cross_fitted_trajectory_optimum(trajectory, *, f_collapse_margin=0.12
         delta_h_global=entropy - f,
         delta_h_cluster=None if h is None else f - h,
         delta_h_reuse=None if h is None else entropy - h,
-        delta_h_instance=None if h is None else max(0.0, h - result["L_T"]),
+        delta_h_instance=None if h is None or result["L_T"] is None else max(0.0, h - result["L_T"]),
     )
+
+
+def _winning_snapshot(metrics, trajectory, tier, *, log_tau_bounds=LOG_TAU_BOUNDS):
+    """Break ties by calibrated complementary-pool loss, never by test loss."""
+    folds = metrics.get("selected_folds", [])
+    if metrics.get("calibration_status") != "ok" or not folds:
+        return None, None
+    votes = [row["step"] for row in folds]
+    candidates = [point for point in trajectory if point["step"] in votes]
+
+    def order(point):
+        loss = np.mean([r[f"L_{tier}_pool_cal"] for r in point["folds"]])
+        return -votes.count(point["step"]), loss, point["step"]
+
+    winner = min(candidates, key=order)
+    temperatures = [
+        tau for row in winner["folds"]
+        if not _tau_at_lower_bound(row, tier, log_tau_bounds=log_tau_bounds)
+        and (tau := row.get(f"tau_{tier}")) is not None
+        and math.isfinite(tau) and tau > 0
+    ]
+    if not temperatures:
+        return None, None
+    return winner["step"], float(np.mean(temperatures))
+
+
+def _receipt_vocab_size(receipt):
+    config = receipt.get("config", {})
+    return receipt.get("vocab_size", config.get("vocab_size", config.get("model", {}).get("vocab_size", VOCAB_SIZE)))
+
+
+def _calibration_rows(receipt):
+    for key in ("trajectory", "screening_trajectory"):
+        for point in receipt.get(key) or ():
+            for row in point.get("folds", ()):
+                yield row
+                yield from row.get("extra_holdout_F", {}).values()
+
+
+def recover_upper_bound_miscalibrated_receipt(receipt):
+    """Replay legacy selection in memory, preserving the original sealed measurements."""
+    points = receipt.get("trajectory") or receipt.get("screening_trajectory")
+    if not points or any(len(point.get("folds", ())) != 3 for point in points):
+        return receipt
+    config = receipt.get("config", {})
+    bounds = config.get("log_tau_bounds", LOG_TAU_BOUNDS)
+
+    def legacy_upper_pin(row, tier):
+        key = f"tau_{tier}"
+        return (row.get(f"{key}_use_prior_only") is None
+                and _tau_at_upper_bound(row, tier, bounds)
+                and (row.get(f"{key}_at_bound", True) or row.get(f"{key}_at_upper_bound")))
+
+    h_paths = receipt.get("holdout_H_paths", config.get("holdout_H_paths"))
+    f_only = receipt.get("selection_tier") == "F" or config.get("selection_tier") == "F" or h_paths == []
+    selection_tier = "F" if f_only else "H"
+    tiers = ("F",) if f_only else ("H", "F")
+    if not any(legacy_upper_pin(row, tier) for row in _calibration_rows(receipt) for tier in tiers):
+        return receipt
+
+    # Normalize both trajectories even if the original H selection cannot be replayed.
+    vocab_size = _receipt_vocab_size(receipt)
+    entropy = math.log2(vocab_size)
+    view = deepcopy(receipt)
+    for row in _calibration_rows(view):
+        for tier in ("H", "F"):
+            if not legacy_upper_pin(row, tier):
+                continue
+            key = f"tau_{tier}"
+            row[f"{key}_at_upper_bound"] = True
+            row[f"{key}_at_lower_bound"] = row[f"{key}_at_bound"] = False
+            # A frozen prior's loss is split-specific and cannot be inferred from metadata.
+            if "base_prior_meta" not in receipt:
+                row[f"{key}_use_prior_only"] = True
+            for split in ("pool", "test"):
+                raw = f"L_{tier}_{split}"
+                cal = f"{raw}_cal"
+                if "base_prior_meta" not in receipt:
+                    row[cal] = entropy
+                if row.get(raw) is not None and row.get(cal) is not None:
+                    row[f"delta_cal_{tier}_{split}"] = max(0.0, row[raw] - row[cal])
+
+    # A pin in a read-only track or a separate screening run cannot explain a refusal here.
+    if not any(legacy_upper_pin(row, tier) for point in points for row in point["folds"] for tier in tiers):
+        return view
+    points = view.get("trajectory") or view["screening_trajectory"]
+    if any(row.get("L_F_test_cal") is None for point in points for row in point["folds"]):
+        return view
+    metrics = select_cross_fitted_trajectory_optimum(
+        points, selection_tier=selection_tier, vocab_size=vocab_size, log_tau_bounds=bounds
+    )
+    if metrics["calibration_status"] != "ok":
+        return view
+    step, temperature = _winning_snapshot(metrics, points, selection_tier, log_tau_bounds=bounds)
+    if step is None:
+        return view
+    view.pop("extra_holdout_F", None)
+    view.update(metrics, winning_step=step, temperature=temperature, upper_bound_recovered=True)
+    return view
 
 
 def rescore_singleton_receipt_on_F(receipt):
@@ -272,6 +417,7 @@ def rescore_singleton_receipt_on_F(receipt):
     A legacy MLM trajectory only contains full evaluations for H winners. Screening
     covers all milestones but uses one mask pass, so its provenance must stay visible.
     """
+    receipt = recover_upper_bound_miscalibrated_receipt(receipt)
     config = receipt.get("config", {})
     screening = receipt.get("screening_trajectory")
     trajectory = receipt.get("trajectory")
@@ -286,8 +432,11 @@ def rescore_singleton_receipt_on_F(receipt):
     points = screening or trajectory
     if not points:
         return dict(view, f_selection_source="receipt_fallback")
-    vocab = receipt.get("vocab_size", config.get("vocab_size", config.get("model", {}).get("vocab_size", VOCAB_SIZE)))
-    metrics = select_cross_fitted_trajectory_optimum(points, selection_tier="F", vocab_size=vocab)
+    metrics = select_cross_fitted_trajectory_optimum(
+        points, selection_tier="F", vocab_size=_receipt_vocab_size(receipt),
+        log_tau_bounds=config.get("log_tau_bounds", LOG_TAU_BOUNDS)
+    )
+    view.pop("extra_holdout_F", None)
     view.update(metrics, f_selection_source="retroactive_screening_F" if screening else "trajectory_F")
     view["L_F_cal_se"] = view["SE_3_F"] = metrics["SE_3"]
     return view

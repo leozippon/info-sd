@@ -269,6 +269,57 @@ def test_short_effective_slice_anchors_the_offset_without_swallowing_the_smalles
     assert intra["n_eff"] == pytest.approx([law.effective_depth(128, 8, **hill)])
 
 
+@pytest.mark.parametrize("form", ["hill", "logarithmic"])
+def test_clustered_law_uses_singleton_curve_for_fit_and_blind_prediction(form):
+    curve = law.build_empirical_global_curve([dict(status="ok", M=m, P_star_global=3e4 * math.sqrt(m))
+                                             for m in (8, 256)])
+
+    def point(m, n):
+        if form == "hill":
+            share = law._hill_share(law.effective_depth(n, m, 0.75, n_50=20, k=1.6), 20, 1.6)
+        else:
+            share = math.log(n) / (math.log(n) + 3)
+        p = 3e4 * math.sqrt(m) + 5e4 * (m * share)**0.75
+        return dict(P_sat=p, se_ln_p_sat=0.02, cluster_counts={str(n): m})
+
+    rows = [point(m, n) for m in (16, 64, 256) for n in (1, 4, 16, 256)]
+    fit = law.fit_clustered_scaling_law(rows, form, empirical_global_curve=curve)
+    assert fit["status"] == "ok" and fit["empirical_global_curve"] == curve
+    assert fit["alpha_hat"] == pytest.approx(0.75) and fit["r2_log"] == pytest.approx(1)
+    assert "P_global" not in fit["parameters"] and "P_global" not in fit["uncertainty"]
+    assert law.predict_blind_p_sat(fit, {"1": 512}) == pytest.approx(3e4 * math.sqrt(512))
+    expected = point(32, 8)["P_sat"] + 3e4 * (8 - math.sqrt(32))
+    assert law.predict_blind_p_sat(fit, {"1": 32, "8": 32}, empirical_global_curve=curve) == pytest.approx(expected)
+
+
+def test_empirical_slice_caps_each_raw_width_before_fitting_effective_cluster_gain():
+    from matplotlib.figure import Figure
+
+    from scripts.capacity_scaling.plot_scaling_grids import plot_slice
+
+    curve = law.build_empirical_global_curve([dict(status="ok", M=m, P_star_global=1e4 * m)
+                                             for m in (8, 128)])
+    hill = dict(alpha=0.7, n_50=16, k=2)
+    widths = [8, 16, 32, 64, 128]
+    rows = []
+    for m in widths:
+        row = dict(M=m, n=8, se_ln_p_sat=0.01, status="ok")
+        gain = 8e4 * law.effective_clusters(row, **hill)**0.5
+        rows.append(dict(row, P_sat=gain + min(1e4 * m, gain)))
+    fit = law.fit_inter_cluster_slice_power_law(rows, hill_params=hill, empirical_global_curve=curve)
+    assert fit["P_0"] == pytest.approx([min(1e4 * r["M"], r["P_sat"] / 2) for r in rows])
+    assert "P_0" not in fit["uncertainty"]
+    assert fit["alpha_hat"] == pytest.approx(0.5) and fit["ols_slope_shifted"] == pytest.approx(0.5)
+    assert fit["predictions"] == pytest.approx([r["P_sat"] for r in rows])
+    ax = Figure().subplots()
+    plot_slice(ax, rows, widths, "M", fit, hill_params=hill)
+    assert ax.lines[-1].get_ydata() == pytest.approx(fit["predictions"])
+    raw = law.fit_inter_cluster_slice_power_law(rows, empirical_global_curve=curve)
+    assert raw["P_0"] == fit["P_0"]
+    fixed = law.fit_inter_cluster_slice_power_law(rows, empirical_global_curve=curve, p_global_fixed=1e4)
+    assert fixed["P_0"] == 1e4
+
+
 def test_inter_cluster_slice_aligns_unsaturated_rows_onto_effective_clusters():
     hill = dict(alpha=0.5, n_50=200.0, k=3.0)
     widths = (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
@@ -479,7 +530,7 @@ def test_synthetic_staging_records_paired_draws_and_reuses_completed_cells(tmp_p
     from src.infosd.capacity_scaling.study import load_config
 
     config = load_config()
-    for section in ("ignition_gate", "gate2_pilot", "moe_sweep"):
+    for section in ("ignition_gate", "gate2_pilot", "moe_sweep", "global_rulebook_dial"):
         config.pop(section)
     config.update(data_root=str(tmp_path), alphas=[0.5])
     config["grid"] = dict(breadth_depths=[4], depth_widths=[8],

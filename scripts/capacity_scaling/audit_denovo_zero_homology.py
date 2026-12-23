@@ -9,7 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from src.infosd.capacity_scaling.denovo_showdown import audit_zero_homology, load_benchmarks
+from src.infosd.capacity_scaling.denovo_showdown import GLOBAL_DATASET, audit_zero_homology, load_benchmarks
 from src.infosd.capacity_scaling.study import MMSEQS_CONFIG, SEED_INDICES, cell_directory, load_config, staged_cells
 from src.infosd.capacity_scaling.trainer import valid_receipt
 from src.infosd.core.amino_acids import AA20
@@ -19,18 +19,22 @@ from src.infosd.panmodal_arena.megacorpus import (
 )
 
 
-def training_archives(config, seeds):
+def training_archives(config, seeds, denovo_data_root=None):
     root = Path(config["data_root"])
-    names = set(staged_cells(config))
-    for seed in seeds:
-        names.update(p.name for p in (root / f"seed_{seed}").glob("mmseqs_natural_M*_n1"))
-    singleton = sorted(name for name in names if (m := re.fullmatch(r"mmseqs_natural_M(\d+)_n1", name))
-                       and 0 < int(m[1]) <= 524288)
-    if not singleton:
-        raise ValueError("No staged singleton training archives")
+    if denovo_data_root is None:
+        names = set(staged_cells(config))
+        for seed in seeds:
+            names.update(p.name for p in (root / f"seed_{seed}").glob("mmseqs_natural_M*_n1"))
+        singleton = sorted(name for name in names if (m := re.fullmatch(r"mmseqs_natural_M(\d+)_n1", name))
+                           and 0 < int(m[1]) <= 524288)
+        if not singleton:
+            raise ValueError("No staged singleton training archives")
+    else:
+        singleton = [GLOBAL_DATASET]
     archives = {}
     for regime, cells in (("singleton", singleton), ("clustered", ["blind_natural_32x", "blind_natural_128x"])):
-        paths = {(name, seed): root / cell_directory(name, seed) / "train.npz" for seed in seeds for name in cells}
+        folder = Path(denovo_data_root) if regime == "singleton" and denovo_data_root is not None else root
+        paths = {(name, seed): folder / cell_directory(name, seed) / "train.npz" for seed in seeds for name in cells}
         for path in paths.values():
             if not valid_receipt(path):
                 raise ValueError(f"Missing or invalid sealed training archive: {path}")
@@ -185,6 +189,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--study", type=Path, default=MMSEQS_CONFIG)
     parser.add_argument("--data-root", type=Path)
+    parser.add_argument("--denovo-data-root", type=Path,
+                        help="Audit the structural singleton training panel at M=32768 as the global model")
     parser.add_argument("--seed-indices", nargs="+", type=int)
     parser.add_argument("--megascale", type=Path)
     parser.add_argument("--proteingym", type=Path)
@@ -207,7 +213,7 @@ def main():
     seeds = args.seed_indices or config.get("seed_indices", SEED_INDICES)
     panel = config.get("denovo_showdown", {})
     benchmarks = load_benchmarks(args.megascale or panel["megascale_path"], args.proteingym or panel["proteingym_path"])
-    archives = training_archives(config, seeds)
+    archives = training_archives(config, seeds, args.denovo_data_root)
     audit = audit_zero_homology(benchmarks, archives, sequence_search=partial(search_sequences, args=args),
                                 structure_search=partial(search_structures, args=args))
     audit["seed_indices"] = list(seeds)

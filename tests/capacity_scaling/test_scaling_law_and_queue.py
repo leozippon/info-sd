@@ -147,18 +147,32 @@ def test_mid_wave_directory_analysis(tmp_path):
     result = run("--receipts", root / "manifests", "--output-json", tmp_path / "empty.json")
     assert result.returncode != 0 and "No run receipts found" in result.stderr
     malformed = root / "inter_cluster_M4/gated_conv/ar/p0432k.json"
-    write_json_with_sha256(malformed, {"arch": "gated_conv"})
-    result = run("--output-json", tmp_path / "malformed.json")
-    assert result.returncode != 0 and "KeyError: 'config'" in result.stderr
+    write_json_with_sha256(malformed, receipt)
     Path(f"{malformed}.sha256").unlink()
     result = run("--output-json", tmp_path / "unsealed.json")
     assert result.returncode != 0 and f"Receipt checksum mismatch: {malformed.relative_to(tmp_path)}" in result.stderr
     assert not list(tmp_path.glob("*.json"))
 
 
+def test_scan_skips_metadata_before_checksum_verification(tmp_path):
+    receipt = dict(dataset="tiny", P_total=56256, arch="dense_transformer", objective="ar", rung="p0056k")
+    path = tmp_path / "p0056k.json"
+    write_json_with_sha256(path, receipt)
+    for filename in ("staging_inputs.json", "staged_datasets.json", "summary.json", "external_sota.json"):
+        metadata = tmp_path / filename
+        metadata.write_text(json.dumps({"config": {}, "arch": "dense_transformer"}))
+    (tmp_path / "splits.json").write_text("[]")
+    assert analyze_capacity_scaling.load_receipts([tmp_path]) == [receipt]
+    assert not analyze_capacity_scaling.has_new_receipts(tmp_path, path.stat().st_mtime_ns)
+    assert analyze_capacity_scaling.has_new_receipts(tmp_path, 0)
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        analyze_capacity_scaling.load_receipts([metadata])
+
+
 def test_scan_waits_once_for_late_sidecar(tmp_path, monkeypatch):
     path = tmp_path / "p0056k.json"
-    write_json_with_sha256(path, {"config": {}})
+    receipt = dict(dataset="tiny", P_total=56256, arch="dense_transformer", objective="ar", rung=path.stem)
+    write_json_with_sha256(path, receipt)
     sidecar = Path(f"{path}.sha256")
     content = sidecar.read_text()
     sidecar.unlink()
@@ -169,7 +183,7 @@ def test_scan_waits_once_for_late_sidecar(tmp_path, monkeypatch):
         sidecar.write_text(content)
 
     monkeypatch.setattr(analyze_capacity_scaling.time, "sleep", deliver_sidecar)
-    assert analyze_capacity_scaling.load_receipts([tmp_path]) == [{"config": {}}]
+    assert analyze_capacity_scaling.load_receipts([tmp_path]) == [receipt]
     assert delays == [0.05]
 
 
@@ -509,27 +523,27 @@ def _manifest_worker(task, devices, slot):
     write_json_with_sha256(task["output_path"], {"complete": True})
 
 
-def test_standalone_manifest_runs_p0_then_p1(tmp_path, monkeypatch, capsys):
+def test_standalone_manifest_runs_active_then_frozen(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(run_spot_queue, "_worker", _manifest_worker)
-    p0, p1 = (str(tmp_path / f"{name}.json") for name in ("anchor", "curated"))
+    anchor, curated = (str(tmp_path / f"{name}.json") for name in ("anchor", "curated"))
     manifest = tmp_path / "manifest.json"
     write_json_with_sha256(manifest, {"tasks": [
-        dict(output_path=p1, benchmark="cath_pfam_benchmark"),
-        dict(output_path=p0, benchmark="mmseqs_natural"),
+        dict(output_path=curated, benchmark="cath_pfam_benchmark"),
+        dict(output_path=anchor, benchmark="mmseqs_natural"),
     ]})
-    assert run_queue(None, ["0"], manifest_path=manifest) == [p0, p1]
-    assert valid_receipt(p0) and valid_receipt(p1)
-    Path(p1).unlink()
+    assert run_queue(None, ["0"], manifest_path=manifest) == [anchor, curated]
+    assert valid_receipt(anchor) and valid_receipt(curated)
+    Path(curated).unlink()
 
     argv = ["run_spot_queue.py", "--manifest", str(manifest), "--gpus", "0", "--min-free-gpu-mib", "0"]
     monkeypatch.setattr(run_spot_queue.signal, "signal", lambda *_: None)
     monkeypatch.setattr(sys, "argv", [*argv, "--dry-run", "--wait-for-peers"])
     run_spot_queue.main()
-    assert capsys.readouterr().out.splitlines() == [p1]
+    assert capsys.readouterr().out.splitlines() == [curated]
 
 
-def test_undersized_queue_exits_with_p0_outstanding(tmp_path, monkeypatch):
+def test_undersized_queue_exits_with_active_work_outstanding(tmp_path, monkeypatch):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     manifest = tmp_path / "manifest.json"
     write_json_with_sha256(manifest, {"tasks": [
@@ -544,11 +558,11 @@ def test_undersized_queue_exits_with_p0_outstanding(tmp_path, monkeypatch):
 def test_queue_bounds_refinement_grace_per_manifest(tmp_path, monkeypatch, stale, publish_refinement):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(run_spot_queue, "_worker", _manifest_worker)
-    p0, p1, refined = (str(tmp_path / f"{name}.json") for name in ("anchor", "curated", "refined"))
+    anchor, curated, refined = (str(tmp_path / f"{name}.json") for name in ("anchor", "curated", "refined"))
     manifest = tmp_path / "manifest.json"
-    tasks = [dict(output_path=p0, benchmark="mmseqs_natural"), dict(output_path=p1, benchmark="cath_pfam_benchmark")]
+    tasks = [dict(output_path=anchor, benchmark="mmseqs_natural"), dict(output_path=curated, benchmark="cath_pfam_benchmark")]
     write_json_with_sha256(manifest, {"tasks": tasks})
-    write_json_with_sha256(p0, {"complete": True})
+    write_json_with_sha256(anchor, {"complete": True})
     now = 0.0
     grace = min(90.0, stale)
     published_at = 0.0
@@ -556,7 +570,7 @@ def test_queue_bounds_refinement_grace_per_manifest(tmp_path, monkeypatch, stale
     def advance(seconds):
         nonlocal now, published_at
         assert 0 < seconds <= min(5.0, stale / 10)
-        assert not valid_receipt(p1)
+        assert not valid_receipt(curated)
         now += seconds
         assert now <= published_at + grace
         if publish_refinement and not published_at:
@@ -568,7 +582,7 @@ def test_queue_bounds_refinement_grace_per_manifest(tmp_path, monkeypatch, stale
     monkeypatch.setattr(run_spot_queue, "time", SimpleNamespace(time=time.time, monotonic=lambda: now))
     stopped = SimpleNamespace(is_set=lambda: False, wait=advance)
     launched = run_queue(None, ["0"], manifest_path=manifest, wait_for_peers=True, stale_lease_sec=stale, stopped=stopped)
-    assert launched == ([refined, p1] if publish_refinement else [p1])
+    assert launched == ([refined, curated] if publish_refinement else [curated])
     assert now == pytest.approx(published_at + grace)
 
 

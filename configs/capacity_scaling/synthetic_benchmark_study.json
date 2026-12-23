@@ -7,6 +7,24 @@
   "checkpoint_root": "checkpoints/capacity_scaling/synthetic_benchmark",
   "seed": 20261217,
   "fold_size": 1024,
+  "global_rulebook_dial": {
+    "seed": 20261222,
+    "seed_indices": [0, 1, 2],
+    "fold_size": 512,
+    "objectives": ["ar", "mlm_15"],
+    "selection_tier": "F",
+    "max_rung": "p54p6m",
+    "arms": [
+      {"M": 4096, "B_bits": [0, 32000, 128000], "role": "primary"},
+      {"M": 4096, "B_bits": [512000, 1500000], "role": "diagnostic"},
+      {"M": 16384, "B_bits": [512000, 1500000], "role": "primary", "objective_max_rung": {"mlm_15": {"1500000": "p107m"}}}
+    ],
+    "gate": {
+      "slope_tolerance": 0.2,
+      "min_r2": 0.9,
+      "max_control_gain_bits_per_res": 0.03
+    }
+  },
   "grid": {
     "breadth_depths": [
       1,

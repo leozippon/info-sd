@@ -1,4 +1,4 @@
-"""Shared Phase B geometry, staged dataset inventory, and resource policy."""
+"""Shared study geometry, staged dataset inventory, and resource policy."""
 
 from __future__ import annotations
 
@@ -6,8 +6,9 @@ from collections import defaultdict
 import json
 from pathlib import Path
 
+from .backbones import LADDER_RUNGS
 from .trainer import MIN_COMPILE_PARAMETERS, valid_receipt
-from ..synthetic_pool.hamiltonian import HamiltonianConfig
+from ..synthetic_pool.hamiltonian import HamiltonianConfig, RULEBOOK_LENGTH
 
 ROOT = Path(__file__).resolve().parents[3]
 CONFIGS = ROOT / "configs/capacity_scaling"
@@ -15,15 +16,16 @@ DEFAULT_CONFIG = CONFIGS / "synthetic_benchmark_study.json"
 MMSEQS_CONFIG = CONFIGS / "mmseqs_natural_study.json"
 MIN_CALIBRATION_TOKENS = 1_000_000
 MAX_SEQUENCE_LENGTH = 384
-P0_STUDIES = ("mmseqs_natural", "synthetic_benchmark")
-FROZEN_STUDIES = ("cath_pfam_benchmark",)
-GLOBAL_CALIBRATION = "global_calibration_gate"
-GLOBAL_CALIBRATION_CONFIG = CONFIGS / f"{GLOBAL_CALIBRATION}_study.json"
+CLUSTERED_STUDIES = ("mmseqs_natural", "synthetic_benchmark")
+DENOVO_SHOWDOWN = "denovo_showdown"
+DENOVO_SHOWDOWN_CONFIG = CONFIGS / f"{DENOVO_SHOWDOWN}_study.json"
 EXPLICIT_PRIORS = "explicit_priors"
 EXPLICIT_PRIORS_CONFIG = CONFIGS / f"{EXPLICIT_PRIORS}_study.json"
-JOINT_STUDIES = (*P0_STUDIES, GLOBAL_CALIBRATION, EXPLICIT_PRIORS, *FROZEN_STUDIES)
-CROSS_DOMAIN = "cross_domain_k_global"
+CROSS_DOMAIN = "cross_domain_global"
 CROSS_DOMAIN_CONFIG = CONFIGS / f"{CROSS_DOMAIN}_study.json"
+FROZEN_STUDIES = ("cath_pfam_benchmark",)
+F_ONLY_STUDIES = (DENOVO_SHOWDOWN, EXPLICIT_PRIORS, CROSS_DOMAIN)
+JOINT_STUDIES = (*CLUSTERED_STUDIES, *F_ONLY_STUDIES, *FROZEN_STUDIES)
 INDEX = "staged_datasets.json"
 UNSTAGEABLE = "unstageable_cells"
 BELOW_FLOOR = "below_floor_cells"
@@ -31,10 +33,9 @@ TRUTH = "synthetic_domain_true_demand.json"
 GRID_WAVES = ("coarse_anchor", "fine_fill")
 PILOT_WAVE = "gate2_pilot"
 SINGLETON_CONTROL = "singleton_control"
-WAVES = ("ignition_gate", PILOT_WAVE, *GRID_WAVES, "blind", SINGLETON_CONTROL)
+WAVES = ("ignition_gate", PILOT_WAVE, *GRID_WAVES, "blind", SINGLETON_CONTROL, "shallow_wide_triangle")
 SEED_INDICES = (0, 1, 2)
 MOE_SWEEP = "moe_sweep"
-DENOVO_SHOWDOWN = "denovo_showdown"
 
 
 def load_config(path=DEFAULT_CONFIG):
@@ -43,15 +44,15 @@ def load_config(path=DEFAULT_CONFIG):
 
 def study_cells(config):
     """Enumerate coordinates once while retaining their membership on both axes."""
+    if config["benchmark"] == DENOVO_SHOWDOWN:
+        for m in config["widths"]:
+            yield dict(name=f"structural_singletons_M{m}_n1", M=m, n=1, role=SINGLETON_CONTROL,
+                       waves=[SINGLETON_CONTROL], selection_tier="F", extra_holdout_F=["F_denovo"])
+        return
     if config["benchmark"] == EXPLICIT_PRIORS:
         for name, arm in config["arms"].items():
             yield dict(name=name, n=1, role=SINGLETON_CONTROL, waves=[SINGLETON_CONTROL],
                        objective=config["objective"], selection_tier=config["selection_tier"], **arm)
-        return
-    if config["benchmark"] == GLOBAL_CALIBRATION:
-        from .global_calibration import calibration_cells
-
-        yield from calibration_cells(config)
         return
     if config["benchmark"] == CROSS_DOMAIN:
         common = dict(n=1, waves=[SINGLETON_CONTROL], role=SINGLETON_CONTROL,
@@ -63,7 +64,9 @@ def study_cells(config):
                     yield dict(**common, name=f"{domain}_{control}_M{m}_n1", M=m, domain=domain,
                                control=control, vocab_size=spec["vocab_size"], prior_vocab_size=prior,
                                seq_len=spec["seq_len"], extra_holdout_F=spec.get("extra_holdout_F", []))
-        dial = config["bit_dial"]
+        dial = config.get("bit_dial")
+        if not dial:
+            return
         for v in dial["vocab_sizes"]:
             for bits in dial["B_bits"]:
                 yield dict(**common, name=f"bit_dial_V{v}_B{bits}_M{dial['M']}_n1", M=dial["M"],
@@ -105,6 +108,23 @@ def study_cells(config):
                 depth=sorted(depth), waves=[wave for wave in WAVES if wave in waves],
                 role="calibration", **({"alpha": alpha} if alpha is not None else {}),
             )
+    for depth, widths in config.get("shallow_wide_triangle", {}).items():
+        n = int(depth)
+        for m in widths:
+            yield dict(name=f"{config['benchmark']}_M{m}_n{n}", M=m, n=n, role="calibration",
+                       waves=["shallow_wide_triangle"], breadth=["shallow_wide_triangle"], depth=[], shallow_wide=True)
+    if dial := config.get("global_rulebook_dial"):
+        for arm in dial["arms"]:
+            m = arm["M"]
+            for bits in arm["B_bits"]:
+                yield dict(name=f"synthetic_global_bit_dial_B{bits}_M{m}_n1", M=m, n=1, B_bits=bits,
+                           seq_len=RULEBOOK_LENGTH, role=SINGLETON_CONTROL, waves=[SINGLETON_CONTROL],
+                           domain="synthetic_global_bit_dial", dial_role=arm["role"], seed_base=dial["seed"],
+                           objectives=dial["objectives"], selection_tier=dial["selection_tier"],
+                           max_rung=dial["max_rung"], objective_max_rung={
+                               obj: spec.get(str(bits), dial["max_rung"])
+                               for obj, spec in arm.get("objective_max_rung", {}).items()
+                           })
     if blind := config.get("blind"):
         sources = {f"blind_natural_{m}x": m for m in blind.get("multipliers", [])}
         common = dict(role="blind", waves=["blind"])
@@ -133,22 +153,24 @@ def study_cells(config):
         if not isinstance(control, dict):
             raise ValueError("Expected singleton_control settings")
         widths = control.get("widths")
-        full = control.get("full_spine_widths", [])
         if (not isinstance(widths, list) or not widths or any(type(m) is not int or m <= 0 for m in widths)
                 or len(set(widths)) != len(widths) or any((m, 1) in coordinates for m in widths)):
             raise ValueError("Expected distinct positive singleton_control widths outside the n=1 grid")
-        if (not isinstance(full, list) or any(type(m) is not int for m in full)
-                or not set(full).issubset(widths)):
-            raise ValueError("Expected full_spine_widths to be a subset of singleton_control widths")
         extended = control.get("extended_widths", [])
         reference = config.get("singleton_ar_reference", {})
         if not set(extended).union(reference.get("widths", [])).issubset(widths):
             raise ValueError("Extension and reference widths must be staged singleton controls")
         for m in widths:
             yield dict(name=f"{config['benchmark']}_M{m}_n1", M=m, n=1, breadth=[], depth=[],
-                       waves=[SINGLETON_CONTROL], role=SINGLETON_CONTROL, full_spine=m in full,
+                       waves=[SINGLETON_CONTROL], role=SINGLETON_CONTROL, max_rung=control.get("max_rung"),
                        selection_tier=control.get("selection_tier", "F"),
                        extended_max_rung=control["extended_max_rung"] if m in extended else None)
+
+
+def base_rungs(cell):
+    """Use the configured singleton extension when present, otherwise the standard ceiling."""
+    maximum = cell.get("extended_max_rung") or cell.get("max_rung")
+    return LADDER_RUNGS[:LADDER_RUNGS.index(maximum) + 1] if maximum else LADDER_RUNGS
 
 
 def select_cells(cells, wave=None, names=None):
@@ -229,12 +251,26 @@ def extra_f_paths(config, cell, seed_idx):
     metadata = inventory / shared / "splits.json"
     declared = read_sealed_json(metadata)["tracks"] if metadata.is_file() else ()
     paths = {}
-    for track in ("F_pairwise_isolated", "F_len_matched"):
+    for track in ("F_pairwise_isolated", "F_len_matched", "F_denovo"):
         for relative in (cell_directory(cell["name"], seed_idx), shared):
             if ((relative == shared and track in declared)
                     or all(Path(p).is_file() for p in fold_paths(inventory / relative, track))):
                 paths[track] = fold_paths(root / relative, track)
                 break
+    if "F_denovo" not in paths:
+        relative = Path(DENOVO_SHOWDOWN) / "F_denovo"
+        locations = [(inventory.parent / relative, root.parent / relative)]
+        if config.get("f_denovo_dir"):
+            explicit = Path(config["f_denovo_dir"])
+            locations.insert(0, (explicit, explicit))
+        for source, destination in locations:
+            metadata = source / "splits.json"
+            if metadata.is_file():
+                read_sealed_json(metadata)
+            elif not all(Path(p).is_file() for p in fold_paths(source, "F_denovo")):
+                continue
+            paths["F_denovo"] = fold_paths(destination, "F_denovo")
+            break
     return paths
 
 
@@ -246,7 +282,7 @@ def completes_right_edge(cell):
 
 
 def is_priority_task(task):
-    return task.get("benchmark") in (*P0_STUDIES, GLOBAL_CALIBRATION, EXPLICIT_PRIORS)
+    return task.get("benchmark") in (*CLUSTERED_STUDIES, *F_ONLY_STUDIES)
 
 
 def seed_count(cell, d, *, turning=False):

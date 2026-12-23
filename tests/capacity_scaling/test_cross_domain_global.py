@@ -1,7 +1,6 @@
-"""Raw-symbol singleton pilot. No corpus downloads or accelerator required."""
+"""CPU checks for raw-symbol AR ladders and singleton staging."""
 
 from dataclasses import replace
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -9,18 +8,17 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from test_global_calibration import write_gate_ladders
 
-from scripts.capacity_scaling.analyze_cross_domain_k_global import analyze
-from scripts.capacity_scaling.analyze_global_calibration_gate import analyze as analyze_gate
+from scripts.capacity_scaling.analyze_cross_domain_global import analyze
 from scripts.capacity_scaling.build_scaling_manifest import (
     build_joint_manifest, build_manifest, estimate_manifest_gpu_hours,
 )
-from scripts.capacity_scaling.stage_cross_domain_k_global import stage
+from scripts.capacity_scaling.stage_clustered_benchmarks import stage_synthetic
+from scripts.capacity_scaling.stage_cross_domain_global import stage
 from src.infosd.capacity_scaling.backbones import (
     LADDER_RUNGS, backbone_parameter_count, build_backbone, count_backbone_parameters,
 )
-from src.infosd.capacity_scaling.cross_domain_k_global import (
+from src.infosd.capacity_scaling.cross_domain_global import (
     analyze_cross_domain_singleton_ladder, anonymize_named_entities_bytes,
     apply_global_alphabet_permutation, apply_per_clade_codon_table_permutation,
     apply_per_cluster_alphabet_permutation, calibrate_global_bits, compute_prior_conditioning_subtraction,
@@ -31,14 +29,14 @@ from src.infosd.capacity_scaling.cross_domain_k_global import (
 )
 from src.infosd.capacity_scaling.data import BatchPlan, load_archive, load_dataset_bundle, make_batch
 from src.infosd.capacity_scaling.evaluator import cache_split_logits, select_cross_fitted_trajectory_optimum
-from src.infosd.capacity_scaling.global_calibration import validate_calibration_gate_verdict
 from src.infosd.capacity_scaling.scaling_law import saturation_curve, singleton_acquisition
 from src.infosd.capacity_scaling.study import (
-    CONFIGS, CROSS_DOMAIN, CROSS_DOMAIN_CONFIG, GLOBAL_CALIBRATION, GLOBAL_CALIBRATION_CONFIG, INDEX, P0_STUDIES,
-    load_config, study_cells, synthetic_pool_config,
+    CLUSTERED_STUDIES, CROSS_DOMAIN, CROSS_DOMAIN_CONFIG, INDEX, load_config, study_cells,
 )
 from src.infosd.capacity_scaling.trainer import _empirical_entropy, run_capacity_scaling, valid_receipt
-from src.infosd.core.io import sha256_file, write_json_with_sha256
+from src.infosd.core.io import write_json_with_sha256
+from src.infosd.synthetic_pool import compute_global_rulebook_true_demand, sample_global_rulebook
+from src.infosd.synthetic_pool.hamiltonian import RULEBOOK_LENGTH
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -108,7 +106,7 @@ def test_bit_dial_and_real_ar_training(tmp_path, v):
                 holdout_F_paths=[tmp_path / f"holdout_F_set{i}.npz" for i in range(3)],
                 extra_holdout_F_paths={name: [tmp_path / f"holdout_{name}_set{i}.npz" for i in range(3)]
                                        for name in ("F_core", "F_open")},
-                loader=dict(min_holdout_sequences=4, require_disjoint_F_clusters=True),
+                loader=dict(min_holdout_sequences=4, min_extra_holdout_sequences=4, require_disjoint_F_clusters=True),
                 schedule=dict(s_max=32, n_milestones=4))
     receipt = run_capacity_scaling(task)
     assert receipt["calibration_status"] == "ok"
@@ -246,47 +244,11 @@ def test_thresholds_and_shared_hill():
     assert report["cells"][0]["shared_width"]["tau_s"] == pytest.approx(0.5)
 
 
-@pytest.fixture(scope="module")
-def gate_verdict(tmp_path_factory):
-    root = tmp_path_factory.mktemp("calibration")
-    config = load_config(GLOBAL_CALIBRATION_CONFIG)
-    for objective in config["objectives"]:
-        write_gate_ladders(root, config, objective)
-    report = analyze_gate(config, receipts=root)
-    digests = sorted(sha256_file(p) for p in root.rglob("*.json"))
-    assert report["n_receipts"] == len(digests) > 0
-    assert report["receipts_sha256"] == hashlib.sha256("".join(digests).encode()).hexdigest()
-    validate_calibration_gate_verdict(report, config)
-    return report
-
-
-def test_standalone_gate_rejects_unbound_or_incomplete_verdicts(tmp_path, gate_verdict):
-    config = load_config(CROSS_DOMAIN_CONFIG)
-    path = tmp_path / GLOBAL_CALIBRATION / "summary.json"
-    with pytest.raises(ValueError, match="Missing or invalid"):
-        build_manifest(config, receipts=tmp_path, inventory={})
-    track, *others = gate_verdict["tracks"]
-    bad = [
-        dict(benchmark=GLOBAL_CALIBRATION, gate_passed=True),
-        dict(gate_verdict, config_sha256="0" * 64), dict(gate_verdict, n_receipts=0),
-        dict(gate_verdict, receipts_sha256="z" * 64), dict(gate_verdict, required_tracks=[]),
-        dict(gate_verdict, tracks=others), dict(gate_verdict, tracks=[dict(track, passed=False), *others]),
-        dict(gate_verdict, tracks=[dict(track, checks=dict(complete=False)), *others]),
-    ]
-    for verdict in bad:
-        write_json_with_sha256(path, verdict)
-        with pytest.raises(ValueError, match="calibration"):
-            build_manifest(config, receipts=tmp_path, inventory={})
-    write_json_with_sha256(path, gate_verdict)
-    assert build_manifest(config, receipts=tmp_path, inventory={})["tasks"] == []
-
-
-def test_staging_to_english_receipt(tmp_path, gate_verdict):
-    write_json_with_sha256(tmp_path / GLOBAL_CALIBRATION / "summary.json", gate_verdict)
+def test_staging_to_english_receipt(tmp_path):
     config = load_config(CROSS_DOMAIN_CONFIG)
     config.update(data_root=str(tmp_path / "data"), output_root=str(tmp_path / "receipts"),
                   checkpoint_root=str(tmp_path / "checkpoint"), fold_size=3, schedule=dict(s_max=16, n_milestones=3))
-    spec = config["domains"]["english_text"]
+    spec = config["domains"]["natural_language"]
     spec.update(M=[12], seq_len=64)
     source = tmp_path / "english.jsonl"
     rows = [dict(sequence=f"we read about Ada Lovelace in chapter {chr(97 + i)} and " + "we read " * 10,
@@ -294,102 +256,92 @@ def test_staging_to_english_receipt(tmp_path, gate_verdict):
     # The extra record shares a document with row zero and cannot enter the panel.
     rows.insert(1, dict(rows[0], sequence="ignored " * 10, topic_cluster=42))
     source.write_text("".join(json.dumps(r) + "\n" for r in rows))
-    stage(config, {"english_text": source}, domains=["english_text"])
+    stage(config, {"natural_language": source}, domains=["natural_language"])
     assert valid_receipt(Path(config["data_root"]) / INDEX)
     manifest = build_manifest(config)
-    assert len(manifest["tasks"]) == 11
+    assert len(manifest["tasks"]) == 33
     task = manifest["tasks"][0]
     assert task["D"] == 12 * 64
     for key, paths in task["extra_holdout_F_paths"].items():
         assert all(valid_receipt(path) for path in paths)
         sequences = load_archive(paths[0]).sequences()
         assert all((b"Ada Lovelace" in row) == (key == "F_open") for row in sequences)
+    task["loader"]["min_extra_holdout_sequences"] = config["fold_size"]
     receipt = run_capacity_scaling(task)
     assert receipt["calibration_status"] == "ok"
     assert receipt["extra_holdout_F"]["F_open"]["L_F_cal"] == receipt["L_F_cal"]
     assert receipt["extra_holdout_F"]["F_core"]["L_F_cal"] != receipt["L_F_cal"]
     report = analyze(config)
-    assert set(report["domains"]["english_text"]["tracks"]) == {"baseline", "F_open", "F_core"}
-    assert report["rulers"][256]["status"] == "refused_insufficient_data"
+    assert set(report["domains"]["natural_language"]["tracks"]) == {"baseline", "F_open", "F_core"}
+    assert report["n_receipts"] == 1 and report["rulers"] == report["dials"] == {}
     write_json_with_sha256(tmp_path / "analysis.json", report)
-    assert len(build_manifest(config)["tasks"]) == 10
+    assert len(build_manifest(config)["tasks"]) == 32
     rows[0].pop("topic_cluster")
     source.write_text(json.dumps(rows[0]))
+    with pytest.raises(ValueError, match="Incompatible restaging"):
+        stage(config, {"natural_language": source}, domains=["natural_language"])
+    fresh = dict(config, data_root=str(tmp_path / "data_bad"))
     with pytest.raises(ValueError, match="isolation labels"):
-        stage(config, {"english_text": source}, domains=["english_text"])
+        stage(fresh, {"natural_language": source}, domains=["natural_language"])
 
 
-def _inventory(config):
-    inventory = {}
-    for cell in study_cells(config):
-        if config["benchmark"] == CROSS_DOMAIN:
-            d = cell["M"] * cell["seq_len"]
-        elif "alpha" in cell:
-            d = cell["M"] * cell["n"] * synthetic_pool_config(config, cell["alpha"]).seq_len
-        elif cell["role"] == "blind":
-            d = cell.get("budget", 42_000_000)
-        else:
-            d = cell["M"] * cell["n"] * 256
-        inventory[cell["name"]] = {str(i): d for i in config.get("seed_indices", range(3))}
-    return inventory
-
-
-def test_optional_trailing_inventory_and_heavy_order(tmp_path, gate_verdict):
-    opts = dict(output_root=tmp_path, checkpoint_root=tmp_path, inventory_root=tmp_path)
-    for name in P0_STUDIES:
-        inventory = _inventory(load_config(CONFIGS / f"{name}_study.json"))
-        key = next(k for k, d in inventory.items() if d["0"] >= 1_000_000)
-        write_json_with_sha256(tmp_path / name / INDEX, {key: inventory[key]})
-    before = build_joint_manifest(**opts)["tasks"]
-    assert {row["benchmark"] for row in before} == set(P0_STUDIES)
-    assert before[-1]["rung"] == LADDER_RUNGS[-1]
-    index = tmp_path / CROSS_DOMAIN / INDEX
-    write_json_with_sha256(index, {})
-    assert build_joint_manifest(**opts)["tasks"] == before
-    index.write_text("")
-    assert build_joint_manifest(**opts)["tasks"] == before
-    config = load_config(CROSS_DOMAIN_CONFIG)
-    key = next(iter(_inventory(config)))
-    write_json_with_sha256(index, {key: {"0": 16384}})
-    assert build_joint_manifest(**opts)["tasks"] == before
-    verdict = tmp_path / GLOBAL_CALIBRATION / "summary.json"
-    with pytest.raises(ValueError, match="Missing or invalid"):
-        build_joint_manifest(include_cross_domain=True, **opts)
-    write_json_with_sha256(verdict, dict(benchmark=GLOBAL_CALIBRATION, gate_passed=False))
-    with pytest.raises(ValueError, match="passing"):
-        build_joint_manifest(include_cross_domain=True, **opts)
-    write_json_with_sha256(verdict, dict(benchmark=GLOBAL_CALIBRATION, gate_passed=True))
-    with pytest.raises(ValueError, match="config_sha256"):
-        build_joint_manifest(include_cross_domain=True, **opts)
-    write_json_with_sha256(verdict, gate_verdict)
-    assert build_joint_manifest(**opts)["tasks"] == before
-    after = build_joint_manifest(include_cross_domain=True, **opts)["tasks"]
-    assert after[:len(before)] == before
-    assert len(after) == len(before) + 11
-    assert {t["dataset"] for t in after[len(before):]} == {key}
-
-
-def test_full_grid_budget_and_cap(tmp_path, gate_verdict):
+def test_staged_cross_domain_joint_budget_and_cap(tmp_path):
     opts = dict(output_root=tmp_path, checkpoint_root=tmp_path, inventory_root=tmp_path, stage="base")
-    for name in (*P0_STUDIES, CROSS_DOMAIN):
-        config = load_config(CONFIGS / f"{name}_study.json")
-        write_json_with_sha256(tmp_path / name / INDEX, _inventory(config))
-    verdict = tmp_path / GLOBAL_CALIBRATION / "summary.json"
-    write_json_with_sha256(verdict, gate_verdict)
-    tasks = build_joint_manifest(include_cross_domain=True, **opts)["tasks"]
-    main = [t for t in tasks if t["priority"] == 0]
-    pilot = tasks[len(main):]
-    assert {t["benchmark"] for t in main} == set(P0_STUDIES)
-    assert len(pilot) == len(_inventory(config)) * 11
-    assert {t["rung"] for t in pilot} == set(LADDER_RUNGS[:11])
-    assert all(t["priority"] == 3 and t["objective"] == "ar" and t["selection_tier"] == "F"
-               and t["gpus_per_task"] == 1 and not t["holdout_H_paths"] for t in pilot)
-    full_hours, pilot_hours = map(estimate_manifest_gpu_hours, (main, pilot))
-    print(f"Main {len(main)} tasks {full_hours:.6f} h, pilot {len(pilot)} tasks {pilot_hours:.6f} h, "
-          f"ratio {100 * pilot_hours / full_hours:.6f}%")
-    assert 0 < pilot_hours < 0.02 * full_hours
+    for name in CLUSTERED_STUDIES:
+        write_json_with_sha256(tmp_path / name / INDEX, {})
+    index = tmp_path / CROSS_DOMAIN / INDEX
+    assert build_joint_manifest(**opts)["tasks"] == []
+    write_json_with_sha256(index, {})
+    assert build_joint_manifest(**opts)["tasks"] == []
+    index.write_text("")
+    assert build_joint_manifest(**opts)["tasks"] == []
+    config = load_config(CROSS_DOMAIN_CONFIG)
+    assert set(config["domains"]) == {"genomics", "proteins", "natural_language"}
+    cells = list(study_cells(config))
+    assert len(cells) == 17 and all(c["control"] == "baseline" for c in cells)
+    inventory = {c["name"]: {str(i): c["M"] * c["seq_len"] for i in config["seed_indices"]} for c in cells}
+    write_json_with_sha256(index, inventory)
+    tasks = build_joint_manifest(**opts)["tasks"]
+    assert len(tasks) == 17 * 3 * 11
+    assert {(t["dataset"], t["seed_idx"], t["rung"]) for t in tasks} == {
+        (c["name"], i, r) for c in cells for i in range(3) for r in LADDER_RUNGS[:11]
+    }
+    assert all(t["benchmark"] == CROSS_DOMAIN and t["objective"] == "ar" and t["selection_tier"] == "F"
+               and t["gpus_per_task"] == 1 and not t["holdout_H_paths"] for t in tasks)
+    assert 0 < estimate_manifest_gpu_hours(tasks) <= 3.75
     with pytest.raises(ValueError, match="first eleven"):
-        build_manifest(dict(config, rungs=LADDER_RUNGS), inventory={}, gate_verdict_path=verdict)
+        build_manifest(dict(config, rungs=LADDER_RUNGS), inventory={}, receipts=tmp_path)
+
+
+def test_rulebook_singleton_bundle_and_training(tmp_path):
+    config = dict(load_config(), data_root=str(tmp_path / "data"), output_root=str(tmp_path / "receipts"),
+                  checkpoint_root=str(tmp_path / "checkpoints"))
+    dial = config["global_rulebook_dial"]
+    dial.update(fold_size=3, seed_indices=[1], arms=[dict(M=12, B_bits=[32000], role="primary")])
+    name = "synthetic_global_bit_dial_B32000_M12_n1"
+    inventory = stage_synthetic(config, cells=[name])
+    assert stage_synthetic(config, wave="singleton_control") == inventory
+    assert inventory[name] == {"1": 12 * RULEBOOK_LENGTH}
+    truth = compute_global_rulebook_true_demand(32000, 12)
+    assert inventory["calibration_truth"][name]["1"] == truth
+    tasks = build_manifest(config, wave="singleton_control")["tasks"]
+    assert len(tasks) == 24 and {t["objective"] for t in tasks} == {"ar", "mlm_15"}
+    seed = dial["seed"] + 1
+    assert all(t["seed"] == seed and t["calibration_truth"] == truth and not t["holdout_H_paths"]
+               and t["loader"]["min_holdout_sequences"] == dial["fold_size"] for t in tasks)
+    for i, path in enumerate([tasks[0]["train_path"], *tasks[0]["holdout_F_paths"]]):
+        expected = sample_global_rulebook(32000, 3 if i else 12, seed=seed, split_index=i)
+        np.testing.assert_array_equal(load_archive(path).tokens_flat.numpy(), expected.ravel())
+    for task in tasks:
+        if task["rung"] == LADDER_RUNGS[0]:
+            task["schedule"] = dict(s_max=4, n_milestones=3)
+            receipt = run_capacity_scaling(task)
+            assert receipt["selection_tier"] == "F" and receipt["L_H_cal"] is None
+            assert valid_receipt(task["output_path"])
+    assert len(build_manifest(config, wave="singleton_control")["tasks"]) == 22
+    Path(tasks[0]["train_path"]).unlink()
+    with pytest.raises(ValueError, match="invalid published"):
+        stage_synthetic(config, cells=[name])
 
 
 @pytest.mark.parametrize("v", [4, 20, 256])
@@ -407,24 +359,34 @@ def test_raw_ar_codelength_and_causality(v):
     assert score["L_cal"] == score["L_raw"]
 
 
-def test_staged_control_pairs_and_invalid_prior(tmp_path, gate_verdict):
-    write_json_with_sha256(tmp_path / GLOBAL_CALIBRATION / "summary.json", gate_verdict)
+def test_staged_control_pairs_and_invalid_prior(tmp_path):
     config = load_config(CROSS_DOMAIN_CONFIG)
-    config.update(data_root=str(tmp_path / "data"), output_root=str(tmp_path / "results"), fold_size=3)
-    config["domains"]["rfam_rna"].update(M=[12], seq_len=24)
-    config["bit_dial"].update(B_bits=[13], M=12, seq_len=32)
+    config.update(data_root=str(tmp_path / "data"), output_root=str(tmp_path / "receipts"),
+                  checkpoint_root=str(tmp_path / "checkpoints"), fold_size=3)
+    config["seed_indices"] = [0]
+    config["domains"]["genomics"].update(
+        M=[12], seq_len=24, prior_vocab_size=2,
+        controls=["prior", "shuffled", "global_permutation", "cluster_permutation"])
+    config["bit_dial"] = dict(vocab_sizes=[4, 20, 256], B_bits=[13], M=12, seq_len=32)
     source = tmp_path / "rna.jsonl"
     rng = np.random.default_rng(71)
     rows = [dict(sequence="".join(rng.choice(list("ACGU"), size=24)), rfam_family=i, covariance_cluster=i,
                  sequence_cluster=i) for i in range(21)]
+    rows[-1]["sequence"] = "acgt" * 6
     source.write_text("".join(json.dumps(r) + "\n" for r in rows))
-    inventory = stage(config, {"rfam_rna": source}, domains=["rfam_rna", "bit_dial"])
+    inventory = stage(config, {"genomics": source}, domains=["genomics", "bit_dial"])
     assert len(inventory) == 8
     tasks = build_manifest(config)["tasks"]
     assert len(tasks) == 8 * 11
+    dial = next(t for t in tasks if t["dataset"].startswith("bit_dial_V4_"))
+    run_capacity_scaling(dict(dial, schedule=dict(s_max=4, n_milestones=3)))
+    report = analyze(config)
+    assert report["dials"][4][0]["B_bits"] == 13
+    assert report["rulers"][4]["status"] == "refused_insufficient_data"
     train = {t["dataset"]: load_archive(t["train_path"]) for t in tasks if t["rung"] == LADDER_RUNGS[0]}
-    aligned = train["rfam_rna_prior_M12_n1"]
-    control = train["rfam_rna_shuffled_M12_n1"]
+    assert train["genomics_baseline_M12_n1"].tokens_flat[-24:].tolist() == [0, 1, 2, 3] * 6
+    aligned = train["genomics_prior_M12_n1"]
+    control = train["genomics_shuffled_M12_n1"]
     assert torch.equal(aligned.tokens_flat, control.tokens_flat)
     assert torch.equal(aligned.prior_channel_flat.reshape(12, -1).sum(1),
                        control.prior_channel_flat.reshape(12, -1).sum(1))

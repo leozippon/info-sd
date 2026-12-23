@@ -22,7 +22,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.capacity_scaling.run_capacity_scaling import read_manifest, run_task
-from src.infosd.capacity_scaling.study import JOINT_STUDIES, gpu_allocation, is_priority_task
+from src.infosd.capacity_scaling.study import FROZEN_STUDIES, gpu_allocation, is_priority_task
 from src.infosd.capacity_scaling.trainer import valid_receipt
 
 STALE_LEASE_SEC = 900.0
@@ -361,7 +361,7 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
             path = task["output_path"]
             if path in active or path in complete or path in unreleased or failures.get(path, 0) >= 2:
                 continue
-            if task.get("benchmark") == JOINT_STUDIES[-1] and priority_paths and path not in priority_paths:
+            if task.get("benchmark") in FROZEN_STUDIES and priority_paths and path not in priority_paths:
                 if priority_done is None:
                     for p in priority_paths - complete - active:
                         if valid_receipt(p):
@@ -370,7 +370,7 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
                 if not priority_done:
                     continue
                 if wait_for_peers and manifest_path is not None and not dry_run:
-                    # Give the fleet one window per manifest to publish unlocked P0 refinements.
+                    # Give the fleet one window per manifest to publish unlocked refinements.
                     if refine_deadline is None:
                         refine_deadline = now + min(90.0, stale_lease_sec)
                     if now < refine_deadline:
@@ -437,7 +437,7 @@ def run_queue(tasks, gpus, *, slots_per_gpu=3, stale_lease_sec=STALE_LEASE_SEC, 
                 in_grace = refine_deadline is not None and now < refine_deadline
                 if not (has_pending or in_grace or (
                     not failures and manifest_path is not None
-                    and any(t.get("benchmark") == JOINT_STUDIES[-1] and not is_priority_task(t) for t in tasks)
+                    and any(t.get("benchmark") in FROZEN_STUDIES and not is_priority_task(t) for t in tasks)
                     and any(resources[path][0] <= len(devices) for path in priority_paths - complete)
                 )):
                     break

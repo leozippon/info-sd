@@ -13,8 +13,8 @@ from scripts.capacity_scaling.stage_mmseqs_natural_benchmark import records
 from src.infosd.capacity_scaling.data import STRUCT_3DI_PAD_ID, load_dataset_bundle
 from src.infosd.capacity_scaling.explicit_priors import (
     evaluate_frozen_base_prior,
-    fit_h1_unigram_prior,
-    fit_h2_biophysics_prior,
+    fit_local_biophysics_prior,
+    fit_unigram_prior,
     save_frozen_base_prior,
 )
 from src.infosd.capacity_scaling.staging import seal, staging_lock, write_npz
@@ -71,10 +71,12 @@ def _fit_priors(config, source, root, i, inventory):
         if spec["dataset_source"] != name:
             raise ValueError("All frozen priors must use the same natural singleton source")
         kind = spec["base_prior"]
-        if kind == "h1_unigram":
-            prior = fit_h1_unigram_prior(bundle.train)
-        elif kind in ("h2_biophysics", "h2_shuffled"):
-            prior = fit_h2_biophysics_prior(bundle.train, shuffle_context=kind == "h2_shuffled", seed=config["seed"] + i)
+        if kind == "unigram":
+            prior = fit_unigram_prior(bundle.train)
+        elif kind in ("local_biophysics", "local_biophysics_shuffled"):
+            prior = fit_local_biophysics_prior(
+                bundle.train, shuffle_context=kind == "local_biophysics_shuffled", seed=config["seed"] + i
+            )
         else:
             raise ValueError(f"Unknown base prior {kind}")
         losses = [evaluate_frozen_base_prior(prior, split) for split in bundle.holdout_F]

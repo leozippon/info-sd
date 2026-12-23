@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import hashlib
 import json
 import math
 import os
@@ -34,6 +35,7 @@ from .data import (
 )
 from .evaluator import (
     LOG_TAU_BOUNDS,
+    _winning_snapshot,
     cache_split_logits,
     eligible_pool_steps,
     evaluate_milestone_three_tier,
@@ -118,11 +120,13 @@ def cosine_multiplier(step, total):
     return 0.1 + 0.45 * (1 + math.cos(math.pi * progress))
 
 
-def valid_receipt(path):
+def valid_receipt(path, *, payload: bytes | None = None):
+    """Check the seal against the file or the exact bytes already read by a scanner."""
     path = Path(path)
     try:
         digest, name = Path(str(path) + ".sha256").read_text().strip().split(maxsplit=1)
-        return name == path.name and sha256_file(path) == digest
+        actual = sha256_file(path) if payload is None else hashlib.sha256(payload).hexdigest()
+        return name == path.name and actual == digest
     except (FileNotFoundError, ValueError):
         return False
 
@@ -166,11 +170,38 @@ def _prune_snapshots(directory, steps):
 
 def _training_config(config):
     ignored = {"gpus_per_task", "gpu_slots", "priority", "checkpoint_interval", "timed_checkpoint_sec",
-               "eval_benchmarks", "save_final_checkpoint", "benchmark_sidecar_path", "final_checkpoint_path"}
+               "eval_benchmarks", "save_final_checkpoint", "benchmark_sidecar_path",
+               "final_checkpoint_path"}
     # Old manifests requested compilation even on the smallest rungs.
     if config.get("P_total", math.inf) < MIN_COMPILE_PARAMETERS:
         ignored.add("compile")
     return {"selection_tier": "H", **{key: value for key, value in config.items() if key not in ignored}}
+
+
+def _compatible_extra_holdout_F(saved_config, requested_config):
+    saved = saved_config.get("extra_holdout_F_paths") or {}
+    requested = requested_config.get("extra_holdout_F_paths") or {}
+    return all(
+        track in requested and list(map(Path, paths)) == list(map(Path, requested[track]))
+        for track, paths in saved.items()
+    )
+
+
+def _compatible_training_config(saved, requested):
+    if not _compatible_extra_holdout_F(saved, requested):
+        return False
+    # Only new read-only panels and their minimum-fold guard may differ between otherwise identical runs.
+    saved = _training_config(saved)
+    requested = _training_config(requested)
+    for item in (saved, requested):
+        item.pop("extra_holdout_F_paths", None)
+        if isinstance(item.get("loader"), dict):
+            loader = {k: v for k, v in item["loader"].items() if k != "min_extra_holdout_sequences"}
+            if loader:
+                item["loader"] = loader
+            else:
+                item.pop("loader", None)
+    return saved == requested
 
 
 def save_checkpoint(path, model, optimizer, config, **progress):
@@ -198,12 +229,13 @@ def save_checkpoint(path, model, optimizer, config, **progress):
 def load_checkpoint(path, model, optimizer, config):
     path = Path(path)
     state = torch.load(path, map_location="cpu", weights_only=False)
-    saved, requested = _training_config(state["config"]), _training_config(config)
-    if saved["selection_tier"] != requested["selection_tier"]:
+    saved_tier = state["config"].get("selection_tier", "H")
+    requested_tier = config.get("selection_tier", "H")
+    if saved_tier != requested_tier:
         legacy = "legacy " if "selection_tier" not in state["config"] else ""
         raise ValueError(
-            f"Checkpoint selection_tier mismatch: {legacy}{saved['selection_tier']}-selected checkpoint "
-            f"cannot be resumed under {requested['selection_tier']}-selection"
+            f"Checkpoint selection_tier mismatch: {legacy}{saved_tier}-selected checkpoint "
+            f"cannot be resumed under {requested_tier}-selection"
         )
     world = dist.get_world_size() if dist.is_initialized() else 1
     old_world = len(state["rng"])
@@ -213,7 +245,7 @@ def load_checkpoint(path, model, optimizer, config):
         old_world > 1 and world == 1 and config.get("arch") == "dense_transformer"
         and config.get("objective") == "mlm_15" and model.config.dropout == 0
     )
-    if saved != requested or not (old_world == world or can_consolidate):
+    if not _compatible_training_config(state["config"], config) or not (old_world == world or can_consolidate):
         raise ValueError("Checkpoint config or world size mismatch")
     progress = state["progress"]
     progress.setdefault("batch_world", old_world)
@@ -294,12 +326,14 @@ ZERO_CLUSTER_GAIN = 0.02
 MIN_IGNITION_STEPS = 20_000
 
 
-def _regime_stop(trajectory, total, *, selection_tier="H", vocab_size=VOCAB_SIZE):
+def _regime_stop(trajectory, total, *, selection_tier="H", vocab_size=VOCAB_SIZE, log_tau_bounds=LOG_TAU_BOUNDS):
     """Stop on two memorization rebounds or on a three-milestone plateau of an ignited model."""
     if len(trajectory) < 4 or trajectory[-1]["step"] < 0.20 * total:
         return False
     pool_key = f"L_{selection_tier}_pool_cal"
-    best = select_cross_fitted_trajectory_optimum(trajectory[:-2], selection_tier=selection_tier, vocab_size=vocab_size)
+    best = select_cross_fitted_trajectory_optimum(
+        trajectory[:-2], selection_tier=selection_tier, vocab_size=vocab_size, log_tau_bounds=log_tau_bounds
+    )
     if best["calibration_status"] != "ok":
         return False
     best_pool = np.mean([r[pool_key] for r in best["selected_folds"]])
@@ -399,14 +433,20 @@ def _plateau(trajectory, density, headroom_factor, H_0_emp, warmup, plateau_rel_
     )
 
 
-def _retain_candidates(model, screening, snapshots, *, selection_tier="H", vocab_size=VOCAB_SIZE):
-    """Pool eligibility only depends on the prefix, so only a new step can displace a winner."""
-    current = screening[-1]["step"]
+def _winning_steps(trajectory, *, selection_tier="H", **selection):
+    """Keep each fold's best step even when another fold has no eligible step yet."""
     keep = set()
     for fold in range(3):
-        candidates = eligible_pool_steps(screening, fold, selection_tier=selection_tier, vocab_size=vocab_size)
+        candidates = eligible_pool_steps(trajectory, fold, selection_tier=selection_tier, **selection)
         if candidates:
             keep.add(min(candidates, key=lambda pair: pair[1][f"L_{selection_tier}_pool_cal"])[0])
+    return keep
+
+
+def _retain_candidates(model, screening, snapshots, **selection):
+    """Pool eligibility only depends on the prefix, so only a new step can displace a winner."""
+    current = screening[-1]["step"]
+    keep = _winning_steps(screening, **selection)
     for step in snapshots.keys() - keep:
         del snapshots[step]
     if current in keep:
@@ -414,29 +454,6 @@ def _retain_candidates(model, screening, snapshots, *, selection_tier="H", vocab
             name: tensor.to(device="cpu", dtype=torch.bfloat16, copy=True)
             for name, tensor in model.state_dict().items()
         }
-
-
-def _winning_snapshot(metrics, trajectory, tier):
-    """Break ties by calibrated complementary-pool loss, never by test loss."""
-    folds = metrics.get("selected_folds", [])
-    if metrics.get("calibration_status") != "ok" or not folds:
-        return None, None
-    votes = [row["step"] for row in folds]
-    candidates = [point for point in trajectory if point["step"] in votes]
-
-    def order(point):
-        loss = np.mean([r[f"L_{tier}_pool_cal"] for r in point["folds"]])
-        return -votes.count(point["step"]), loss, point["step"]
-
-    winner = min(candidates, key=order)
-    temperatures = [
-        tau for row in winner["folds"]
-        if not row.get(f"tau_{tier}_at_bound") and (tau := row.get(f"tau_{tier}")) is not None
-        and math.isfinite(tau) and tau > 0
-    ]
-    if not temperatures:
-        return None, None
-    return winner["step"], float(np.mean(temperatures))
 
 
 def run_capacity_scaling(task, *, device="cpu", selection_tier="H", vocab_size=VOCAB_SIZE):
@@ -451,7 +468,7 @@ def run_capacity_scaling(task, *, device="cpu", selection_tier="H", vocab_size=V
     rank, world = (dist.get_rank(), dist.get_world_size()) if dist.is_initialized() else (0, 1)
     if valid_receipt(output):
         receipt = json.loads(output.read_text())
-        if _training_config(receipt["config"]) != _training_config(task):
+        if not _compatible_training_config(receipt["config"], task):
             raise ValueError("Completed receipt config mismatch")
         return receipt
     checkpoint = Path(task.get("checkpoint_path", output.with_suffix(".pt")))
@@ -480,7 +497,8 @@ def run_capacity_scaling(task, *, device="cpu", selection_tier="H", vocab_size=V
     effective_tier = loader.get("selection_tier", "H")
     if not random_pool and np.all(bundle.cluster_counts == 1):
         effective_tier = "F"
-    selection = dict(selection_tier=effective_tier, vocab_size=bundle.train.vocab_size)
+    log_tau_bounds = task.get("log_tau_bounds", LOG_TAU_BOUNDS)
+    selection = dict(selection_tier=effective_tier, vocab_size=bundle.train.vocab_size, log_tau_bounds=log_tau_bounds)
     checkpoint_config = dict(task, selection_tier=effective_tier)
     options.update(vocab_size=bundle.train.vocab_size, prior_vocab_size=bundle.train.prior_vocab_size)
     model = build_backbone(task["arch"], task["rung"], task["objective"], **options).to(device)
@@ -530,6 +548,10 @@ def run_capacity_scaling(task, *, device="cpu", selection_tier="H", vocab_size=V
     resuming = checkpoint.exists()
     if resuming:
         state = load_checkpoint(checkpoint, model, optimizer, checkpoint_config)
+        if retain_snapshots:
+            snapshots = state.setdefault("snapshots", {})
+            if state["trajectory"] and not _winning_steps(state["trajectory"], **selection).issubset(snapshots):
+                raise ValueError("Checkpoint missing retained snapshot for eligible winning step; restart run cleanly")
     else:
         state = dict(step=0, epoch=0, cursor=0, trajectory=[], snapshots={}, stopped=False, batch_world=world)
         if rank == 0:
@@ -547,7 +569,7 @@ def run_capacity_scaling(task, *, device="cpu", selection_tier="H", vocab_size=V
     can_merge = model.config.arch != "sparse_moe" and not model.config.use_aux_3di and not model.config.dropout
     merge_limit = micro_budget if can_merge and micro_budget > plan_budget else 0
     eval_budget = plan_budget * _batch_scale(device)
-    evaluation = dict(batch_tokens=eval_budget, log_tau_bounds=task.get("log_tau_bounds", LOG_TAU_BOUNDS))
+    evaluation = dict(batch_tokens=eval_budget, log_tau_bounds=log_tau_bounds)
     trajectory = state["trajectory"]
     if random_pool:
         plateau_args = dict(
@@ -671,7 +693,7 @@ def run_capacity_scaling(task, *, device="cpu", selection_tier="H", vocab_size=V
     if metrics.get("calibration_status") == "refused_miscalibrated":
         receipt.update(winning_step=None, temperature=None)
     if export:
-        winning_step, temperature = _winning_snapshot(metrics, trajectory, effective_tier)
+        winning_step, temperature = _winning_snapshot(metrics, trajectory, effective_tier, log_tau_bounds=log_tau_bounds)
         if winning_step is not None:
             if winning_step not in state["snapshots"]:
                 raise ValueError("Winning snapshot unavailable in resumed checkpoint")

@@ -20,6 +20,7 @@ H_0 = math.log2(20.0)
 LN2 = math.log(2.0)
 DISJOINT_PASSES = 7
 MAX_TRAIN_EVAL_SEQS = 1024
+MIN_EXTRA_HOLDOUT_SEQUENCES = 32
 
 
 def train_unigram_logp(split):
@@ -228,6 +229,7 @@ def load_dataset_bundle(
     extra_holdout_F_paths=None,
     require_disjoint_F_clusters=False,
     min_holdout_sequences=32,
+    min_extra_holdout_sequences=MIN_EXTRA_HOLDOUT_SEQUENCES,
     min_homolog_sequences=None,
     max_train_eval_seqs=MAX_TRAIN_EVAL_SEQS,
     max_eval_seqs_per_fold=MAX_TRAIN_EVAL_SEQS,
@@ -235,6 +237,8 @@ def load_dataset_bundle(
 ) -> DatasetBundle:
     if max_eval_seqs_per_fold < 1:
         raise ValueError("Expected a positive evaluation fold cap")
+    if min_extra_holdout_sequences < 1:
+        raise ValueError("min_extra_holdout_sequences must be at least 1")
     if selection_tier not in ("H", "F"):
         raise ValueError("Expected selection_tier H or F")
     train = load_archive(train_path, vocab_size=vocab_size, prior_vocab_size=prior_vocab_size)
@@ -245,6 +249,17 @@ def load_dataset_bundle(
         eff_min_h = min_homolog_sequences
     audit = {"train": train.counts()}
     tracks = extra_holdout_F_paths or {}
+
+    def check_size(tier, label, count):
+        if tier in tracks:
+            minimum, option = min_extra_holdout_sequences, "min_extra_holdout_sequences"
+        elif not is_random_pool:
+            minimum, option = (eff_min_h if tier == "H" else min_holdout_sequences), "min_holdout_sequences"
+        else:
+            return
+        if count < minimum:
+            raise ValueError(f"{label} below {option} ({minimum})")
+
     train_sequences = train.sequences() if holdout_H_paths or holdout_F_paths or tracks else set()
     if tracks.keys() & {"H", "F"}:
         raise ValueError("Reserved holdout track name")
@@ -266,7 +281,9 @@ def load_dataset_bundle(
             if source != tier:
                 splits[tier] = splits[source]
                 for i in range(3):
-                    audit[f"holdout_{tier}_set{i}"] = audit[f"holdout_{source}_set{i}"]
+                    label = f"holdout_{tier}_set{i}"
+                    audit[label] = audit[f"holdout_{source}_set{i}"]
+                    check_size(tier, label, audit[label]["post_filter"]["sequences"])
                 continue
         splits[tier] = []
         for i, path in enumerate(paths):
@@ -304,10 +321,7 @@ def load_dataset_bundle(
                     ):
                         raise ValueError(f"F component overlap in {label}")
                     fold_components[i].update(components)
-            if not is_random_pool:
-                minimum = eff_min_h if tier == "H" else min_holdout_sequences
-                if split.n_sequences < minimum:
-                    raise ValueError(f"{label} below min_holdout_sequences ({minimum})")
+            check_size(tier, label, split.n_sequences)
             audit[label] = dict(pre_filter=before, post_filter=split.counts())
             if split.n_sequences > max_eval_seqs_per_fold:
                 # Audit the complete split before systematic sampling in cluster order.
@@ -319,7 +333,7 @@ def load_dataset_bundle(
                 split = split.subset(order[positions.astype(int)])
                 audit[label]["evaluated"] = split.counts()
             splits[tier].append(split.to(device))
-    if require_disjoint_F_clusters or any(fold_components):
+    if require_disjoint_F_clusters or tracks or any(fold_components):
         for i, clusters in enumerate(fold_clusters):
             if (not seen_cluster_names.isdisjoint(clusters) or not homolog_clusters.isdisjoint(clusters)
                     or any(not other.isdisjoint(clusters) for other in fold_clusters[:i])):

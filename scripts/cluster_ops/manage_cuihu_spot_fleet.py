@@ -25,8 +25,8 @@ from scripts.capacity_scaling.build_scaling_manifest import build_joint_manifest
 from scripts.capacity_scaling.run_capacity_scaling import read_manifest
 from scripts.capacity_scaling.run_spot_queue import find_slots, task_resources
 from src.infosd.capacity_scaling.study import (
-    CONFIGS, DENOVO_SHOWDOWN, EXPLICIT_PRIORS, FROZEN_STUDIES, GLOBAL_CALIBRATION, INDEX, JOINT_STUDIES, ROOT, TRUTH,
-    is_priority_task, load_config,
+    CONFIGS, CROSS_DOMAIN, DENOVO_SHOWDOWN, EXPLICIT_PRIORS, FROZEN_STUDIES, INDEX, JOINT_STUDIES, ROOT, TRUTH,
+    F_ONLY_STUDIES, is_priority_task, load_config,
 )
 from src.infosd.capacity_scaling.trainer import valid_receipt
 from src.infosd.core.io import write_json_with_sha256
@@ -150,9 +150,11 @@ class Cuihu:
         local.mkdir(parents=True, exist_ok=True)
         self.request("ssh", "mkdir", "-p", "--", str(remote))
         study_includes = [f"--include=/{benchmark}/" for benchmark in JOINT_STUDIES]
-        self.request("rsync", "--exclude=manifests/", "--exclude=logs/", "--exclude=summary.json*",
-                     "--exclude=staged_datasets.json", *study_includes, "--exclude=/*",
-                     "--include=*/", "--include=*.json", "--include=*.sha256", "--exclude=*", "--prune-empty-dirs",
+        self.request("rsync", "--exclude=.*", "--exclude=*.npz", "--exclude=*.npz.sha256",
+                     "--exclude=manifests/", "--exclude=logs/", "--exclude=summary.json*",
+                     "--exclude=staged_datasets.json*", "--include=/zero_homology_audit.json*",
+                     *study_includes, "--exclude=/*",
+                     "--include=*/", "--include=*.json", "--include=*.json.sha256", "--exclude=*", "--prune-empty-dirs",
                      f"cuihu-aicoder:{remote}/", f"{local}/")
 
 
@@ -340,6 +342,9 @@ def configured_checkpoint_root(args):
                 stem = rung_stem(task["rung"], task.get("model"))
                 canonical = (task["benchmark"], f"seed_{task['seed_idx']}", task["dataset"],
                              task["arch"], task["objective"], f"{stem}.pt")
+                if path.parts[-7:] == ("mmseqs_natural", DENOVO_SHOWDOWN, *canonical[1:]):
+                    roots.add(args.repo / path.parents[6])
+                    continue
                 if path.parts[-6:] != canonical:
                     raise ValueError("Existing manifest has a noncanonical checkpoint path")
                 roots.add(args.repo / path.parents[5])
@@ -364,10 +369,21 @@ def synced_inputs(local, inventory_root):
         receipts[benchmark] = sorted(root.glob("seed_*/*/*/*/*.json"))
         seals = sorted(root.glob("seed_*/*/*/*/*.json.sha256"))
         paths = [*receipts[benchmark], *seals]
-        if benchmark not in (*FROZEN_STUDIES, GLOBAL_CALIBRATION, EXPLICIT_PRIORS) or inventory.is_file():
+        if benchmark not in (*FROZEN_STUDIES, *F_ONLY_STUDIES) or inventory.is_file():
             paths.append(inventory)
+        if benchmark == DENOVO_SHOWDOWN:
+            paths.extend(sorted(inventory.parent.glob("F_denovo/splits.json*")))
+            paths.extend(sorted(local.glob("zero_homology_audit.json*")))
+            paths.extend(sorted(root.glob("**/*.benchmarks.npz*")))
+            paths.extend(sorted((local / "mmseqs_natural").glob("**/blind_natural_*/*/*/*.benchmarks.npz*")))
+            paths.extend(sorted(path for path in root.glob("external_sota/*.json*")
+                                if not path.name.startswith("summary.json")))
+        if benchmark == EXPLICIT_PRIORS:
+            paths.extend(sorted((local / "mmseqs_natural").glob("seed_*/mmseqs_natural_M131072_n1/*/ar/*.json*")))
         if benchmark == "mmseqs_natural":
             paths.extend(inventory.parent.glob("standalone_F/splits.json*"))
+            paths.extend(sorted(root.glob(f"{DENOVO_SHOWDOWN}/seed_*/*/*/*/*.benchmarks.npz*")))
+            paths.extend(sorted(root.glob("seed_*/*/*/*/*.benchmarks.npz*")))
             paths.extend(sorted(root.glob(f"{DENOVO_SHOWDOWN}/seed_*/*/*/*/*.json")))
             paths.extend(sorted(root.glob(f"{DENOVO_SHOWDOWN}/seed_*/*/*/*/*.json.sha256")))
         stamps[benchmark] = file_stamp(paths)
@@ -384,10 +400,13 @@ def summary_truth_path(root, benchmark, inventory_dir):
 
 def refresh_summary(root, benchmark, receipts, inventory_dir):
     config = load_config(CONFIGS / f"{benchmark}_study.json")
-    if benchmark == EXPLICIT_PRIORS:
-        return
-    if benchmark == GLOBAL_CALIBRATION:
-        from scripts.capacity_scaling.analyze_global_calibration_gate import analyze
+    if benchmark in F_ONLY_STUDIES:
+        if benchmark == EXPLICIT_PRIORS:
+            from scripts.capacity_scaling.analyze_explicit_priors import analyze
+        elif benchmark == CROSS_DOMAIN:
+            from scripts.capacity_scaling.analyze_cross_domain_global import analyze
+        else:
+            from scripts.capacity_scaling.analyze_denovo_showdown import analyze
 
         write_json_with_sha256(root / "summary.json", analyze(config, receipts=root))
         return
@@ -397,7 +416,7 @@ def refresh_summary(root, benchmark, receipts, inventory_dir):
         analyze_capacity_scaling.load_truth(truth_path, master_seed=config["seed"]) if truth_path is not None else None
     )
     summary = analyze_capacity_scaling.analyze(
-        analyze_capacity_scaling.load_receipts(receipts), config=config, truth=truth,
+        analyze_capacity_scaling.load_receipts([root]), config=config, truth=truth,
     )
     analyze_capacity_scaling.write_summaries(summary, root)
 
@@ -419,8 +438,8 @@ def run_fleet(client, args, stopped):
                     receipts=args.local_receipts, inventory_root=args.inventory_root,
                     stage="refine", slots_per_gpu=args.slots_per_gpu,
                 )
-                if getattr(args, "include_denovo_showdown", False):
-                    options["include_denovo_showdown"] = True
+                options["include_denovo_showdown"] = getattr(args, "include_denovo_showdown", True)
+                options["prune_low_value_spines"] = getattr(args, "prune_low_value_spines", True)
                 manifest = build_joint_manifest(**options)
                 ready = current_priority(manifest["tasks"])
                 updated = list(receipt_mapping(ready, args.repo, args.remote_receipts))
@@ -438,6 +457,8 @@ def run_fleet(client, args, stopped):
             for benchmark in JOINT_STUDIES:
                 if stopped.is_set():
                     break
+                if benchmark in FROZEN_STUDIES:
+                    continue
                 root = args.local_receipts / benchmark
                 try:
                     inventory = args.inventory_root / benchmark
@@ -447,7 +468,14 @@ def run_fleet(client, args, stopped):
                         if truth_path is not None else []
                     )
                     inputs = current[benchmark], file_stamp(truth)
-                    if receipts[benchmark] and inputs != summaries.get(benchmark):
+                    available = receipts[benchmark] or (
+                        benchmark == DENOVO_SHOWDOWN and any(
+                            path.name.endswith(".benchmarks.npz") or (
+                                path.parent.name == "external_sota" and path.suffix == ".json")
+                            for path, *_ in current[benchmark]
+                        )
+                    )
+                    if available and inputs != summaries.get(benchmark):
                         refresh_summary(root, benchmark, receipts[benchmark], inventory)
                         summaries[benchmark] = inputs
                 except Exception:
@@ -476,8 +504,10 @@ def main():
     parser.add_argument("--interval", type=float, default=720)
     parser.add_argument("--cli-pacing", type=float, default=CLI_CALL_PACING_SECONDS,
                         help="Seconds to wait between Cuihu CLI calls")
-    parser.add_argument("--include-denovo-showdown", action="store_true",
-                        help="Schedule Priority-3A de novo showdown tasks in the joint manifest")
+    parser.add_argument("--include-denovo-showdown", action=argparse.BooleanOptionalAction, default=True,
+                        help="Schedule clustered showdown anchors")
+    parser.add_argument("--prune-low-value-spines", action=argparse.BooleanOptionalAction, default=True,
+                        help="Pause intermediate natural and Potts base ladders")
     parser.add_argument("--log", type=Path, default=Path("/tmp/infosd_cuihu_fleet.log"))
     args = parser.parse_args()
     if args.interval <= 0 or args.slots_per_gpu < 1:

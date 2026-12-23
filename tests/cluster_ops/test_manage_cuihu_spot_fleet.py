@@ -179,7 +179,7 @@ def test_reconcile_keeps_fallbacks_across_long_ticks(tmp_path, monkeypatch):
         local_receipts=tmp_path, slots_per_gpu=3, repo=tmp_path, python=tmp_path / "python",
         remote_manifest=tmp_path / "manifest.json", remote_receipts=tmp_path,
     )
-    tasks = [(f"{size}.json", dict(gpus_per_task=size, priority="P0")) for size in (4, 2, 1)]
+    tasks = [(f"{size}.json", dict(gpus_per_task=size, priority=0)) for size in (4, 2, 1)]
     stopped, blocked_until = [], {}
 
     def tick(now, jobs):
@@ -436,9 +436,7 @@ def test_fleet_recovers_and_republishes_after_new_receipt(tmp_path, monkeypatch,
     )
     fleet.run_fleet(Client(), args, Stop())
     assert updates == [[first], [refined], []]
-    assert analyses == [("mmseqs_natural", local / "mmseqs_natural")] * 2 + [
-        ("cath_pfam_benchmark", local / "cath_pfam_benchmark"),
-    ]
+    assert analyses == [("mmseqs_natural", local / "mmseqs_natural")] * 2
     assert any(record.exc_info and record.exc_info[1] is error for record in caplog.records)
 
 
@@ -488,8 +486,9 @@ def test_fleet_refreshes_surface_tables_when_fallback_truth_changes(tmp_path, mo
     benchmark = "synthetic_benchmark"
     seed = fleet.load_config(fleet.CONFIGS / f"{benchmark}_study.json")["seed"]
     root = args.local_receipts / benchmark
-    receipt = {"complete": True}
-    write_json_with_sha256(root / "seed_0/cell/dense_transformer/mlm_15/rung.json", receipt)
+    receipt = dict(dataset="cell", arch="dense_transformer", objective="mlm_15", rung="p0056k", P_total=56256)
+    write_json_with_sha256(root / "seed_0/cell/dense_transformer/mlm_15/p0056k.json", receipt)
+    (root / "seed_0/cell/dense_transformer/mlm_15/p0056k.benchmarks.json").write_text("{}")
     truth_path = tmp_path / "results/demand_measurement/synthetic_controls" / fleet.TRUTH
     pool = HamiltonianConfig.coherent_domains(0.5)
     seal_path = Path(f"{truth_path}.sha256")

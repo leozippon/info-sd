@@ -27,8 +27,10 @@ from src.infosd.capacity_scaling.scaling_law import (
     _seed_histogram,
     _surface_rows,
     _valid_hill_params,
+    build_empirical_global_curve,
     effective_clusters,
     effective_depth,
+    evaluate_empirical_global_curve,
     is_calibration_cell,
     pruned_top_rungs,
     saturation_curve,
@@ -113,7 +115,11 @@ def load_study(name, *, synthetic_root=None, truth=None):
         plateau = track.get("plateau_fit", {})
         # A summary-only export still renders without the new diagnostics.
         stale_selection = "w_shared" not in track and any(root.glob("seed_*/*_n1/*/*/*.json"))
-        refresh = (summary.get("effective_depth_model") != EFFECTIVE_DEPTH_MODEL
+        stale_curve = (not config.get("alphas") and track.get("cells")
+                       and "empirical_global_curve" not in groups[0].get("continuous", {}).get("clustered_hill", {})
+                       and build_empirical_global_curve(track) is not None
+                       and any(root.glob("seed_*/*_n1/*/*/*.json")))
+        refresh = (summary.get("effective_depth_model") != EFFECTIVE_DEPTH_MODEL or stale_curve
                    or study.SINGLETON_CONTROL in config and ("model" not in plateau or stale_selection)
                    or any("w_shared" not in g or "constant_p_star" not in g["continuous"]
                           or any("x_axis" not in f for f in g.get("inter_cluster", {}).values())
@@ -127,7 +133,16 @@ def load_study(name, *, synthetic_root=None, truth=None):
         else:
             raise FileNotFoundError(f"No summary or run receipts in {root}")
     if refresh:
-        summary = analyzer.analyze(analyzer.load_receipts([root]), config=config, truth=truth)
+        receipts = analyzer.load_receipts([root])
+        # Reference-only exports cannot reconstruct the primary ladders in a cached summary.
+        datasets = {cell["name"] for cell in study.study_cells(config)} - set(inventory.get(study.UNSTAGEABLE, {}))
+        if path.is_file() and not any(
+            row["objective"] == config["objective"] and row["arch"] == config["arch"] and row["dataset"] in datasets
+            for row in receipts
+        ):
+            summary = study.read_sealed_json(path)
+        else:
+            summary = analyzer.analyze(receipts, config=config, truth=truth)
     if summary["benchmark"] != name:
         raise ValueError(f"Summary benchmark does not match {name}")
     return config, inventory, summary
@@ -138,10 +153,11 @@ def completion_badge(cell, item, staged_sizes):
     sizes = staged_sizes or item.get("D_by_seed") or {0: item["D"]}
     required = study.seed_count(cell, min(sizes.values()))
     by_rung = {row["rung"]: row["n_seeds"] for row in item["rungs"] if row["n_seeds"] > 0}
-    base_counts = [by_rung[rung] for rung in LADDER_RUNGS if rung in by_rung]
+    expected = study.base_rungs(cell)
+    base_counts = [by_rung[rung] for rung in expected if rung in by_rung]
     present_base = len(base_counts)
     full_target_base = sum(n >= required for n in base_counts)
-    total_base = len(LADDER_RUNGS)
+    total_base = len(expected)
     if not required:
         return f"{present_base}/{total_base}", False
     saturated = full_target_base < total_base and pruned_top_rungs(dict(item, **cell), item["rungs"])
@@ -372,7 +388,13 @@ def plot_slice(ax, items, coordinates, field, fit, *, width=None, hill_params=No
     if compatible_fit and all(fit.get(key) is not None for key in keys):
         if inter:
             alpha = fit["alpha_hat"]
-            y = fit["P_0"] + fit["B"] * x_curve**alpha
+            if fit.get("global_baseline_mode") == "empirical_curve":
+                # Each measured width has its own capped global contribution.
+                axis = np.asarray(fit[fit["x_axis"]])
+                order = np.argsort(axis)
+                x_curve, y = axis[order], np.asarray(fit["predictions"])[order]
+            else:
+                y = fit["P_0"] + fit["B"] * x_curve**alpha
             label = rf"$\hat{{\alpha}}={alpha:.2f}$"
             if fit.get("alpha_at_upper_bound"):
                 label += " (linear)"
@@ -460,7 +482,15 @@ def plot_collapse(ax, items, surfaces, note=None):
     rows, counts = zip(*points) if points else ([], [])
     label = r"$M_{\mathrm{eff}}=\sum_m s_0(n_{\mathrm{eff},m})$" if params or not points else r"Clusters $M$ (unscaled)"
     marginal_axes(ax, COLLAPSE_X, (1, 10, 100, 1000), label)
-    ax.set_ylim(scale_limits(items, params["K_global_over_c"] if params else None))
+    curve = surface.get("empirical_global_curve") if params else None
+    base = params.get("K_global_over_c") if params else None
+    if curve is not None:
+        # At fixed M_eff several raw widths can coexist. Show each prediction at its own M.
+        widths = [_seed_histogram(item)[1].sum() if item.get("cluster_counts") is not None or item.get("cluster_counts_by_seed")
+                  else item["M"] for item in (*rows, *baseline_items)]
+        levels = evaluate_empirical_global_curve(curve, widths)
+        base = min(levels, default=None)
+    ax.set_ylim(scale_limits(items, base))
     plot_scales(ax, rows, counts)
     if not params:
         if points:
@@ -468,9 +498,6 @@ def plot_collapse(ax, items, surfaces, note=None):
         else:
             ax.text(0.5, 0.5, "No measured scales", transform=ax.transAxes, ha="center", color=MUTED)
         return
-    base = params["K_global_over_c"]
-    x = np.geomspace(*COLLAPSE_X, 200)
-    law = base + params["A_over_c"] * x ** params["alpha"]
     if baseline_items:
         strip_fraction, gap_fraction = 0.10, 0.01
         shift = strip_fraction + gap_fraction
@@ -487,20 +514,35 @@ def plot_collapse(ax, items, surfaces, note=None):
         singleton = all(item["n"] == 1 for item in baseline_items)
         strip.set_xlabel(r"$n{=}1$" if singleton else r"${<}1$", x=0.8 if singleton else 0.5,
                          ha="right" if singleton else "center", fontsize=5.5, color=MUTED, labelpad=4)
-        plot_scales(strip, baseline_items, (np.arange(len(baseline_items)) + 0.5) / len(baseline_items))
-        strip.axhline(base, color=MUTED, ls="--", lw=0.8, label="global-baseline")
+        positions = (np.arange(len(baseline_items)) + 0.5) / len(baseline_items)
+        plot_scales(strip, baseline_items, positions)
+        if curve is None:
+            strip.axhline(base, color=MUTED, ls="--", lw=0.8, label="global-baseline")
+        else:
+            strip.plot(positions, levels[len(rows):], "_", color=MUTED, label="global-baseline")
     at_bound = set(fit.get("at_bound", ()))
-    ax.plot(x, law, color=TEAL, lw=1.2, label="scale-law")
-    ax.axhline(base, color=MUTED, ls="--", lw=0.8, label="global-baseline")
-    mark = r"^{\dagger}" if "K_global_over_c" in at_bound else ""
-    ax.annotate(rf"$K_{{\mathrm{{global}}}}/c={compact(base)}{mark}$", (0.98, base),
-                xycoords=ax.get_yaxis_transform(), xytext=(0, 3), textcoords="offset points",
-                ha="right", va="bottom", fontsize=6, color=MUTED)
+    if curve is None:
+        x = np.geomspace(*COLLAPSE_X, 200)
+        law = base + params["A_over_c"] * x ** params["alpha"]
+        ax.plot(x, law, color=TEAL, lw=1.2, label="scale-law")
+        ax.axhline(base, color=MUTED, ls="--", lw=0.8, label="global-baseline")
+        mark = r"^{\dagger}" if "K_global_over_c" in at_bound else ""
+        ax.annotate(rf"$K_{{\mathrm{{global}}}}/c={compact(base)}{mark}$", (0.98, base),
+                    xycoords=ax.get_yaxis_transform(), xytext=(0, 3), textcoords="offset points",
+                    ha="right", va="bottom", fontsize=6, color=MUTED)
+        equation = SCALE_LAW
+    else:
+        x = np.asarray(counts)
+        law = levels[:len(rows)] + params["A_over_c"] * x ** params["alpha"]
+        ax.plot(x, law, "+", color=TEAL, ms=4, label="scale-law")
+        ax.plot(x, levels[:len(rows)], "_", color=MUTED, ms=4, label="global-baseline")
+        equation = r"$P^*=P^*_{\mathrm{global}}(M)+(A/c)\,M_{\mathrm{eff}}^{\alpha}$"
+        equation += "\nEmpirical baseline (−), prediction (+)"
 
     def value(key, digits):
         return rf"{params[key]:.{digits}f}" + (r"^{\dagger}" if key in at_bound else "")
 
-    lines = [SCALE_LAW + ("" if status == "ok" else f" ({STATUS_LABELS[status].lower()})"),
+    lines = [equation + ("" if status == "ok" else f" ({STATUS_LABELS[status].lower()})"),
              rf"$A/c={compact(params['A_over_c'])},\ \alpha={value('alpha', 2)},\ w={value('w', 2)}$",
              rf"$n_{{50}}={value('n_50', 1)},\ k={value('k', 2)}$"]
     if at_bound:
@@ -520,6 +562,7 @@ def heading(ax, title, detail=""):
 
 def matrix_coordinates(cells, full_matrix):
     """Keep retained depth-only measurements out of the rectangular matrix."""
+    cells = [c for c in cells if not c.get("shallow_wide") and "dial_role" not in c]
     widths = sorted({c["M"] for c in cells if c["breadth"]})
     depths = sorted({c["n"] for c in cells if c["breadth"]})
     if not full_matrix:
@@ -902,7 +945,7 @@ def plot_singletons(fig, slot, cells, inventory, items, track):
             ax.set_ylabel(r"$L_F^{\mathrm{cal}}$ (bits/res)", fontsize=7.5)
         if i >= 4:
             ax.set_xlabel(P_LABEL, fontsize=7.5)
-        title = f"M = {singleton_width(cell['M'])}" + (" · full 436M" if cell["full_spine"] else "")
+        title = f"M = {singleton_width(cell['M'])}"
         ax.set_title(title, loc="left", fontsize=8.2, pad=19, fontweight="bold")
         ax.axhline(H_0, ls=":", color=MUTED, lw=0.8, label="uniform-prior")
         item = items.get(name)
@@ -1033,7 +1076,7 @@ def build_figure(config, inventory, summary, title, *, truth_doc=None, truth=Non
     cells = list(study.study_cells(config))
     grid = [cell for cell in cells if cell["role"] == "calibration"]
     blind = [cell for cell in cells if cell["role"] == "blind"]
-    singletons = [cell for cell in cells if cell["role"] == study.SINGLETON_CONTROL]
+    singletons = [cell for cell in cells if cell["role"] == study.SINGLETON_CONTROL and "dial_role" not in cell]
     items = {item["dataset"]: item for item in summary["saturation"]}
     alphas = config.get("alphas", [])
     widths, depths = matrix_coordinates(grid, full_matrix)

@@ -1,12 +1,12 @@
-"""Stage the AR pilot from audited JSONL corpora or synthetic rule tables.
+"""Stage cross-domain AR ladders from audited JSONL corpora or synthetic rule tables.
 
 Supply --source DOMAIN=FILE for each selected natural domain. One JSON object
 per line contains "sequence" (text or raw symbol string) and every isolation
 key listed in the study. Byte sources can instead use "bytes_base64" for
 arbitrary binary windows. Isolation keys must come from upstream clustering.
 Order records independently of their labels. The first three retained blocks
-are fixed F folds, followed by nested train prefixes. Use --domains bit_dial
-to stage just the dials. A coding RNA source may additionally supply "clade"
+are fixed F folds, followed by nested train prefixes shared across training seeds.
+Use --domains bit_dial to stage only configured dials. A coding RNA source may additionally supply "clade"
 and select "codon_permutation" in its study controls (frame zero).
 """
 
@@ -18,7 +18,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from src.infosd.capacity_scaling.cross_domain_k_global import (
+from src.infosd.capacity_scaling.cross_domain_global import (
     anonymize_holdout,
     apply_global_alphabet_permutation,
     apply_per_clade_codon_table_permutation,
@@ -32,12 +32,13 @@ from src.infosd.capacity_scaling.cross_domain_k_global import (
     write_singleton_bundle,
 )
 from src.infosd.capacity_scaling.study import (
-    CROSS_DOMAIN_CONFIG, INDEX, cell_directory, load_config, select_cells, staged_cells, study_cells,
+    CROSS_DOMAIN_CONFIG, INDEX, cell_directory, load_config, read_sealed_json, select_cells, staged_cells, study_cells,
 )
+from src.infosd.capacity_scaling.trainer import valid_receipt
 from src.infosd.core.amino_acids import AA20
-from src.infosd.core.io import write_json_with_sha256
+from src.infosd.core.io import sha256_file, write_json_with_sha256
 
-ENCODERS = dict(rfam_rna=encode_rna_chemistry_channel, proteins_singleton_ar=encode_protein_biophysical_channel,
+ENCODERS = dict(genomics=encode_rna_chemistry_channel, proteins=encode_protein_biophysical_channel,
                 python_code=encode_python_grammar_channel)
 
 
@@ -57,7 +58,10 @@ def _source_rows(path, spec, count):
             if any(str(row[k]) in seen[k] for k in keys):
                 continue
             if alphabet:
-                data = bytes(alphabet.index(symbol) for symbol in row["sequence"][:length])
+                sequence = row["sequence"][:length]
+                if spec["vocab_size"] == 4:
+                    sequence = sequence.upper().replace("T", "U")
+                data = bytes(alphabet.index(symbol) for symbol in sequence)
             elif "bytes_base64" in row:
                 data = base64.b64decode(row["bytes_base64"], validate=True)[:length]
             else:
@@ -100,6 +104,23 @@ def _transform(split, cell, seed, clades):
     return transformed, dict(relocated_bits_per_cluster=bits)
 
 
+def _domain_fingerprint(config, domain, source_path):
+    if domain == "bit_dial":
+        dial = config["bit_dial"]
+        return dict(domain=domain, fold_size=config["fold_size"], seed=config["seed"],
+                    vocab_sizes=dial["vocab_sizes"], B_bits=dial["B_bits"], M=dial["M"], seq_len=dial["seq_len"])
+    spec = config["domains"][domain]
+    return dict(domain=domain, fold_size=config["fold_size"], seed=config["seed"],
+                vocab_size=spec["vocab_size"], seq_len=spec["seq_len"],
+                isolation_keys=spec["isolation_keys"], source_sha256=sha256_file(source_path))
+
+
+def _cell_bundle_valid(directory, cell):
+    tracks = ["F", *cell.get("extra_holdout_F", ())]
+    files = ["train.npz", *(f"holdout_{track}_set{j}.npz" for track in tracks for j in range(3))]
+    return all(valid_receipt(directory / name) for name in files)
+
+
 def stage(config, sources, *, domains=None, names=None):
     cells = select_cells(study_cells(config), names=names)
     if domains:
@@ -108,12 +129,22 @@ def stage(config, sources, *, domains=None, names=None):
         cells = [c for c in cells if c["domain"] in domains]
     root = Path(config["data_root"])
     inventory = staged_cells(config)
+    provenance_path = root / "staging_provenance.json"
+    provenance = read_sealed_json(provenance_path) if provenance_path.is_file() else {}
     size = config["fold_size"]
     for domain in dict.fromkeys(c["domain"] for c in cells):
         group = [c for c in cells if c["domain"] == domain]
-        if domain != "bit_dial":
-            if domain not in sources:
-                raise ValueError(f"Missing --source {domain}=FILE")
+        if domain != "bit_dial" and domain not in sources:
+            raise ValueError(f"Missing --source {domain}=FILE")
+        fingerprint = _domain_fingerprint(config, domain, sources.get(domain))
+        if domain in provenance and provenance[domain] != fingerprint:
+            raise ValueError(f"Incompatible restaging for {domain}: source or split settings changed")
+        raw = clades = folds = training = None
+        pending_any = any(
+            str(i) not in inventory.get(cell["name"], {}) or not _cell_bundle_valid(root / cell_directory(cell["name"], i), cell)
+            for cell in group for i in config["seed_indices"]
+        )
+        if domain != "bit_dial" and pending_any:
             count = max(c["M"] for c in group) + 3 * size
             raw, clades = _source_rows(sources[domain], config["domains"][domain], count)
             folds = [raw.subset(range(i * size, (i + 1) * size)) for i in range(3)]
@@ -123,6 +154,8 @@ def stage(config, sources, *, domains=None, names=None):
             for i in config["seed_indices"]:
                 seed = config["seed"] + i
                 directory = root / cell_directory(name, i)
+                if str(i) in inventory.get(name, {}) and _cell_bundle_valid(directory, cell):
+                    continue
                 if domain == "bit_dial":
                     v = cell["vocab_size"]
                     entries = math.ceil(max(config["bit_dial"]["B_bits"]) / math.floor(math.log2(v)))
@@ -137,6 +170,8 @@ def stage(config, sources, *, domains=None, names=None):
                         tracks = dict(F_open=held, F_core=[anonymize_holdout(f) for f in held])
                     d = write_singleton_bundle(directory, train, held, extra_holdout_F=tracks, **meta)
                 inventory.setdefault(name, {})[str(i)] = d
+        provenance[domain] = fingerprint
+    write_json_with_sha256(provenance_path, provenance)
     write_json_with_sha256(root / INDEX, inventory)
     return inventory
 

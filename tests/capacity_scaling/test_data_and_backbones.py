@@ -67,7 +67,7 @@ def test_component_and_parent_isolation_precedes_filtering_and_fold_caps(tmp_pat
     for i in range(3):
         write_split(h[i], 1 + i, [0, 1], ["a", "unseen"])
         write_split(f[i], 4 + i, [0, 0], [f"parent_{i}"], component_ids=[2 * i, 2 * i + 1])
-    opts = dict(min_holdout_sequences=1, max_eval_seqs_per_fold=1)
+    opts = dict(min_holdout_sequences=1, min_extra_holdout_sequences=2, max_eval_seqs_per_fold=1)
     bundle = load_dataset_bundle(train, holdout_F_paths=f, extra_holdout_F_paths={"F_pairwise_isolated": f}, **opts)
     assert not bundle.holdout_H
     assert bundle.extra_holdout_F["F_pairwise_isolated"] is bundle.holdout_F
@@ -90,6 +90,26 @@ def test_component_and_parent_isolation_precedes_filtering_and_fold_caps(tmp_pat
     load_dataset_bundle(train, h, f, **opts)
     with pytest.raises(ValueError, match="cluster overlap"):
         load_dataset_bundle(train, h, f, require_disjoint_F_clusters=True, **opts)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_extra_fold_minimum_is_independent_and_applies_before_sampling(tmp_path, shared):
+    train = tmp_path / "train.npz"
+    write_split(train, 0, [0, 1, 2], ["a", "b", "c"])
+    primary = [tmp_path / f"primary{i}.npz" for i in range(3)]
+    extra = primary if shared else [tmp_path / f"extra{i}.npz" for i in range(3)]
+    for i in range(3):
+        write_split(primary[i], i + 1, [0, 0], [f"primary{i}"])
+        if not shared:
+            write_split(extra[i], i + 4, [0, 0], [f"extra{i}"])
+    options = dict(holdout_F_paths=primary, min_holdout_sequences=1, max_eval_seqs_per_fold=1,
+                   extra_holdout_F_paths={"paired": extra})
+    with pytest.raises(ValueError, match="min_extra_holdout_sequences"):
+        load_dataset_bundle(train, min_extra_holdout_sequences=0, **options)
+    with pytest.raises(ValueError, match="holdout_paired_set0.*min_extra_holdout_sequences"):
+        load_dataset_bundle(train, min_extra_holdout_sequences=3, **options)
+    bundle = load_dataset_bundle(train, min_extra_holdout_sequences=2, **options)
+    assert bundle.extra_holdout_F["paired"][0].n_sequences == 1
 
 
 def test_audited_archive_and_batches(tmp_path):

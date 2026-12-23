@@ -15,8 +15,11 @@ from .trainer import valid_receipt
 from ..core.io import _atomic_write, sha256_file, write_json
 
 
-def strict_sequence_hit(pident, evalue):
-    return pident >= 30.0 or evalue <= 1e-3
+SEQUENCE_EVALUE_THRESHOLD = 1e-3
+
+
+def strict_sequence_hit(pident, evalue, *, evalue_threshold=SEQUENCE_EVALUE_THRESHOLD):
+    return pident >= 30.0 or evalue <= evalue_threshold
 
 
 @contextmanager
@@ -47,6 +50,7 @@ def staging_lock(root, config):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fingerprint = root / "staging_inputs.json"
         excluded = ("output_root", "checkpoint_root", "threads", "blind", "grid", "ignition_gate",
+                    "global_rulebook_dial", "shallow_wide_triangle",
                     "early_spine", PILOT_WAVE, MOE_SWEEP, SINGLETON_CONTROL, "singleton_ar_reference", DENOVO_SHOWDOWN)
         settings = {k: v for k, v in config.items() if k not in excluded}
         if fingerprint.exists():

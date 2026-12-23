@@ -13,14 +13,15 @@ import torch.nn.functional as F
 
 from scripts.capacity_scaling.stage_explicit_priors import stage
 from src.infosd.capacity_scaling.backbones import build_backbone, count_backbone_parameters
-from src.infosd.capacity_scaling.cross_domain_k_global import singleton_split, write_singleton_bundle
+from src.infosd.capacity_scaling.cross_domain_global import singleton_split, write_singleton_bundle
 from src.infosd.capacity_scaling.data import BatchPlan, LN2, make_batch
 from src.infosd.capacity_scaling.evaluator import (
     cache_split_logits, cross_fit_logits, score_at_frozen_temperature, solve_temperature_calibration,
 )
 from src.infosd.capacity_scaling.explicit_priors import (
-    AA_PHYSICOCHEMICAL_5D, _context_counts, analyze_explicit_prior_conditioning, evaluate_frozen_base_prior,
-    fit_h1_unigram_prior, fit_h2_biophysics_prior, load_frozen_base_prior, save_frozen_base_prior,
+    AA_PHYSICOCHEMICAL_5D, FrozenBasePrior, _context_counts, analyze_explicit_prior_conditioning,
+    evaluate_frozen_base_prior, fit_local_biophysics_prior, fit_unigram_prior, load_frozen_base_prior,
+    save_frozen_base_prior,
 )
 from src.infosd.capacity_scaling.scaling_law import saturation_curve
 from src.infosd.capacity_scaling.staging import write_archive
@@ -52,17 +53,17 @@ def test_descriptors_and_shuffled_control():
     for axis in (0, 1):
         np.testing.assert_array_equal(shuffled.sum(axis), actual.sum(axis))
     assert not np.array_equal(actual, shuffled)
-    real = fit_h2_biophysics_prior(train)
-    control = fit_h2_biophysics_prior(train, shuffle_context=True, seed=28)
+    real = fit_local_biophysics_prior(train)
+    control = fit_local_biophysics_prior(train, shuffle_context=True, seed=28)
     assert real.meta["n_params"] == control.meta["n_params"] == 435
     assert real.meta["n_free_params"] == control.meta["n_free_params"] == 415
-    baseline = evaluate_frozen_base_prior(fit_h1_unigram_prior(train), test)
+    baseline = evaluate_frozen_base_prior(fit_unigram_prior(train), test)
     assert evaluate_frozen_base_prior(real, test) < baseline - 0.5
     assert evaluate_frozen_base_prior(control, test) >= baseline - 0.05
     assert control.meta["train_nll_bits"] == pytest.approx(evaluate_frozen_base_prior(control, train))
 
 
-@pytest.mark.parametrize("fit", [fit_h1_unigram_prior, fit_h2_biophysics_prior])
+@pytest.mark.parametrize("fit", [fit_unigram_prior, fit_local_biophysics_prior])
 def test_sealed_prior_and_sequence_boundaries(tmp_path, fit):
     rows = [[0], [4, 3], [8, 8, 8, 5, 19], [10, 4, 7]]
     train = _sequences(rows)
@@ -71,7 +72,12 @@ def test_sealed_prior_and_sequence_boundaries(tmp_path, fit):
     digest = save_frozen_base_prior(path, fitted)
     prior = load_frozen_base_prior(path, expected_sha256=digest)
     assert prior.meta == fitted.meta and not list(prior.parameters())
-    if fit == fit_h1_unigram_prior:
+    legacy_kind = "h1_unigram" if fit == fit_unigram_prior else "h2_biophysics"
+    legacy_path = tmp_path / "legacy_prior.npz"
+    legacy_arrays = {name: tensor.cpu().numpy() for name, tensor in fitted.named_buffers()}
+    legacy_digest = save_frozen_base_prior(legacy_path, FrozenBasePrior(dict(fitted.meta, kind=legacy_kind), **legacy_arrays))
+    assert load_frozen_base_prior(legacy_path, expected_sha256=legacy_digest).meta == fitted.meta
+    if fit == fit_unigram_prior:
         assert prior.meta["n_free_params"] == 19
         expected = (torch.bincount(train.tokens_flat, minlength=20) + 0.5) / (train.total_tokens + 10)
         torch.testing.assert_close(prior.log_pi.exp(), expected)
@@ -140,9 +146,9 @@ def test_train_with_prior(tmp_path):
     panels = [_sequences(rng.integers(0, 20, (n, 32), dtype=np.uint8).repeat(2, axis=1), str(i))
               for i, n in enumerate((64, 8, 8, 8))]
     write_singleton_bundle(tmp_path, panels[0], panels[1:])
-    prior = fit_h2_biophysics_prior(panels[0])
+    prior = fit_local_biophysics_prior(panels[0])
     path = tmp_path / "prior.npz"
-    task = dict(dataset="H_2", arch="dense_transformer", rung="p0056k", objective="ar", seed=8,
+    task = dict(dataset="local_biophysics", arch="dense_transformer", rung="p0056k", objective="ar", seed=8,
                 train_path=tmp_path / "train.npz", output_path=tmp_path / "receipt.json",
                 selection_tier="F", base_prior_path=path, base_prior_sha256=save_frozen_base_prior(path, prior),
                 holdout_F_paths=[tmp_path / f"holdout_F_set{i}.npz" for i in range(3)],
@@ -161,15 +167,16 @@ def test_distinct_baselines_and_shift_signs():
         return [dict(P_total=v, L_F_cal=y, L_F_cal_se=0.001) for v, y in zip(p, loss, strict=True)]
 
     report = analyze_explicit_prior_conditioning(dict(
-        H_0=ladder(2e6, 3.7), H_1=ladder(1e6, 3.6), H_0_struct=ladder(4e6, 3.5), H_3=ladder(3e6, 3.3)
+        sequence_baseline=ladder(2e6, 3.7), unigram=ladder(1e6, 3.6),
+        structure_baseline=ladder(4e6, 3.5), structural_3di=ladder(3e6, 3.3),
     ))
-    for panel, arm, delta in (("sequence_priors", "H_1", 0.1), ("structure_priors", "H_3", 0.2)):
+    for panel, arm, delta in (("sequence_priors", "unigram", 0.1), ("structure_priors", "structural_3di", 0.2)):
         result = report[panel]["comparisons"][arm]
         assert result["delta_L_F_cal"] == pytest.approx(delta, abs=0.002)
         assert result["delta_L_F_inf"] == pytest.approx(delta, abs=1e-4)
         assert result["delta_P_star_global"] == pytest.approx(1e6, rel=0.005)
         assert result["iso_loss_shifts"] and all(row["delta_P"] > 0 for row in result["iso_loss_shifts"])
-    assert report["sequence_priors"]["comparisons"]["H_2"]["delta_P_star_global"] is None
+    assert report["sequence_priors"]["comparisons"]["local_biophysics"]["delta_P_star_global"] is None
 
 
 @pytest.mark.parametrize("field", ["train_path", "holdout_F_paths", "D"])
@@ -177,7 +184,7 @@ def test_mismatched_prior_panels(field):
     config = dict(train_path="train", holdout_F_paths=["a", "b", "c"], D=160)
     row = dict(seed_idx=2, P_total=1000, L_F_cal=4.1, L_F_cal_se=0.001, config=config)
     altered = dict(row, config=dict(config, **{field: 192 if field == "D" else "other"}))
-    baseline, arm = ("H_0_struct", "H_3") if field == "D" else ("H_0", "H_2")
+    baseline, arm = ("structure_baseline", "structural_3di") if field == "D" else ("sequence_baseline", "local_biophysics")
     with pytest.raises(ValueError, match=f"Mismatched {field}"):
         analyze_explicit_prior_conditioning({baseline: [row], arm: [altered]})
 
@@ -185,9 +192,9 @@ def test_mismatched_prior_panels(field):
 def test_unmatched_baseline_rung_cannot_change_prior_shift():
     row = dict(rung="small", seed_idx=0, P_total=1000, L_F_cal=3.9)
     extra = dict(row, rung="large", P_total=2000, L_F_cal=3.8)
-    panel = analyze_explicit_prior_conditioning({"H_0": [row, extra], "H_1": [row]})["sequence_priors"]
-    assert panel["comparisons"]["H_1"]["delta_L_F_cal"] == 0.0
-    assert panel["cells"]["H_0"]["n_rungs"] == 1
+    panel = analyze_explicit_prior_conditioning({"sequence_baseline": [row, extra], "unigram": [row]})["sequence_priors"]
+    assert panel["comparisons"]["unigram"]["delta_L_F_cal"] == 0.0
+    assert panel["cells"]["sequence_baseline"]["n_rungs"] == 1
     assert panel["baseline_full_ladder"]["L_F_cal_min"] == 3.8
 
 
@@ -198,8 +205,8 @@ def test_structure_controls_match_eligible_seeds_before_fitting():
             for j, (v, y) in enumerate(zip(p, loss, strict=True))]
     extra = dict(rows[0], seed_idx=1, L_F_cal=3.0)
     panel = analyze_explicit_prior_conditioning({
-        "H_0_struct": [*rows, extra], "H_3": [*rows, dict(extra, L_F_cal=3.3)],
-        "H_3_shuffled": [*rows, dict(extra, calibration_status="failed")],
+        "structure_baseline": [*rows, extra], "structural_3di": [*rows, dict(extra, L_F_cal=3.3)],
+        "structural_3di_shuffled": [*rows, dict(extra, calibration_status="failed")],
     })["structure_priors"]
     assert panel["w_shared"] == pytest.approx(0.4, abs=0.001)
     for comparison in panel["comparisons"].values():
@@ -207,7 +214,9 @@ def test_structure_controls_match_eligible_seeds_before_fitting():
             assert comparison[key] == 0.0
         assert comparison["iso_loss_shifts"] and all(row["delta_P"] == 0 for row in comparison["iso_loss_shifts"])
     with pytest.raises(ValueError, match="No common eligible"):
-        analyze_explicit_prior_conditioning({"H_0_struct": rows, "H_3": rows, "H_3_shuffled": [extra]})
+        analyze_explicit_prior_conditioning({
+            "structure_baseline": rows, "structural_3di": rows, "structural_3di_shuffled": [extra],
+        })
 
 
 @pytest.mark.parametrize("fault, message", [
@@ -252,7 +261,7 @@ def test_staging_requires_isolated_structured_folds(tmp_path, fault, message):
             stage(config, source)
         return
     stage(config, source)
-    for arm in ("H_0_struct", "H_3", "H_3_shuffled"):
+    for arm in ("structure_baseline", "structural_3di", "structural_3di_shuffled"):
         directory = Path(config["data_root"]) / cell_directory(config["arms"][arm]["dataset_source"], 0)
         for j, row in enumerate(raw):
             with np.load(directory / f"holdout_F_set{j}.npz") as data:
@@ -260,3 +269,45 @@ def test_staging_requires_isolated_structured_folds(tmp_path, fault, message):
                 np.testing.assert_array_equal(data["component_ids"], [row])
                 np.testing.assert_array_equal(data["tokens_flat"], tokens[row + 3])
                 np.testing.assert_array_equal(np.sort(data["struct_3di_flat"]), np.sort(states[row + 3]))
+
+
+def test_prior_summary_includes_optional_natural_baseline(tmp_path):
+    from scripts.capacity_scaling.analyze_explicit_priors import main
+    from src.infosd.capacity_scaling.study import read_sealed_json
+    from src.infosd.core.io import write_json_with_sha256
+
+    root = tmp_path / "explicit_priors"
+    row = dict(arch="dense_transformer", objective="ar", seed_idx=0, rung="p0056k", P_total=56256,
+               selection_tier="F", L_F_cal=4.1, L_F_cal_se=0.002)
+    for arm in load_config(EXPLICIT_PRIORS_CONFIG)["arms"]:
+        write_json_with_sha256(root / f"seed_0/{arm}/dense_transformer/ar/p0056k.json", dict(row, dataset=arm))
+    args = ["--receipts", str(root)]
+    main(args)
+    summary = read_sealed_json(root / "summary.json")
+    assert summary["n_receipts"] == 6 and summary["arm_counts"]["sequence_baseline"] == 0
+    assert summary["sequence_priors"]["comparisons"]["unigram"]["delta_L_F_cal"] is None
+    assert summary["structure_priors"]["comparisons"]["structural_3di"]["delta_L_F_cal"] == 0
+
+    dataset = "mmseqs_natural_M131072_n1"
+    source = tmp_path / "mmseqs_natural"
+    path = source / f"seed_0/{dataset}/dense_transformer/ar/p0056k.json"
+    write_json_with_sha256(path, dict(row, dataset=dataset, L_F_cal=4.2))
+    main(args)
+    summary = read_sealed_json(root / "summary.json")
+    assert summary["benchmark"] == "explicit_priors" and summary["n_receipts"] == 7
+    assert summary["sequence_priors"]["comparisons"]["unigram"]["delta_L_F_cal"] == pytest.approx(0.1)
+
+    # Legacy sealed receipt dataset names map cleanly to canonical semantic arms in memory.
+    legacy_root = tmp_path / "legacy_explicit_priors"
+    for legacy_arm in ("H_1", "H_2", "H_2_shuffled", "H_0_struct", "H_3", "H_3_shuffled"):
+        write_json_with_sha256(
+            legacy_root / f"seed_0/{legacy_arm}/dense_transformer/ar/p0056k.json",
+            dict(row, dataset=legacy_arm),
+        )
+    main(["--receipts", str(legacy_root), "--mmseqs-receipts", str(source)])
+    legacy_summary = read_sealed_json(legacy_root / "summary.json")
+    assert legacy_summary == summary
+
+    path.write_text(path.read_text() + " ")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        main([*args, "--mmseqs-receipts", str(source)])

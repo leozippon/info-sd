@@ -21,6 +21,29 @@ _V = len(AA20)
 _RADIX = _V + 1
 _N_CONTEXTS = _RADIX**3
 
+PRIOR_KIND_ALIASES = {
+    "h1_unigram": "unigram",
+    "h2_biophysics": "local_biophysics",
+    "h2_shuffled": "local_biophysics_shuffled",
+}
+ARM_ALIASES = {
+    "H_0": "sequence_baseline",
+    "H_1": "unigram",
+    "H_2": "local_biophysics",
+    "H_2_shuffled": "local_biophysics_shuffled",
+    "H_0_struct": "structure_baseline",
+    "H_3": "structural_3di",
+    "H_3_shuffled": "structural_3di_shuffled",
+}
+
+
+def canonical_prior_kind(kind):
+    return PRIOR_KIND_ALIASES.get(kind, kind)
+
+
+def canonical_prior_arm(arm):
+    return ARM_ALIASES.get(arm, arm)
+
 
 def _descriptors():
     # IMGT tables of Zamyatnin volumes, Kyte-Doolittle hydropathy and side-chain pK:
@@ -56,7 +79,7 @@ class FrozenBasePrior(nn.Module):
             self.register_buffer(name, torch.from_numpy(value), persistent=False)
 
     def forward(self, input_ids, *, packed=None, loss_indices=None):
-        if self.meta["kind"] == "h1_unigram":
+        if canonical_prior_kind(self.meta["kind"]) == "unigram":
             shape = input_ids.shape if loss_indices is None else loss_indices.shape
             return self.log_pi.expand(*shape, _V)
         # AR inputs are already shifted. Suppress the previous sequence even in a packed batch.
@@ -115,17 +138,17 @@ def _nll_bits(counts, log_probs):
 
 def evaluate_frozen_base_prior(prior, split):
     """Return uncalibrated bits per residue on the original, causal sequence contexts."""
-    if prior.meta["kind"] == "h1_unigram":
+    if canonical_prior_kind(prior.meta["kind"]) == "unigram":
         return _nll_bits(np.bincount(_tokens(split), minlength=_V), prior.log_pi.cpu().numpy())
     return _nll_bits(_context_counts(split)[0], prior.log_q_table.cpu().numpy())
 
 
-def fit_h1_unigram_prior(train, *, alpha=0.5):
+def fit_unigram_prior(train, *, alpha=0.5):
     if not math.isfinite(alpha) or alpha <= 0:
         raise ValueError("Expected positive finite smoothing")
     counts = np.bincount(_tokens(train), minlength=_V)
     log_pi = log_softmax(np.log(counts + alpha)).astype(np.float32)
-    meta = dict(kind="h1_unigram", alpha=alpha, n_params=_V, n_free_params=_V - 1,
+    meta = dict(kind="unigram", alpha=alpha, n_params=_V, n_free_params=_V - 1,
                 train_nll_bits=_nll_bits(counts, log_pi))
     return FrozenBasePrior(meta, log_pi=log_pi)
 
@@ -155,7 +178,7 @@ def _scores(weights, features):
     return logits
 
 
-def fit_h2_biophysics_prior(train, *, shuffle_context=False, seed=0, l2=1e-4):
+def fit_local_biophysics_prior(train, *, shuffle_context=False, seed=0, l2=1e-4):
     """Minimize mean multinomial NLL in nats plus l2/2 times squared coefficient norm."""
     if not math.isfinite(l2) or l2 <= 0:
         raise ValueError("Expected positive finite regularization")
@@ -182,12 +205,12 @@ def fit_h2_biophysics_prior(train, *, shuffle_context=False, seed=0, l2=1e-4):
         initial[:_V] -= initial[:_V].mean()
         fit = minimize(objective, initial, jac=True, method="L-BFGS-B")
         if not fit.success:
-            raise RuntimeError(f"H2 fit failed: {fit.message}")
+            raise RuntimeError(f"Local biophysics prior fit failed: {fit.message}")
         logits = _scores(fit.x, _features(np.arange(_N_CONTEXTS)))
         table = log_softmax(logits, axis=1).astype(np.float32)
     # Each of the 19 linear rows has a softmax gauge. The second lag match is
     # also the sum of the triple match and alternating match.
-    meta = dict(kind="h2_shuffled" if shuffle_context else "h2_biophysics", l2=l2,
+    meta = dict(kind="local_biophysics_shuffled" if shuffle_context else "local_biophysics", l2=l2,
                 n_params=fit.x.size, n_free_params=fit.x.size - 19 - 1,
                 train_nll_bits=_nll_bits(causal_counts, table))
     if shuffle_context:
@@ -213,14 +236,16 @@ def load_frozen_base_prior(path, *, expected_sha256=None):
         raise ValueError(f"Invalid frozen base prior checksum for {path.name}")
     with np.load(path, allow_pickle=False) as data:
         meta = json.loads(data["meta"].item())
-        if meta["kind"] == "h1_unigram":
+        kind = canonical_prior_kind(meta.get("kind"))
+        if kind == "unigram":
             shape, name, params = (_V,), "log_pi", {}
-        elif meta["kind"] in ("h2_biophysics", "h2_shuffled"):
+        elif kind in ("local_biophysics", "local_biophysics_shuffled"):
             shape, name, params = (_N_CONTEXTS, _V), "log_q_table", {"weights": data["weights"]}
             if params["weights"].shape != (435,) or not np.isfinite(params["weights"]).all():
-                raise ValueError("Invalid H2 coefficients")
+                raise ValueError("Invalid local biophysics coefficients")
         else:
             raise ValueError("Unknown frozen prior")
+        meta["kind"] = kind
         log_q = data[name]
         if (log_q.shape != shape or log_q.dtype != np.float32 or not np.isfinite(log_q).all()
                 or not np.allclose(np.exp(log_q).sum(-1), 1.0)):
@@ -230,14 +255,20 @@ def load_frozen_base_prior(path, *, expected_sha256=None):
 
 def analyze_explicit_prior_conditioning(arm_receipts, *, bootstrap_draws=0):
     """Compare F-selected ladders within each paired panel. Every shift is baseline minus arm."""
-    from .evaluator import rescore_singleton_receipt_on_F
+    from .evaluator import recover_upper_bound_miscalibrated_receipt, rescore_singleton_receipt_on_F
     from .scaling_law import _eligible, _iso_loss_contours, _singleton_cells
 
     groups = {
-        "sequence_priors": ("H_0", "H_1", "H_2", "H_2_shuffled"),
-        "structure_priors": ("H_0_struct", "H_3", "H_3_shuffled"),
+        "sequence_priors": ("sequence_baseline", "unigram", "local_biophysics", "local_biophysics_shuffled"),
+        "structure_priors": ("structure_baseline", "structural_3di", "structural_3di_shuffled"),
     }
-    if set(arm_receipts).difference(*groups.values()):
+    normalized = {}
+    for raw_arm, rows in arm_receipts.items():
+        arm = canonical_prior_arm(raw_arm)
+        if arm in normalized:
+            raise ValueError(f"Duplicate explicit prior arm {arm}")
+        normalized[arm] = list(rows)
+    if set(normalized).difference(*groups.values()):
         raise ValueError("Unknown explicit prior arm")
 
     def difference(a, b):
@@ -250,10 +281,11 @@ def analyze_explicit_prior_conditioning(arm_receipts, *, bootstrap_draws=0):
         paired = {}
         fields = ("D", "train_path", "holdout_F_paths") if name == "sequence_priors" else ("D",)
         for arm in (baseline, *arms):
-            rows = arm_receipts.get(arm, [])
+            rows = normalized.get(arm, [])
             runs[arm] = {}
             for receipt in rows:
-                row = rescore_singleton_receipt_on_F(receipt)
+                row = (recover_upper_bound_miscalibrated_receipt(receipt) if receipt.get("selection_tier") == "F"
+                       else rescore_singleton_receipt_on_F(receipt))
                 if row.get("objective", "ar") != "ar":
                     raise ValueError("Expected AR prior receipts")
                 if not _eligible([row], loss_key="L_F_cal"):
@@ -281,11 +313,10 @@ def analyze_explicit_prior_conditioning(arm_receipts, *, bootstrap_draws=0):
         if len(sizes) > 1:
             raise ValueError("Mismatched singleton pool sizes within a paired panel")
         # Match before seed aggregation so even the seed offsets use only paired observations.
-        common = set(runs[baseline])
-        for arm in arms:
-            if arm_receipts.get(arm):
-                common.intersection_update(runs[arm])
-        if not common and any(arm_receipts.get(arm) for arm in runs):
+        # While the baseline is absent, retain the arm fits and leave all baseline shifts undefined.
+        measured = [set(runs[arm]) for arm in runs if normalized.get(arm)]
+        common = set.intersection(*measured) if measured else set()
+        if not common and measured:
             raise ValueError(f"No common eligible rung and seed in {name}")
 
         def ladder(arm, keys):

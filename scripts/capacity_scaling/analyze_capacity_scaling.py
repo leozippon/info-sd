@@ -13,6 +13,8 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.infosd.capacity_scaling.evaluator import recover_upper_bound_miscalibrated_receipt
+from src.infosd.capacity_scaling.global_rulebook_dial import analyze_global_rulebook_dial
 from src.infosd.capacity_scaling.scaling_law import (
     EFFECTIVE_DEPTH_MODEL,
     MAX_SLICE_BASELINE,
@@ -20,6 +22,7 @@ from src.infosd.capacity_scaling.scaling_law import (
     aggregate_multiseed_rungs,
     analyze_singleton_global_track,
     annotate_ignition_regimes,
+    build_empirical_global_curve,
     compare_capacity_surfaces,
     compare_demand_capacity_surfaces,
     cluster_histogram,
@@ -39,7 +42,6 @@ from src.infosd.capacity_scaling.scaling_law import (
 )
 from src.infosd.capacity_scaling.study import (
     DENOVO_SHOWDOWN,
-    INDEX,
     MIN_CALIBRATION_TOKENS,
     SINGLETON_CONTROL,
     TRUTH,
@@ -60,6 +62,7 @@ def _analyze_legacy(receipts, *, bootstrap_draws, min_rungs):
     ladders = defaultdict(list)
     random_pools = []
     for row in receipts:
+        row = recover_upper_bound_miscalibrated_receipt(row)
         if row["config"].get("is_random_pool"):
             random_pools.append(
                 {
@@ -245,6 +248,9 @@ def surface_tables(fits, demand):
         for form, fit in group["continuous"].items():
             common = dict(scope=scope, form=form, n_datasets=len(fit.get("datasets", ())), n_rungs=fit.get("n_rungs"),
                           P_min=fit.get("P_min"))
+            for key in ("global_baseline_mode", "empirical_global_curve"):
+                if key in fit:
+                    common[key] = fit[key]
             kinds = [kind for kind in ("collapse", "joint") if kind in fit]
             for kind in kinds:
                 report = fit[kind]
@@ -335,8 +341,9 @@ def ladder_metadata(rows, cell, config):
     seq_len = synthetic_pool_config(config, cell["alpha"]).seq_len if "alpha" in cell else None
     seeds = {}
     for r in rows:
-        seed = r.get("seed", r["config"].get("seed", base_seed))
-        idx = r.get("seed_idx", r["config"].get("seed_idx", seed - base_seed))
+        task = r.get("config", {})
+        seed = r.get("seed", task.get("seed", base_seed))
+        idx = r.get("seed_idx", task.get("seed_idx", seed - base_seed))
         if idx not in (0, 1, 2):
             raise ValueError(f"Unexpected seed index for {cell['name']}")
         depth, frequency = cluster_histogram(r["cluster_counts"])
@@ -356,10 +363,11 @@ def ladder_metadata(rows, cell, config):
                 D_by_seed={i: seeds[i][1] for i in indices})
 
 
-def study_fits(items, config, *, clustered_hill=None):
+def study_fits(items, config, *, clustered_hill=None, empirical_global_curve=None):
     calibration = [r for r in items if is_calibration_cell(r) and r["rungs"]]
     blind = [r for r in items if r["role"] == "blind" and r["rungs"]]
-    continuous = compare_capacity_surfaces(calibration, blind, clustered_hill=clustered_hill)
+    continuous = compare_capacity_surfaces(calibration, blind, clustered_hill=clustered_hill,
+                                           empirical_global_curve=empirical_global_curve)
     surface = continuous["clustered_hill"]
     collapse = surface.get("collapse", {})
     collapse_status = collapse.get("status", surface.get("status"))
@@ -375,8 +383,9 @@ def study_fits(items, config, *, clustered_hill=None):
             [r for r in accepted if r["n"] == n and r["breadth"]],
             hill_params=params or None,
             max_baseline=max_baseline,
+            empirical_global_curve=empirical_global_curve,
         )
-        for n in grid["breadth_depths"]
+        for n in sorted(set(grid["breadth_depths"]).union(map(int, config.get("shallow_wide_triangle", {}))))
     }
     intra = {
         m: fit_intra_cluster_slice_hill(
@@ -385,7 +394,8 @@ def study_fits(items, config, *, clustered_hill=None):
         )
         for m in grid["depth_widths"]
     }
-    return dict(inter_cluster=inter, intra_cluster=intra, joint=fit_clustered_scaling_law(accepted),
+    return dict(inter_cluster=inter, intra_cluster=intra,
+                joint=fit_clustered_scaling_law(accepted, empirical_global_curve=empirical_global_curve),
                 continuous=continuous, w_shared=shared_width(clustered_hill if clustered_hill is not None else surface))
 
 
@@ -452,17 +462,22 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
     specs = {c["name"]: c for c in study_cells(config) if c["name"] not in unstageable}
     ladders = defaultdict(list)
     references = defaultdict(list)
-    ar = config.get("singleton_ar_reference", {})
+    dial_ladders = defaultdict(list)
+    ar = config.get("singleton_ar_reference", {}).get("objective", "ar")
     for row in receipts:
         if row["dataset"] not in specs or row["arch"] != config["arch"]:
             continue
         cell = specs[row["dataset"]]
-        if (row["objective"] == ar.get("objective") and cell["role"] == SINGLETON_CONTROL
-                and cell["M"] in ar["widths"]):
+        row = recover_upper_bound_miscalibrated_receipt(row)
+        if "dial_role" in cell:
+            if row["objective"] in cell["objectives"]:
+                dial_ladders[row["dataset"], row["objective"]].append(row)
+            continue
+        if row["objective"] == ar and cell.get("n") == 1 and ar != config["objective"]:
             references[row["dataset"]].append(row)
         if row["objective"] == config["objective"]:
             ladders[row["dataset"]].append(row)
-    if not (ladders or references):
+    if not (ladders or references or dial_ladders):
         raise ValueError("No receipts for the selected study")
     items = {}
     for name, rows in sorted(ladders.items()):
@@ -481,6 +496,7 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
     control_fits = {}
     track = analyze_singleton_global_track(singletons, bootstrap_draws=bootstrap_draws, min_rungs=min_rungs,
                                             control_fits=control_fits)
+    empirical_global_curve = None if config.get("alphas") else build_empirical_global_curve(track)
     for name, fit in control_fits.items():
         items[name].update(fit)
 
@@ -490,7 +506,7 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
             preliminary = estimate_saturation_scale(item["rungs"], bootstrap_draws=0, min_rungs=min_rungs)
             item["status"] = preliminary["status"]
         surface = fit_continuous_capacity_surface([r for r in surface_cohort if is_calibration_cell(r)],
-                                                  global_scale_prior=None)
+                                                  empirical_global_curve=empirical_global_curve)
         width = shared_width(surface)
         for item in surface_cohort:
             fit = estimate_saturation_scale(item["rungs"], fixed_width=width, bootstrap_draws=bootstrap_draws,
@@ -500,7 +516,8 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
             item["rungs"] = [{k: r[k] for k in ("rung", "P_total", "L_H_cal", "L_F_cal", "L_T", "SE_3", "SEM",
                                                 "L_F_cal_se", "SE_3_F", "SEM_F",
                                                 "n_seeds", "seeds") if k in r} for r in item["rungs"]]
-        return study_fits(surface_cohort, config, clustered_hill=surface)
+        return study_fits(surface_cohort, config, clustered_hill=surface,
+                          empirical_global_curve=empirical_global_curve)
 
     alpha_values = config.get("alphas", [])
     if alpha_values:
@@ -518,12 +535,18 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
         surface_fits=surfaces, blind_predictions=predictions,
         length_diagnostics=length_diagnostics(row for rows in ladders.values() for row in rows),
         demand_surface=demand, saturation=list(items.values()), fits=fits,
-        missing_ladders=sorted(specs.keys() - ladders.keys()), n_receipts=sum(map(len, ladders.values())),
+        missing_ladders=sorted(specs.keys() - ladders.keys() - {name for name, _ in dial_ladders}),
+        n_receipts=sum(map(len, ladders.values())) + sum(map(len, dial_ladders.values())),
         unstageable_cells=unstageable,
         blind_contrasts=blind_contrasts(items),
         mdl_tracking=evaluate_synthetic_mdl_tracking(calibration, cell_truth),
         **({MOE_SWEEP: expert_sweeps(receipts, config, items)} if MOE_SWEEP in config else {}),
     )
+    if config.get("global_rulebook_dial"):
+        summary["global_rulebook_dial"] = analyze_global_rulebook_dial(
+            config, [cell for cell in specs.values() if "dial_role" in cell], dial_ladders,
+            bootstrap_draws=bootstrap_draws, min_rungs=min_rungs,
+        )
     if singletons or SINGLETON_CONTROL in config:
         summary["singleton_global_track"] = track
     if references:
@@ -533,7 +556,7 @@ def analyze(receipts, *, config=None, truth=None, bootstrap_draws=400, min_rungs
         for cell in reference["cells"]:
             cell["length_diagnostics"] = length_diagnostics(references[cell["dataset"]])
         summary["singleton_ar_reference"] = dict(
-            reference, objective=ar["objective"], n_receipts=sum(map(len, references.values())),
+            reference, objective=ar, n_receipts=sum(map(len, references.values())),
             length_diagnostics=length_diagnostics(row for rows in references.values() for row in rows),
         )
     return summary
@@ -573,53 +596,60 @@ def write_summaries(summary, output_dir):
         Path(str(path) + ".sha256").write_text(f"{sha256_file(path)}  {path.name}\n")
 
 
-def _is_companion(doc):
-    """Recognize task manifests, analyzer summaries and their tables stored beside run receipts."""
-    return (
-        isinstance(doc, dict)
-        and "config" not in doc
-        and any(keys <= doc.keys() for keys in (
-            {"wave", "tasks"}, {"saturation", "fits"}, {"table", "rows"},
-            {"gate_passed", "objectives"}, {"tracks", "mean_lengths"},
-            {"sidecar_path", "by_stratum"}, {"pairs", "use_calibrated"}, {"records", "summary", "coverage"},
-        ))
-    )
+def _is_run_receipt(doc):
+    return isinstance(doc, dict) and {"dataset", "P_total", "arch", "objective", "rung"} <= doc.keys()
 
 
 def receipt_paths(root):
-    """List the visible JSON files considered by a receipt directory scan."""
+    """Skip hidden paths and nested showdown reruns that duplicate a study's ladders."""
     return sorted(
         path for path in root.rglob("*.json")
-        if path.name != INDEX
-        and not any(part.startswith(".") or part == DENOVO_SHOWDOWN for part in path.relative_to(root).parts)
+        if not any(part.startswith(".") or part == DENOVO_SHOWDOWN for part in path.relative_to(root).parts)
     )
 
 
 def has_new_receipts(root, since_ns):
     """Test freshness without treating analysis exports or manifests as run receipts."""
     return any(
-        path.stat().st_mtime_ns > since_ns and not _is_companion(json.loads(path.read_text()))
+        path.stat().st_mtime_ns > since_ns and _read_run_receipt(path, scanned=True) is not None
         for path in receipt_paths(root)
     )
 
 
-def load_receipts(sources):
-    """Read explicit receipt files and every run receipt below directory sources."""
-    receipts = []
+def _read_run_receipt(path, *, scanned):
+    payload = path.read_bytes()
+    try:
+        doc = json.loads(payload)
+    except json.JSONDecodeError:
+        if not valid_receipt(path, payload=payload):
+            raise ValueError(f"Receipt checksum mismatch: {path}") from None
+        raise
+    if scanned and not _is_run_receipt(doc):
+        return None
+    if not valid_receipt(path, payload=payload):
+        if scanned:
+            # A concurrent sync may deliver the sidecar just after the receipt.
+            time.sleep(0.05)
+            return _read_run_receipt(path, scanned=False)
+        raise ValueError(f"Receipt checksum mismatch: {path}")
+    if not _is_run_receipt(doc):
+        raise ValueError(f"Expected a run receipt: {path}")
+    return doc
+
+
+def iter_run_receipts(sources):
+    """Yield sealed runs, ignoring unrelated JSON only during directory scans."""
     for source in sources:
         scanned = source.is_dir()
-        paths = receipt_paths(source) if scanned else [source]
-        for path in paths:
-            valid = valid_receipt(path)
-            if not valid and scanned:
-                # A concurrent sync may deliver the sidecar just after the receipt.
-                time.sleep(0.05)
-                valid = valid_receipt(path)
-            if not valid:
-                raise ValueError(f"Receipt checksum mismatch: {path}")
-            doc = json.loads(path.read_text())
-            if not (scanned and _is_companion(doc)):
-                receipts.append(doc)
+        for path in receipt_paths(source) if scanned else [source]:
+            doc = _read_run_receipt(path, scanned=scanned)
+            if doc is not None:
+                yield path, path.relative_to(source if scanned else source.parent), doc
+
+
+def load_receipts(sources):
+    """Read explicit receipt files and every run receipt below directory sources."""
+    receipts = [doc for _, _, doc in iter_run_receipts(sources)]
     if not receipts:
         raise ValueError("No run receipts found")
     return receipts

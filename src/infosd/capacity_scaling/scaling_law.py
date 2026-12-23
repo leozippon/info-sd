@@ -1,8 +1,9 @@
-"""Calibration-gated saturation inference, whole-curve capacity surfaces and log-scale extrapolation."""
+"""Saturation inference from calibrated losses, whole-curve capacity surfaces and log-scale extrapolation."""
 
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from itertools import product
 import json
 import math
 from pathlib import Path
@@ -595,6 +596,7 @@ def cluster_histogram(counts):
     return n.astype(float), freq
 
 
+HILL_EXPONENT_MIN = 1.0
 HILL_EXPONENT_MAX = 16.0
 EFFECTIVE_DEPTH_MODEL = "leave_one_out_hill"
 SINGLETON_TAIL_MIN_M = 131_072
@@ -666,7 +668,59 @@ def effective_clusters(item, alpha, n_50, k):
     return float(m * _hill_share(effective_depth(n, m, alpha, n_50=n_50, k=k), n_50, k))
 
 
-def _prediction(params, form, inputs):
+def build_empirical_global_curve(singleton_track):
+    """Anchor the global contribution at resolved singleton knees and the last sub-grid limit."""
+    cells = singleton_track["cells"] if isinstance(singleton_track, dict) else singleton_track
+    resolved, subgrid = {}, {}
+    for cell in cells:
+        m = cell.get("M")
+        if m is None or not 0 < m < math.inf:
+            continue
+        if cell.get("status") == "ok":
+            p = cell.get("P_star_global")
+            if p is not None and 0 < p < math.inf:
+                resolved.setdefault(float(m), float(p))
+        elif cell.get("status") == "saturated_below_grid":
+            limit = cell.get("P_sat_upper_bound")
+            if limit is not None and 0 < limit < math.inf:
+                subgrid[float(m)] = float(limit)
+    if len(resolved) < 2:
+        return None
+    widths = sorted(resolved)
+    scales = [resolved[m] for m in widths]
+    slope = float(np.clip(np.polyfit(np.log(widths), np.log(scales), 1)[0], 0, 1.5))
+    # Pool only reversals in the observed knees, with equal weight per width in log space.
+    if np.any(np.diff(scales) < 0):
+        scales = np.exp(-_pav(-np.log(scales), np.ones(len(scales)))).tolist()
+    last = max((m for m in subgrid if m < widths[0]), default=None)
+    if last is not None:
+        anchor = min(scales[0] * (last / widths[0]) ** slope, subgrid[last])
+        widths.insert(0, last)
+        scales.insert(0, max(MIN_GLOBAL_SCALE, anchor))
+    return dict(knots_M=widths, knots_P=scales, subgrid_M_max=last, subgrid_upper_bound=subgrid.get(last),
+                slope_low=slope, slope_high=slope, floor=MIN_GLOBAL_SCALE)
+
+
+def evaluate_empirical_global_curve(curve, M_total):
+    """Interpolate in log-log space, extrapolating with the resolved trend on either side."""
+    widths = np.asarray(M_total, dtype=float)
+    if not np.all(np.isfinite(widths) & (widths > 0)):
+        raise ValueError("Expected positive finite cluster counts")
+    x = np.log(widths.reshape(-1))
+    knots, levels = np.log(curve["knots_M"]), np.log(curve["knots_P"])
+    y = np.interp(x, knots, levels)
+    y += curve["slope_low"] * np.minimum(x - knots[0], 0)
+    y += curve["slope_high"] * np.maximum(x - knots[-1], 0)
+    p = np.exp(y)
+    low = x < knots[0]
+    p[low] = np.maximum(p[low], curve["floor"])
+    if curve.get("subgrid_upper_bound") is not None:
+        low = x <= knots[0]
+        p[low] = np.minimum(p[low], curve["subgrid_upper_bound"])
+    return float(p[0]) if widths.ndim == 0 else p
+
+
+def _prediction(params, form, inputs, empirical_global_curve=None):
     if form == "passive":
         return params["P_global"] + params["B"] * inputs ** params["beta"]
     n, freq = inputs
@@ -676,7 +730,9 @@ def _prediction(params, form, inputs):
         s = _hill_share(n_eff, params["n_half"], params["gamma"])
     else:
         s = np.log(n) / (np.log(n) + params["log_half_depth"])
-    return float(params["P_global"] + params["A_coeff"] * (freq @ s) ** params["alpha"])
+    base = (params["P_global"] if empirical_global_curve is None
+            else evaluate_empirical_global_curve(empirical_global_curve, freq.sum()))
+    return float(base + params["A_coeff"] * (freq @ s) ** params["alpha"])
 
 
 def _fit_scale_parameters(residual, starts, bounds):
@@ -687,7 +743,7 @@ def _fit_scale_parameters(residual, starts, bounds):
     return min((f for f in fits if f.success), key=lambda f: f.cost, default=None)
 
 
-def _fit_law(items, form):
+def _fit_law(items, form, empirical_global_curve=None):
     if len({r.get("arch") for r in items}) > 1 or len({r.get("objective") for r in items}) > 1:
         raise ValueError("Fit one architecture and objective at a time")
     names = {
@@ -695,7 +751,11 @@ def _fit_law(items, form):
         "logarithmic": ("P_global", "A_coeff", "alpha", "log_half_depth"),
         "passive": ("P_global", "B", "beta"),
     }[form]
-    empty = dict(saturation_form=form, parameters=None, predictions=None, **dict.fromkeys(names))
+    metadata = dict(saturation_form=form)
+    if form != "passive" and empirical_global_curve is not None:
+        names = names[1:]
+        metadata.update(empirical_global_curve=empirical_global_curve, global_baseline_mode="empirical_curve")
+    empty = dict(metadata, parameters=None, predictions=None, **dict.fromkeys(names))
     rows = [r for r in items if r.get("status", "ok") == "ok" and r.get("P_sat") is not None]
     if len(rows) < len(names):
         return dict(empty, status="refused_insufficient_data")
@@ -710,7 +770,7 @@ def _fit_law(items, form):
         "B": (1e-12, 1e12),
         "alpha": ALPHA_BOUNDS,
         "beta": BETA_BOUNDS,
-        "gamma": (0.02, HILL_EXPONENT_MAX),
+        "gamma": (HILL_EXPONENT_MIN, HILL_EXPONENT_MAX),
         "n_half": (1.001, 1e6),
         "log_half_depth": (0.001, 1e4),
     }
@@ -719,9 +779,11 @@ def _fit_law(items, form):
     def unpack(theta):
         return dict(zip(names, np.exp(theta).tolist()))
 
+    def predict(params):
+        return [_prediction(params, form, data, empirical_global_curve) for data in inputs]
+
     def residual(theta):
-        p = unpack(theta)
-        return (np.log([_prediction(p, form, data) for data in inputs]) - y) / sigma
+        return (np.log(predict(unpack(theta))) - y) / sigma
 
     starts = []
     for depth in (2.0, 16.0, 128.0):
@@ -744,7 +806,7 @@ def _fit_law(items, form):
     if (pinned and form == "passive") or np.linalg.matrix_rank(fit.jac) < len(names):
         return dict(empty, status="refused_bound_pinned" if pinned else "refused_unidentified")
     params = unpack(fit.x)
-    predictions = [_prediction(params, form, data) for data in inputs]
+    predictions = predict(params)
     uncertainty = _law_uncertainty(fit, bounds, names)
     return dict(
         uncertainty=uncertainty,
@@ -752,7 +814,7 @@ def _fit_law(items, form):
         r2_log=_r2(y, np.log(predictions), sigma),
         rmse_log=float(np.sqrt(np.mean((y - np.log(predictions))**2))),
         status="refused_bound_pinned" if pinned else "ok",
-        saturation_form=form,
+        **metadata,
         parameters=params,
         **params,
         predictions=predictions,
@@ -760,22 +822,24 @@ def _fit_law(items, form):
     )
 
 
-def fit_clustered_scaling_law(calibration_items, saturation_form="hill"):
+def fit_clustered_scaling_law(calibration_items, saturation_form="hill", *, empirical_global_curve=None):
     if saturation_form not in ("hill", "logarithmic"):
         raise ValueError("Unknown saturation form")
-    return _fit_law([r for r in calibration_items if is_calibration_cell(r)], saturation_form)
+    return _fit_law([r for r in calibration_items if is_calibration_cell(r)], saturation_form, empirical_global_curve)
 
 
 def fit_passive_scaling_law(calibration_items):
     return _fit_law(calibration_items, "passive")
 
 
-def predict_blind_p_sat(fit_result, cluster_counts):
+def predict_blind_p_sat(fit_result, cluster_counts, *, empirical_global_curve=None):
     if fit_result["status"] != "ok":
         return None
     form = fit_result["saturation_form"]
     inputs = cluster_counts if form == "passive" else cluster_histogram(cluster_counts)
-    return _prediction(fit_result["parameters"], form, inputs)
+    if empirical_global_curve is None:
+        empirical_global_curve = fit_result.get("empirical_global_curve")
+    return _prediction(fit_result["parameters"], form, inputs, empirical_global_curve)
 
 
 def evaluate_regret_bracket(rung_records, p_hat, *, L_inf=None):
@@ -890,7 +954,8 @@ def _measurements(rows, key="P_sat"):
     return p, np.maximum(se, 1e-6)
 
 
-def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0, hill_params=None, max_baseline=MAX_SLICE_BASELINE):
+def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0, hill_params=None, max_baseline=MAX_SLICE_BASELINE,
+               empirical_global_curve=None):
     if not 0 < max_baseline < math.inf:
         raise ValueError("Expected a positive finite max_baseline")
     inter = axis == "M"
@@ -928,7 +993,11 @@ def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0, hill_params=None, 
     p, sigma = _measurements(rows)
     y = np.log(p)
 
-    if inter and hill is not None and p_global_fixed is None and hill_params.get("K_global_over_c") is not None:
+    if inter and empirical_global_curve is not None and p_global_fixed is None:
+        baseline = evaluate_empirical_global_curve(empirical_global_curve, coordinates["M"])
+        p_global_fixed = np.minimum(baseline, p / 2)
+        coordinates["global_baseline_mode"] = "empirical_curve"
+    elif inter and hill is not None and p_global_fixed is None and hill_params.get("K_global_over_c") is not None:
         # Keep at least half of the smallest measured knee available for cluster
         # demand. This bounds the log-slope amplification P/(P - P_0) by two.
         baseline = hill_params["K_global_over_c"]
@@ -954,7 +1023,7 @@ def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0, hill_params=None, 
         bounds = [(-50, 50), np.log(ALPHA_BOUNDS)]
         starts = [[y.mean() - a * np.log(x).mean(), math.log(a)] for a in (0.5, 1.0)]
     else:
-        bounds = [(-50, 50), (math.log(0.02), math.log(HILL_EXPONENT_MAX)), (-7, math.log(1e6))]
+        bounds = [(-50, 50), (math.log(HILL_EXPONENT_MIN), math.log(HILL_EXPONENT_MAX)), (-7, math.log(1e6))]
         starts = [[y.max(), 0, math.log(h)] for h in (1, 16, 128)]
     if p_global_fixed is None:
         # A larger intercept would overshoot every scale even at zero cluster gain.
@@ -976,6 +1045,8 @@ def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0, hill_params=None, 
     if inter:
         params.update(_alpha_stats(math.exp(fit.x[1]), uncertainty))
         shifted = p - params["P_0"]
+        if isinstance(params["P_0"], np.ndarray):
+            params["P_0"] = params["P_0"].tolist()
         params["ols_slope_shifted"] = (
             float(np.polyfit(np.log(x), np.log(shifted), 1)[0]) if np.all(shifted > 0) else None
         )
@@ -992,11 +1063,13 @@ def _fit_slice(rows, axis, p_global_fixed=None, *, alpha=1.0, hill_params=None, 
     )
 
 
-def fit_inter_cluster_slice_power_law(rows, *, p_global_fixed=None, hill_params=None, max_baseline=MAX_SLICE_BASELINE):
+def fit_inter_cluster_slice_power_law(rows, *, p_global_fixed=None, hill_params=None, max_baseline=MAX_SLICE_BASELINE,
+                                      empirical_global_curve=None):
     """Fit a fixed-depth offset power law in effective clusters ``M_eff`` (or raw ``M``) and report OLS slopes."""
     if p_global_fixed is not None and not 0 <= p_global_fixed < math.inf:
         raise ValueError("Invalid fixed global scale")
-    return _fit_slice(rows, "M", p_global_fixed, hill_params=hill_params, max_baseline=max_baseline)
+    return _fit_slice(rows, "M", p_global_fixed, hill_params=hill_params, max_baseline=max_baseline,
+                      empirical_global_curve=empirical_global_curve)
 
 
 def fit_intra_cluster_slice_hill(rows, alpha=1.0, *, hill_params=None, max_baseline=MAX_SLICE_BASELINE):
@@ -1447,7 +1520,7 @@ def _training_breadth(n, freq):
     return (freq @ n) ** 2 / (freq @ (n * n))
 
 
-def _surface_scales(params, inputs):
+def _surface_scales(params, inputs, *, empirical_global_curve=None):
     """Matched scale ``P* = (K_global + K_cluster) / c`` and, for the auxiliary joint fit, a structural loss floor.
 
     Only the token baseline consumes a token count.
@@ -1465,7 +1538,9 @@ def _surface_scales(params, inputs):
     n_eff = effective_depth(n, evaluable[:, None], params["alpha"], freq=freq, n_50=params["n_50"], k=params["k"])
     share = _hill_share(n_eff, params["n_50"], params["k"])
     effective = (freq * share).sum(axis=1)
-    scale = params["K_global_over_c"] + params["A_over_c"] * effective ** params["alpha"]
+    base = (params["K_global_over_c"] if empirical_global_curve is None
+            else evaluate_empirical_global_curve(empirical_global_curve, freq.sum(axis=1)))
+    scale = base + params["A_over_c"] * effective ** params["alpha"]
     if "M_0" not in params:
         return scale, None
     # Both natural studies sample eligible H families uniformly. The training histogram
@@ -1766,14 +1841,15 @@ def _transition_floor(log_grid):
     return float(np.median(gaps) / 4) if len(gaps) else 0.0
 
 
-def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill", global_scale_prior=None):
+def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill", global_scale_prior=None,
+                                    empirical_global_curve=None):
     """Calibrate the canonical saturation surface on all eligible calibration rungs.
 
     The primary ``collapse`` fits ``L_H_cal(P) = L_inf + (L_0 - L_inf) phi(P; P*, w, P_min)`` with one
     matched-scale law ``P* = (K_global + A M_eff^alpha) / c`` (``M_eff = sum_m s(n_eff,m)``, ``0 < alpha <= 1``)
     and one transition width ``w``. Each ladder's ``(L_0, L_inf)`` is concentrated out by WLS, so no
     loss-floor model enters. The global scale can lie below the first measured rung.
-    A supplied singleton scale fixes the clustered intercept in both fits.
+    A singleton scale or empirical width curve fixes the global contribution in both fits.
     Reported uncertainty then conditions on this independent measurement.
     The token and constant baselines change only the matched-scale law.
     For the two input-dependent forms, the auxiliary ``joint`` replaces free floors with a structural model.
@@ -1781,11 +1857,16 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill", g
     """
     if form not in SURFACE_FORMS:
         raise ValueError(f"Unknown capacity surface {form}")
+    if global_scale_prior is not None and empirical_global_curve is not None:
+        raise ValueError("global_scale_prior and empirical_global_curve are mutually exclusive")
+    metadata = {}
+    if form == "clustered_hill" and empirical_global_curve is not None:
+        metadata.update(empirical_global_curve=empirical_global_curve, global_baseline_mode="empirical_curve")
     eligible = _calibration_ladders(dataset_records)
     datasets = [item for item, _ in eligible]
     names = [item["dataset"] for item in datasets]
     if len(names) < 3:
-        return dict(form=form, datasets=names, status="refused_insufficient_data")
+        return dict(form=form, datasets=names, status="refused_insufficient_data", **metadata)
     inputs = _surface_inputs(datasets, form)
     variance = _seed_variance(rows for _, rows in eligible)
     index, x, y, sigma, anchor, p_min = _stack_ladders(eligible, variance)
@@ -1794,14 +1875,14 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill", g
     width_floor = _transition_floor(x)
     bracket = None
     if form == "clustered_hill":
-        if global_scale_prior is not None:
-            if not 0 < global_scale_prior < math.inf:
-                raise ValueError("Expected a positive finite singleton scale")
+        if global_scale_prior is not None and not 0 < global_scale_prior < math.inf:
+            raise ValueError("Expected a positive finite singleton scale")
+        if global_scale_prior is not None or empirical_global_curve is not None:
             del spec[scale_name]
         depths = inputs[0]
         hill_floor = _transition_floor(np.log(depths[depths > 1] - 1))
         spec.update(A_over_c=(3e4, 1e-5, 1e10), alpha=(0.8, *ALPHA_BOUNDS), n_50=(64, 1.01, 1e6),
-                    k=(1.2, 0.05, HILL_EXPONENT_MAX))
+                    k=(1.5, HILL_EXPONENT_MIN, HILL_EXPONENT_MAX))
         floor = dict(L_global_inf=(3.8, *GLOBAL_LOSS_BOUNDS["L_global_inf"]), g_M=(0.3, *GLOBAL_LOSS_BOUNDS["g_M"]),
                      M_0=(512, *GLOBAL_LOSS_BOUNDS["M_0"]), g_cluster=(0.5, 1e-6, H_0),
                      g_remote=(1.2, 1, 1 + H_0))
@@ -1828,7 +1909,7 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill", g
             # log1p allows zero transfer without losing rank at the null model.
             if "g_remote" in params:
                 params["g_remote"] -= 1
-            scale, floors = _surface_scales(params, inputs)
+            scale, floors = _surface_scales(params, inputs, empirical_global_curve=empirical_global_curve)
             phi = _phi(x, scale[index], params["w"], anchor)
             top, floors = _profile_endpoints(phi, y, sigma, index, floors)
             return (floors[index] + (top - floors)[index] * phi - y) / sigma, params, scale, phi, top, floors
@@ -1847,15 +1928,16 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill", g
         starts = [initial]
         if warm:
             starts.insert(0, np.log([warm.get(k, v[0]) for k, v in parameters.items()]))
-        elif form == "constant_p_star":
+        if form == "constant_p_star":
             # Start across the spine to separate a broad sub-grid decay from an interior knee.
             starts.extend([p, initial[1]] for p in np.quantile(x, [0.5, 0.85]) if lower[0] < p < upper[0])
         elif form == "clustered_hill":
-            # The Hill transform has separate basins in half-saturation depth and steepness.
-            for half in (4, 16, 256, 2048):
-                for steepness in (1, 4):
-                    start = dict(zip(parameters, initial), n_50=math.log(half), k=math.log(steepness))
-                    starts.append(list(start.values()))
+            # The joint floor can move the optimum away from the warm collapse solution.
+            halves = (16, 128) if joint else (8, 32, 128, 512)
+            slopes = (1.2, 3.0) if joint else (1.2, 3.0, 8.0)
+            for alpha, half, k in product((0.7, 0.9), halves, slopes):
+                start = dict(zip(parameters, initial), alpha=math.log(alpha), n_50=math.log(half), k=math.log(k))
+                starts.append(list(start.values()))
         candidates = []
         for start in starts:
             result = least_squares(objective, start, bounds=(lower, upper), x_scale="jac", max_nfev=1500)
@@ -1880,7 +1962,7 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill", g
         exponent_index = list(parameters).index(exponent) if exponent else None
         pinned = _bound_mask(result, (lower, upper), exponent_index)
         # A negligible global contribution is physical, just like a zero slice intercept.
-        if form == "clustered_hill" and global_scale_prior is None and result.x[0] - lower[0] <= 1e-5:
+        if form == "clustered_hill" and scale_name in spec and result.x[0] - lower[0] <= 1e-5:
             pinned[0] = False
         at_bound = [name for name, hit in zip(parameters, pinned) if hit]
         report = dict(params=params, at_bound=at_bound, pinned=bool(at_bound),
@@ -1896,7 +1978,7 @@ def fit_continuous_capacity_surface(dataset_records, *, form="clustered_hill", g
 
     collapse = fit(False)
     result = dict(status=collapse["status"], form=form, datasets=names, n_rungs=len(x), P_min=p_min,
-                  sigma_seed=math.sqrt(variance), collapse=collapse)
+                  sigma_seed=math.sqrt(variance), collapse=collapse, **metadata)
     if form != "constant_p_star":
         result["joint"] = fit(True, collapse.get("params"))
     if form == "clustered_hill" and global_scale_prior is not None:
@@ -1918,7 +2000,8 @@ def predict_saturation_scale(fit, *, cluster_counts=None, cluster_counts_by_seed
     if fit["status"] != "ok":
         raise ValueError("Cannot predict from an unidentified capacity surface")
     item = dict(D=D, cluster_counts=cluster_counts, cluster_counts_by_seed=cluster_counts_by_seed)
-    scale, _ = _surface_scales(fit["collapse"]["params"], _surface_inputs([item], fit["form"]))
+    scale, _ = _surface_scales(fit["collapse"]["params"], _surface_inputs([item], fit["form"]),
+                               empirical_global_curve=fit.get("empirical_global_curve"))
     return float(scale[0])
 
 
@@ -1996,7 +2079,8 @@ def _score_blind_ladder(item, form, fit):
     return target, (normalized, phi)
 
 
-def compare_capacity_surfaces(calibration, blind, *, clustered_hill=None, global_scale_prior=None):
+def compare_capacity_surfaces(calibration, blind, *, clustered_hill=None, global_scale_prior=None,
+                              empirical_global_curve=None):
     """Calibrate each surface on calibration ladders and score blind ladders out of sample.
 
     Blind ladders never enter a fit. Each is scored at the calibrated collapse ``(P*_pred, w)`` by its
@@ -2004,12 +2088,17 @@ def compare_capacity_surfaces(calibration, blind, *, clustered_hill=None, global
     consistency otherwise) and its selection regret at ``P*_pred``.
     """
     calibration, blind = list(calibration), list(blind)
+    if empirical_global_curve is None and clustered_hill is not None:
+        empirical_global_curve = clustered_hill.get("empirical_global_curve")
+    if global_scale_prior is not None and empirical_global_curve is not None:
+        raise ValueError("global_scale_prior and empirical_global_curve are mutually exclusive")
     if {r["dataset"] for r in calibration}.intersection(r["dataset"] for r in blind):
         raise ValueError("Blind dataset in calibration")
     if clustered_hill is not None:
-        # Fixed-width fits can change which partial ladders are still falling.
+        # Reuse only fits with the same singleton curve and eligible calibration ladders.
         eligible = _calibration_ladders(calibration)
-        if clustered_hill.get("datasets") != [item["dataset"] for item, _ in eligible]:
+        if (clustered_hill.get("datasets") != [item["dataset"] for item, _ in eligible]
+                or clustered_hill.get("empirical_global_curve") != empirical_global_curve):
             clustered_hill = None
     results = {}
     for form in SURFACE_FORMS:
@@ -2020,10 +2109,12 @@ def compare_capacity_surfaces(calibration, blind, *, clustered_hill=None, global
             items = [by_name[name] for name in fit.get("datasets", ())]
             for kind in ("collapse", "joint"):
                 if params := fit.get(kind, {}).get("params"):
-                    scale, _ = _surface_scales(params, _surface_inputs(items, form))
+                    scale, _ = _surface_scales(params, _surface_inputs(items, form),
+                                               empirical_global_curve=empirical_global_curve)
                     fit[kind].update(_turning_metrics(items, scale, fit["P_min"]))
         else:
-            fit = fit_continuous_capacity_surface(calibration, form=form, global_scale_prior=global_scale_prior)
+            fit = fit_continuous_capacity_surface(calibration, form=form, global_scale_prior=global_scale_prior,
+                                                  empirical_global_curve=empirical_global_curve)
         results[form] = fit
         if fit["status"] != "ok":
             continue

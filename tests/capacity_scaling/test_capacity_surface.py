@@ -1,4 +1,6 @@
+import json
 import math
+import os
 
 import numpy as np
 import pytest
@@ -12,6 +14,141 @@ P_MIN = 1e4
 
 def canonical_loss(p, scale, w, top, floor, p_min=P_MIN):
     return float(law.saturation_curve(p, P_star=scale, w=w, P_min=p_min, L_0=top, L_inf=floor))
+
+
+def test_empirical_global_curve_uses_only_distinct_resolved_knots_and_last_subgrid_bound():
+    cells = [
+        dict(status="saturated_below_grid", M=m, P_sat_upper_bound=56256)
+        for m in (1024, 8192, 65536)
+    ]
+    cells += [dict(status="ok", M=m, P_star_global=p)
+              for m, p in ((0, 100), (4, math.inf), (131072, 2e6), (131072, 2e6))]
+    assert law.build_empirical_global_curve(cells) is None
+    cells.append(dict(status="ok", M=32768, P_star_global=5e5))
+    curve = law.build_empirical_global_curve({"cells": cells})
+    assert json.loads(json.dumps(curve, allow_nan=False)) == curve == law.build_empirical_global_curve(cells)
+    assert curve["knots_M"] == [8192, 32768, 131072]
+    assert curve["knots_P"] == [56256, 5e5, 2e6]
+    assert curve["subgrid_M_max"] == 8192 and curve["subgrid_upper_bound"] == 56256
+    assert curve["slope_low"] == curve["slope_high"] == pytest.approx(1)
+    values = law.evaluate_empirical_global_curve(curve, np.array([1, 4096, 8192, 16384, 65536, 262144]))
+    assert values == pytest.approx([1000, 28128, 56256, math.sqrt(56256 * 5e5), 1e6, 4e6])
+    assert values[2] <= 56256
+    assert isinstance(law.evaluate_empirical_global_curve(curve, 65536), float)
+    for invalid in (0, -1, math.nan, math.inf):
+        with pytest.raises(ValueError, match="positive"):
+            law.evaluate_empirical_global_curve(curve, [32, invalid])
+    for p, slope in [(1e4, 0), (1e8, 1.5)]:
+        noisy = law.build_empirical_global_curve([dict(status="ok", M=2, P_star_global=2e4),
+                                                  dict(status="ok", M=4, P_star_global=p)])
+        assert noisy["slope_high"] == slope
+        assert np.all(np.diff(law.evaluate_empirical_global_curve(noisy, [1, 2, 3, 4, 5])) >= 0)
+
+
+def test_empirical_collapse_and_joint_count_singletons_and_reuse_curve_in_blind_scoring():
+    from matplotlib.figure import Figure
+
+    from scripts.capacity_scaling.plot_scaling_grids import plot_collapse
+
+    curve = law.build_empirical_global_curve([dict(status="ok", M=m, P_star_global=1e4 * math.sqrt(m))
+                                             for m in [4, 256]])
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        law.fit_continuous_capacity_surface([], global_scale_prior=1e5, empirical_global_curve=curve)
+    planted = dict(A_over_c=6e4, alpha=0.8, n_50=16, k=2, w=0.42)
+
+    def cell(m, n):
+        share = law._hill_share(law.effective_depth(n, m, 0.8, n_50=16, k=2), 16, 2)
+        scale = 1e4 * math.sqrt(m) + 6e4 * (m * share)**0.8
+        floor = 3.7 + 0.3 / (1 + m / 64) - 0.6 * share - 0.2 * (m * share)**2 / (64**2 + (m * share)**2)
+        rungs = [dict(P_total=p, SE=0.002, L_H_cal=canonical_loss(p, scale, 0.42, 4.1, floor))
+                 for p in np.geomspace(P_MIN, 1e9, 16)]
+        return dict(dataset=f"M{m}_n{n}", M=m, n=n, D=2e6, cluster_counts={str(n): m}, rungs=rungs,
+                    status="ok", P_sat=scale)
+
+    cells = [cell(m, n) for m in (8, 64, 512) for n in (1, 4, 16, 64, 256)]
+    fit = law.fit_continuous_capacity_surface(cells, empirical_global_curve=curve)
+    assert fit["global_baseline_mode"] == "empirical_curve"
+    assert fit["empirical_global_curve"] == curve
+    for kind in ("collapse", "joint"):
+        report = fit[kind]
+        assert report["status"] == "ok"
+        assert "K_global_over_c" not in report["params"] and "K_global_over_c" not in report["uncertainty"]
+        assert {k: report["params"][k] for k in planted} == pytest.approx(planted, rel=1e-5)
+    mixed = law.predict_saturation_scale(fit, cluster_counts_by_seed=[{"1": 4, "16": 8}, {"1": 12, "16": 8}])
+    assert mixed == pytest.approx(cell(8, 16)["P_sat"] + 1e4 * (4 - math.sqrt(8)))
+    blind = cell(1024, 8)
+    surfaces = law.compare_capacity_surfaces(cells, [blind], clustered_hill=fit)
+    assert surfaces["clustered_hill"]["collapse"]["r2_log_p_star"] == pytest.approx(1)
+    assert surfaces["clustered_hill"]["blind"][0]["P_star_pred"] == pytest.approx(blind["P_sat"])
+    assert "empirical_global_curve" not in surfaces["token_1d"]
+    ax = Figure().subplots()
+    plot_collapse(ax, cells, surfaces)
+    line, = [line for line in ax.lines if line.get_label() == "global-baseline"]
+    assert len(set(line.get_ydata())) == 3
+    assert any("Empirical" in text.get_text() for text in ax.texts)
+
+
+def test_plot_refreshes_scalar_summary_only_when_raw_ladders_are_available(tmp_path, monkeypatch):
+    from scripts.capacity_scaling import plot_scaling_grids as plot
+
+    monkeypatch.setattr(plot, "RESULTS", tmp_path)
+    benchmark = "mmseqs_natural"
+    root = tmp_path / benchmark
+    write_json_with_sha256(root / plot.study.INDEX, {})
+    cells = [dict(status="ok", M=m, P_star_global=m * 10) for m in (4096, 8192)]
+    name = "mmseqs_natural_M4096_n1"
+    summary = dict(benchmark=benchmark, n_receipts=2, saturation=[dict(dataset=name, objective="mlm_15")],
+                   effective_depth_model=law.EFFECTIVE_DEPTH_MODEL,
+                   fits=dict(w_shared=0.2, continuous=dict(clustered_hill={}, constant_p_star={})),
+                   singleton_global_track=dict(cells=cells, w_shared=0.2, plateau_fit=dict(model="constant")))
+    path = root / "summary.json"
+    write_json_with_sha256(path, summary)
+    assert plot.load_study(benchmark)[2] == summary
+    receipt = dict(dataset=name, arch="dense_transformer", seed_idx=0, D=850000, cluster_counts={"1": 4096},
+                   rung="p0056k", P_total=56256, L_F_cal=4.17, L_F_cal_se=0.007, selection_tier="F")
+    directory = root / "seed_0" / name / "dense_transformer"
+    ar = directory / "ar/p0056k.json"
+    write_json_with_sha256(ar, dict(receipt, objective="ar"))
+    stamp = path.stat().st_mtime_ns
+    for timestamp in (stamp + 1, stamp - 1):
+        os.utime(ar, ns=(timestamp, timestamp))
+        assert plot.load_study(benchmark)[2] == summary
+    primary = directory / "mlm_15/p0056k.json"
+    write_json_with_sha256(primary, dict(receipt, objective="mlm_15"))
+    os.utime(primary, ns=(stamp - 1, stamp - 1))
+    refreshed = plot.load_study(benchmark)[2]
+    assert refreshed["n_receipts"] == refreshed["singleton_ar_reference"]["n_receipts"] == 1
+    assert plot.study.read_sealed_json(path) == summary
+
+
+def test_sublinear_depth_pins_discrete_and_slice_hill_fits():
+    rows = [
+        dict(M=m, n=n, cluster_counts={str(n): m}, se_ln_p_sat=0.01,
+             P_sat=5e4 + 2e4 * m * law._hill_share(n, 32, 0.6))
+        for m in (16, 64, 256) for n in (1, 2, 4, 16, 64, 256)
+    ]
+    discrete = law.fit_clustered_scaling_law(rows)
+    intra = law.fit_intra_cluster_slice_hill([row for row in rows if row["M"] == 64])
+    for fit in (discrete, intra):
+        assert fit["status"] == "refused_bound_pinned"
+        assert fit["gamma"] == pytest.approx(1.0)
+
+
+def test_cooperative_hill_bound_rejects_sublinear_shape_in_both_fits():
+    cells = []
+    p = np.geomspace(P_MIN, 1e9, 12)
+    for m in (16, 64, 256):
+        for n in (2, 4, 16, 64, 256):
+            share = law._hill_share(law.effective_depth(n, m, 0.8, n_50=32, k=0.6), 32, 0.6)
+            scale = 5e4 + 8e4 * (m * share)**0.8
+            floor = 3.5 + 0.25 / (1 + m / 64) - 0.6 * share - 0.2 * (m * share)**2 / (64**2 + (m * share)**2)
+            rungs = [dict(P_total=x, L_H_cal=canonical_loss(x, scale, 0.4, 4.1, floor), SE=0.002) for x in p]
+            cells.append(dict(dataset=f"M{m}_n{n}", cluster_counts={str(n): m}, rungs=rungs))
+    fit = law.fit_continuous_capacity_surface(cells, global_scale_prior=5e4)
+    for kind in ("collapse", "joint"):
+        assert fit[kind]["params"]["K_global_over_c"] == 5e4
+        assert fit[kind]["params"]["k"] == pytest.approx(1)
+        assert "k" in fit[kind]["at_bound"]
 
 
 @pytest.mark.parametrize("unseen_decay", [False, True])
@@ -700,7 +837,7 @@ def test_analysis_shares_calibrated_width_with_context_and_blind_ladders(tmp_pat
     point, = extended["singleton_global_track"]["cells"]
     assert point["P_star_global"] == control["P_sat"] == pytest.approx(2e6)
 
-    # A distinct F plateau cannot change the H cohort intercept.
+    # Two resolved F widths supply the global term without adding any control H ladders.
     config[SINGLETON_CONTROL]["widths"].append(16384)
     controls = [dict(r, L_F_cal=canonical_loss(r["P_total"], 2e6, 0.45, 4.2, 3.6))
                 for r in receipts if r["dataset"] == name]
@@ -708,24 +845,50 @@ def test_analysis_shares_calibrated_width_with_context_and_blind_ladders(tmp_pat
     anchored = analyze([r for r in receipts if r["dataset"] != name] + controls, config=config, bootstrap_draws=25)
     surface = anchored["fits"]["continuous"]["clustered_hill"]
     assert surface["collapse"]["status"] == "ok" and surface["collapse"]["at_bound"] == []
-    assert surface["collapse"]["params"]["K_global_over_c"] == pytest.approx(8e4)
+    assert "K_global_over_c" not in surface["collapse"]["params"]
+    assert surface["empirical_global_curve"]["knots_P"] == pytest.approx([2e6, 2e6])
+    assert anchored["fits"]["joint"]["empirical_global_curve"] == surface["empirical_global_curve"]
     assert "global_scale_prior" not in surface
-    assert surface == summary["fits"]["continuous"]["clustered_hill"]
     assert anchored["singleton_global_track"]["plateau_fit"]["P_star_global_inf"] == pytest.approx(2e6)
     assert name not in surface["datasets"]
+
+
+def test_triangle_ladders_extend_empirical_inter_cluster_slices(tmp_path):
+    from scripts.capacity_scaling.analyze_capacity_scaling import analyze
+    from src.infosd.capacity_scaling.study import MMSEQS_CONFIG, load_config, study_cells
+
+    config = dict(load_config(MMSEQS_CONFIG), data_root=str(tmp_path))
+    receipts = []
+    for cell in study_cells(config):
+        if not (cell.get("shallow_wide") or cell.get("n") == 1 and cell["M"] in (8192, 32768)):
+            continue
+        m, n = cell["M"], cell["n"]
+        scale = 1e4 * math.sqrt(m) + 3e4 * law.effective_clusters(cell, 0.8, 16, 2)**0.8
+        for i, p in enumerate(np.geomspace(P_MIN, 1e9, 16)):
+            loss = canonical_loss(p, scale, 0.4, 4.2, 3.4)
+            receipts.append(dict(dataset=cell["name"], arch=config["arch"], objective=config["objective"],
+                                 D=m * n * 256, cluster_counts={str(n): m}, rung=str(i), P_total=p, SE_3=0.001,
+                                 L_H_cal=loss if n > 1 else None, L_F_cal=loss, L_F_cal_se=0.001))
+    fits = analyze(receipts, config=config, bootstrap_draws=25)["fits"]
+    surface = fits["continuous"]["clustered_hill"]
+    assert len(surface["datasets"]) == 19
+    assert surface["empirical_global_curve"]["knots_M"] == [8192, 32768]
+    for n, widths in config["shallow_wide_triangle"].items():
+        assert sorted(fits["inter_cluster"][int(n)]["M"]) == widths
+    assert fits["inter_cluster"][2]["global_baseline_mode"] == "empirical_curve"
 
 
 def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(tmp_path):
     import json
 
-    from scripts.capacity_scaling.analyze_capacity_scaling import _is_companion, analyze, write_summaries
+    from scripts.capacity_scaling.analyze_capacity_scaling import _is_run_receipt, analyze, write_summaries
     from src.infosd.capacity_scaling.study import load_config, study_cells
     from src.infosd.capacity_scaling.trainer import valid_receipt
     from src.infosd.synthetic_pool.hamiltonian import HamiltonianConfig
 
     prior, length = (getattr(HamiltonianConfig.coherent_domains(1.0), key) for key in ("domain_prior_bits", "seq_len"))
     config = dict(load_config(), data_root=str(tmp_path), alphas=[1.0])
-    for section in ("ignition_gate", "gate2_pilot"):
+    for section in ("ignition_gate", "gate2_pilot", "global_rulebook_dial"):
         config.pop(section)
     config["moe_sweep"] = dict(config["moe_sweep"], anchors={"M2048_n32": "rung1"})
     config["grid"] = dict(breadth_depths=[32], depth_widths=[4096],
@@ -802,7 +965,7 @@ def test_analysis_fits_demand_surface_over_unsaturated_cells_and_writes_tables(t
     for name in ("summary.json", "surface_fits.json", "surface_fits.csv", "blind_predictions.json"):
         assert valid_receipt(tmp_path / "out" / name)
     table = json.loads((tmp_path / "out" / "surface_fits.json").read_text())
-    assert _is_companion(table) and table["rows"] == json.loads(json.dumps(summary["surface_fits"]))
+    assert not _is_run_receipt(table) and table["rows"] == json.loads(json.dumps(summary["surface_fits"]))
     saved = json.loads((tmp_path / "out" / "summary.json").read_text())
     assert all(set(law.IGNITION_FIELDS) <= row.keys() for row in saved["saturation"] + saved["mdl_tracking"]["cells"])
     assert saved["demand_surface"]["free"]["sub_ignition_by_reason"] == reasons

@@ -23,13 +23,11 @@ from src.infosd.capacity_scaling.study import (
     DENOVO_SHOWDOWN,
     EXPLICIT_PRIORS_CONFIG,
     FROZEN_STUDIES,
-    GLOBAL_CALIBRATION,
-    GLOBAL_CALIBRATION_CONFIG,
     INDEX,
     MIN_CALIBRATION_TOKENS,
     MMSEQS_CONFIG,
     MOE_SWEEP,
-    P0_STUDIES,
+    CLUSTERED_STUDIES,
     SEED_INDICES,
     SINGLETON_CONTROL,
     WAVES,
@@ -42,6 +40,7 @@ from src.infosd.capacity_scaling.study import (
     synthetic_pool_config,
 )
 from src.infosd.core.io import write_json_with_sha256
+from src.infosd.synthetic_pool import compute_global_rulebook_true_demand
 
 ROLE_ORDER = ("blind", SINGLETON_CONTROL, "calibration")
 
@@ -64,7 +63,8 @@ def test_studies_use_directed_contacts_and_exclude_preemption_sweeps():
             assert "preemption" not in name and "overcapacity" not in name.replace("_", "")
             assert "e_instance<e_cluster" not in name
 
-    assert set(WAVES) == {"ignition_gate", "gate2_pilot", "coarse_anchor", "fine_fill", "blind", "singleton_control"}
+    assert set(WAVES) == {"ignition_gate", "gate2_pilot", "coarse_anchor", "fine_fill", "blind",
+                          "singleton_control", "shallow_wide_triangle"}
     for path in CONFIGS.glob("*.json"):
         config = load_config(path)
         check_settings(config)
@@ -87,10 +87,11 @@ def test_aligned_studies_and_rounding():
     for path in aligned:
         cfg = load_config(path)
         cells = list(study_cells(cfg))
-        a = [c for c in cells if c.get("alpha") in (None, 0.5) and "M" in c]
+        a = [c for c in cells if c.get("alpha") in (None, 0.5) and c["role"] == "calibration"
+             and not c.get("shallow_wide")]
         widths = [8, 16, 32, 64, 128, 256, 512, 1024, 2048]
         depths = [1, 4, 8, 16, 32, 64, 128, 256, 512]
-        if cfg["benchmark"] in P0_STUDIES:
+        if cfg["benchmark"] in CLUSTERED_STUDIES:
             widths = sorted(widths + [48, 96, 192, 384, 768, 1536])
             depths = sorted(depths + [12, 24, 48, 96, 192, 384])
         assert cfg["grid"]["breadth_depths"] == depths
@@ -99,7 +100,7 @@ def test_aligned_studies_and_rounding():
             assert sorted(c["M"] for c in a if c["n"] == n and c["breadth"]) == widths
         retained = {(c["M"], c["n"]) for c in a if c["n"] > 512}
         assert retained == ({(m, n) for m in (16, 64, 256) for n in (1024, 2048)} if "alphas" in cfg else set())
-        assert len(cells) == {"synthetic_benchmark": 693, "mmseqs_natural": 244, "cath_pfam_benchmark": 81}[
+        assert len(cells) == {"synthetic_benchmark": 700, "mmseqs_natural": 263, "cath_pfam_benchmark": 81}[
             cfg["benchmark"]
         ]
         for m in cfg["grid"]["depth_widths"]:
@@ -123,9 +124,12 @@ def staged_config(tmp_path, study=MMSEQS_CONFIG, *, inventory_dir=None):
     cells = {c["name"]: c for c in study_cells(config)}
     inventory = {}
     for name, c in cells.items():
-        length = synthetic_pool_config(config, c["alpha"]).seq_len if "alpha" in c else 256
+        length = synthetic_pool_config(config, c["alpha"]).seq_len if "alpha" in c else c.get("seq_len", 256)
         d = c["budget"] if "budget" in c else 42_000_000 if "pruned_from" in c else c["M"] * c["n"] * length
         inventory[name] = {str(i): d + (i if name.startswith("mmseqs_natural") else 0) for i in range(3)}
+        if "dial_role" in c:
+            truth = compute_global_rulebook_true_demand(c["B_bits"], c["M"])
+            inventory.setdefault("calibration_truth", {})[name] = dict.fromkeys(inventory[name], truth)
     write_json_with_sha256(Path(config["data_root"]) / INDEX, inventory)
     return config, cells, inventory
 
@@ -187,9 +191,11 @@ def test_three_seed_base_and_refinement(tmp_path):
     assert {t["rung"] for t in waves[-1]} == {"p107m", "p184m", "p292m", "p436m"}
     assert by_name.keys() == {name for name in cells if min(inventory[name].values()) >= MIN_CALIBRATION_TOKENS}
     for name, group in by_name.items():
-        assert len([t for t in group if t["objective"] == "mlm_15"]) == 3 * len(LADDER_RUNGS)
+        cell = cells[name]
+        cap = 13 if cell.get("extended_max_rung") else 11 if cell["role"] == SINGLETON_CONTROL else len(LADDER_RUNGS)
+        assert [t["rung"] for t in group if t["objective"] == "mlm_15" and t["seed_idx"] == 0] == list(LADDER_RUNGS[:cap])
         ar = [t for t in group if t["objective"] == "ar"]
-        assert len(ar) == (36 if cells[name].get("n") == 1 and cells[name]["M"] in
+        assert len(ar) == (3 * min(12, cap) if cell.get("n") == 1 and cell["M"] in
                            config["singleton_ar_reference"]["widths"] else 0)
 
     small = "mmseqs_natural_M64_n512"
@@ -280,7 +286,7 @@ def test_mmseqs_full_spine_survives_agreeing_anchors(tmp_path):
 
 
 def test_joint_prunes_only_resolved_paired_prefixes_and_unlocks_turns(tmp_path):
-    benchmark, synthetic = P0_STUDIES
+    benchmark, synthetic = CLUSTERED_STUDIES
     config, cells, inventory = staged_config(tmp_path, inventory_dir=tmp_path / benchmark)
     config["output_root"] = str(tmp_path / benchmark)
     early, ready, broad, falling, hole, partial = (
@@ -298,7 +304,8 @@ def test_joint_prunes_only_resolved_paired_prefixes_and_unlocks_turns(tmp_path):
     publish_ladder(config, cells[hole], inventory[hole], range(3), knee=2e6, rungs=["p184m"])
     path = receipt_path(tmp_path / benchmark, config, partial, 1, "p13p3m")
     write_json_with_sha256(path, dict(load_receipts([path])[0], calibration_status="refused_miscalibrated"))
-    opts = dict(output_root=tmp_path, checkpoint_root=tmp_path / "ckpt", inventory_root=tmp_path)
+    opts = dict(output_root=tmp_path, checkpoint_root=tmp_path / "ckpt", inventory_root=tmp_path,
+                prune_low_value_spines=False)
     report = build_joint_manifest(**opts)
     expected = {name: list(TOP_RUNGS) for name in (early, ready)}
     assert report["pruned_top_rung_cells"] == report["studies"][benchmark]["pruned_top_rung_cells"] == expected
@@ -319,8 +326,8 @@ def test_joint_prunes_only_resolved_paired_prefixes_and_unlocks_turns(tmp_path):
     assert [t["rung"] for t in tasks if t["dataset"] == early and t["rung"] in LADDER_RUNGS] == ["p54p6m"] * 3
 
 
-def test_singleton_joint_progression_uses_f_knees_and_keeps_both_full_spines(tmp_path):
-    benchmark, synthetic = P0_STUDIES
+def test_singleton_joint_progression_uses_f_knees_and_caps_base_rungs(tmp_path):
+    benchmark, synthetic = CLUSTERED_STUDIES
     root = tmp_path / benchmark
     config, cells, staged = staged_config(tmp_path, inventory_dir=root)
     config.update(output_root=str(root), checkpoint_root=str(tmp_path / "checkpoints" / benchmark),
@@ -333,7 +340,7 @@ def test_singleton_joint_progression_uses_f_knees_and_keeps_both_full_spines(tmp
     write_json_with_sha256(tmp_path / synthetic / INDEX, {})
     opts = dict(output_root=tmp_path, checkpoint_root=tmp_path / "checkpoints", inventory_root=tmp_path)
     tasks = build_joint_manifest(**opts)["tasks"]
-    assert len(tasks) == 8 * 3 * len(LADDER_RUNGS) + 5 * 3 * 12
+    assert len(tasks) == 3 * (4 * 11 + 4 * 13 + 11 + 4 * 12)
     assert all(t["benchmark"] == benchmark and t["role"] == SINGLETON_CONTROL
                and t["arch"] == "dense_transformer" and t["compile"] == (t["P_total"] >= 3_000_000) for t in tasks)
     front = {f"{benchmark}_M{m}_n1" for m in (65536, 131072, 262144, 524288)}
@@ -359,16 +366,15 @@ def test_singleton_joint_progression_uses_f_knees_and_keeps_both_full_spines(tmp
         rungs = LADDER_RUNGS[9:11] if name in front else LADDER_RUNGS[:11]
         publish_ladder(config, cell, inventory[name], range(3), knee=2e6, rungs=rungs)
     report = build_joint_manifest(**opts)
-    full = {f"{benchmark}_M{m}_n1" for m in (131072, 524288)}
     assert report["pruned_top_rung_cells"] == {name: list(TOP_RUNGS) for name in controls.keys() - front}
     heavy = [t for t in report["tasks"] if t["rung"] in TOP_RUNGS]
     assert {(t["dataset"], t["rung"], t["seed_idx"]) for t in heavy} == {
-        (name, rung, i) for name in front for rung in TOP_RUNGS for i in range(3)
+        (name, "p107m", i) for name in front for i in range(3)
     }
     for name in front:
         publish_ladder(config, controls[name], inventory[name], range(3), knee=2e6, rungs=LADDER_RUNGS[11:13])
     extended = build_joint_manifest(**opts)
-    assert {t["dataset"] for t in extended["tasks"] if t["rung"] in TOP_RUNGS} == full
+    assert not any(t["rung"] in TOP_RUNGS for t in extended["tasks"])
     turns = [t for t in report["tasks"] if t["rung"] not in LADDER_RUNGS]
     assert {(t["dataset"], t["seed_idx"]) for t in turns} == {(name, i) for name in controls for i in range(3)}
     assert all(0.45 * 2e6 <= t["P_total"] <= 2.2 * 2e6 for t in turns)
@@ -402,7 +408,7 @@ def test_extension_and_ar_use_staged_views_and_skip_completed_receipts(tmp_path)
                and Path(t["output_path"]).parent.name == "ar" for t in ar)
     assert {p for t in tasks for p in t["extra_holdout_F_paths"]["F_len_matched"]} == set(paths)
     mlm = [t for t in tasks if t["objective"] == "mlm_15"]
-    assert {t["rung"] for t in mlm} == set(LADDER_RUNGS[11:])
+    assert {t["rung"] for t in mlm} == set(LADDER_RUNGS[11:13])
     write_json_with_sha256(Path(ar[0]["output_path"]), {})
     shared = root / "standalone_F"
     shared.mkdir()
@@ -414,26 +420,48 @@ def test_extension_and_ar_use_staged_views_and_skip_completed_receipts(tmp_path)
                t["extra_holdout_F_paths"]["F_pairwise_isolated"] for t in updated)
 
 
-def test_joint_calibration_wave_is_staged_between_anchors_and_fill(tmp_path):
-    natural, synthetic = P0_STUDIES
+def test_joint_dial_and_triangle_keep_anchors_and_pause_only_base_spines(tmp_path):
+    natural, synthetic = CLUSTERED_STUDIES
     counts = dict.fromkeys(("0", "1", "2"), 2_000_000)
-    anchor, fill = (f"{natural}_M512_n{n}" for n in (8, 96))
-    write_json_with_sha256(tmp_path / natural / INDEX, {anchor: counts, fill: counts})
-    write_json_with_sha256(tmp_path / synthetic / INDEX, {})
-    config = load_config(GLOBAL_CALIBRATION_CONFIG)
-    names = [c["name"] for c in study_cells(config)]
-    inventory = {name: {"0": 1_572_864} for name in names}
-    inventory["calibration_truth"] = {names[0]: {"0": {"K_global_true_bits": 0}}}
-    write_json_with_sha256(tmp_path / GLOBAL_CALIBRATION / INDEX, inventory)
-    tasks = build_joint_manifest(output_root=tmp_path, checkpoint_root=tmp_path, inventory_root=tmp_path)["tasks"]
-    gate = [t for t in tasks if t["benchmark"] == GLOBAL_CALIBRATION]
-    assert len(gate) == 10 * 2 * 12
-    assert tasks[36:36 + len(gate)] == gate
-    assert {t["dataset"] for t in tasks[:36]} == {anchor} and tasks[36 + len(gate)]["dataset"] == fill
-    assert [t["objective"] for t in gate] == ["ar"] * 120 + ["mlm_15"] * 120
-    assert all(t["selection_tier"] == "F" and not t["holdout_H_paths"] and t["gpus_per_task"] == 1 for t in gate)
-    assert all("F_len_matched" in t["extra_holdout_F_paths"] for t in gate if "protein" in t["dataset"])
-    assert gate[0]["calibration_truth"]["K_global_true_bits"] == 0
+    anchor, fill, triangle = (f"{natural}_M{m}_n{n}" for m, n in ((512, 8), (512, 96), (49152, 2)))
+    natural_config = dict(load_config(MMSEQS_CONFIG), output_root=str(tmp_path / natural))
+    potts = "synthetic_benchmark_alpha_0p5_M512_n8"
+    config = dict(load_config(), output_root=str(tmp_path / synthetic))
+    cells = {c["name"]: c for c in study_cells(config)}
+    names = [name for name, c in cells.items() if "dial_role" in c]
+    inventory = {name: {"0": cells[name]["seq_len"] * cells[name]["M"]} for name in names}
+    inventory["calibration_truth"] = {
+        name: {"0": compute_global_rulebook_true_demand(cells[name]["B_bits"], cells[name]["M"])} for name in names
+    }
+    inventory[potts] = counts
+    write_json_with_sha256(tmp_path / synthetic / INDEX, inventory)
+    write_json_with_sha256(tmp_path / natural / INDEX, dict.fromkeys([anchor, fill, triangle], counts))
+    opts = dict(output_root=tmp_path, checkpoint_root=tmp_path, inventory_root=tmp_path)
+    tasks = build_joint_manifest(**opts)["tasks"]
+    assert {t["dataset"] for t in tasks} == {anchor, triangle, *names}
+    dial = [t for t in tasks if t["benchmark"] == synthetic]
+    assert len(dial) == 7 * 2 * 12 + 1
+    assert [(t["dataset"], t["objective"]) for t in dial if t["rung"] == "p107m"] == [
+        ("synthetic_global_bit_dial_B1500000_M16384_n1", "mlm_15")]
+    for task in dial:
+        assert task["selection_tier"] == "F" and not task["holdout_H_paths"] and task["seed"] == 20261222
+        assert task["loader"] == dict(require_disjoint_F_clusters=True, min_holdout_sequences=512,
+                                      max_eval_seqs_per_fold=512)
+        assert task["calibration_truth"] == inventory["calibration_truth"][task["dataset"]]["0"]
+    completed = Path(dial[0]["output_path"])
+    write_json_with_sha256(completed, dict(dial[0], config=dict(benchmark="historical")))
+    for study, name in ((natural_config, fill), (natural_config, triangle), (config, potts)):
+        cell = next(c for c in study_cells(study) if c["name"] == name)
+        publish_ladder(study, cell, counts, range(3), knee=2e6, rungs=LADDER_RUNGS[:11])
+    report = build_joint_manifest(**opts)
+    assert all(Path(t["output_path"]) != completed for t in report["tasks"])
+    assert report["pruned_top_rung_cells"][triangle] == list(TOP_RUNGS)
+    for name in (triangle, fill, potts):
+        pending = [t for t in report["tasks"] if t["dataset"] == name]
+        if name != triangle:
+            assert all(t["rung"].startswith("d") for t in pending)
+        turns = [t for t in pending if t["rung"].startswith("d")]
+        assert turns and all(0.45 * 2e6 <= t["P_total"] <= 2.2 * 2e6 for t in turns)
 
 
 def test_singleton_pruning_requires_a_contiguous_f_prefix_and_conservative_upper_bound():
@@ -590,7 +618,7 @@ def test_cath_extensions_only_reachable_through_single_study(tmp_path):
         tasks = build_manifest(config, names=[small, censored, edge])["tasks"]
         assert not any(build_scaling_manifest.joint_waves(config, tasks, tasks, {}))
         assert all(t["priority"] == 1 for t in tasks)
-        assert not is_priority_task(dict(tasks[0], priority="P0"))
+        assert not is_priority_task(dict(tasks[0], priority=0))
         return tasks
 
     tasks = cath_tasks()
@@ -606,7 +634,7 @@ def test_cath_extensions_only_reachable_through_single_study(tmp_path):
 
 
 def test_joint_manifest_does_not_require_a_frozen_inventory(tmp_path):
-    for benchmark in P0_STUDIES:
+    for benchmark in CLUSTERED_STUDIES:
         write_json_with_sha256(tmp_path / benchmark / INDEX, {})
     result = build_joint_manifest(output_root=tmp_path, checkpoint_root=tmp_path, inventory_root=tmp_path)
     assert not result["tasks"]
@@ -620,19 +648,20 @@ def test_joint_manifest_does_not_require_a_frozen_inventory(tmp_path):
 def test_joint_manifest_seals_singletons_then_figures_before_interpolation_and_heavy_rungs(tmp_path):
     local, remote, checkpoints = (tmp_path / name for name in ("local", "remote", "checkpoints"))
     studies = {}
-    for name in (*P0_STUDIES, *FROZEN_STUDIES):
+    for name in (*CLUSTERED_STUDIES, *FROZEN_STUDIES):
         config, cells, inventory = staged_config(
             tmp_path, CONFIGS / f"{name}_study.json", inventory_dir=local / name,
         )
         config["output_root"] = str(local / name)
         studies[name] = config, cells, inventory
-    opts = dict(output_root=remote, checkpoint_root=checkpoints, inventory_root=local, receipts=local)
+    opts = dict(output_root=remote, checkpoint_root=checkpoints, inventory_root=local, receipts=local,
+                prune_low_value_spines=False, include_denovo_showdown=False)
     before = build_joint_manifest(**opts)
-    natural, synthetic = P0_STUDIES
+    natural, synthetic = CLUSTERED_STUDIES
     frozen, = FROZEN_STUDIES
-    assert {t["benchmark"] for t in before["tasks"]} == set(P0_STUDIES)
-    dense = [t for t in before["tasks"] if t["benchmark"] == synthetic and t["arch"] == "dense_transformer"]
-    synthetic_cells = studies[synthetic][1]
+    assert {t["benchmark"] for t in before["tasks"]} == set(CLUSTERED_STUDIES)
+    dense = [t for t in before["tasks"] if t["benchmark"] == synthetic and t["role"] == "calibration"]
+    synthetic_cells = {name: c for name, c in studies[synthetic][1].items() if "alpha" in c}
     assert len(synthetic_cells) == 693 and {c["alpha"] for c in synthetic_cells.values()} == {0.5, 0.7, 1.0}
     assert {(t["dataset"], t["seed_idx"], t["rung"]) for t in dense} == {
         (name, seed, rung) for name in synthetic_cells if min(studies[synthetic][2][name].values()) >= MIN_CALIBRATION_TOKENS
@@ -653,7 +682,8 @@ def test_joint_manifest_seals_singletons_then_figures_before_interpolation_and_h
         publish_ladder(config, cells[name], inventory[name], range(3))
     after = build_joint_manifest(**opts)
     tasks = after["tasks"]
-    assert {t["benchmark"] for t in tasks} == set(P0_STUDIES)
+    assert {t["benchmark"] for t in tasks} == set(CLUSTERED_STUDIES)
+    tasks = [t for t in tasks if "dial_role" not in studies[t["benchmark"]][1][t["dataset"]]]
     assert all(t["priority"] == 0 and t["D"] >= MIN_CALIBRATION_TOKENS for t in tasks)
     refinement = [t for t in tasks if t["rung"] not in LADDER_RUNGS]
     assert list(dict.fromkeys(t["dataset"] for t in refinement)) == [
@@ -675,7 +705,7 @@ def test_joint_manifest_seals_singletons_then_figures_before_interpolation_and_h
             if t["P_total"] > 36_561_728:
                 return "3a"
             return "0c"
-        if cell["role"] == "blind":
+        if cell["role"] == "blind" or cell.get("shallow_wide"):
             return "1a"
         if (cell["M"] in (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
                 and cell["n"] in (1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048)):
@@ -719,7 +749,7 @@ def test_joint_manifest_seals_singletons_then_figures_before_interpolation_and_h
     excluded = {f"{frozen}_M2048_n512": {"available_families": 100}}
     write_json_with_sha256(local / frozen / INDEX, {"unstageable_cells": excluded})
     partial = build_joint_manifest(**opts, stage="base")
-    assert {t["benchmark"] for t in partial["tasks"]} == set(P0_STUDIES)
+    assert {t["benchmark"] for t in partial["tasks"]} == set(CLUSTERED_STUDIES)
     assert partial["studies"][frozen] == dict(before["studies"][frozen], unstageable_cells=excluded)
     assert len(partial["studies"][synthetic]["pending_staging"]) == 1
     assert partial["studies"][natural]["pending_staging"] == missing
@@ -899,19 +929,22 @@ def test_showdown_preserves_canonical_receipts_and_in_progress_checkpoints(tmp_p
     with staging_lock(root, config):
         pass
     controls = build_manifest(config, wave=SINGLETON_CONTROL)["tasks"]
-    anchors = [t for t in controls if "eval_benchmarks" in t]
-    assert {(cells[t["dataset"]]["M"], t["objective"]) for t in anchors} == {
-        (m, objective) for m in (131072, 524288) for objective in ("ar", "mlm_15")
-    }
-    assert len(anchors) == 2 * 3 * (len(LADDER_RUNGS) + 12)
-    assert all(t["save_final_checkpoint"] and set(t["eval_benchmarks"]) == {"megascale_path", "proteingym_path"}
-               for t in anchors)
+    assert controls and not any("eval_benchmarks" in t or "final_checkpoint_path" in t for t in controls)
     tasks = build_manifest(config, stage=DENOVO_SHOWDOWN)["tasks"]
     assert len(tasks) == 2 * 2 * 10
     assert all(t["seed_idx"] == 0 and t["save_final_checkpoint"] and t["eval_benchmarks"] for t in tasks)
     assert {t["dataset"] for t in tasks} == {"blind_natural_32x", "blind_natural_128x"}
     assert {t["objective"] for t in tasks} == {"mlm_15", "ar"}
     assert {t["rung"] for t in tasks} == set(config[DENOVO_SHOWDOWN]["clustered_rungs"])
+
+    for study in CLUSTERED_STUDIES:
+        write_json_with_sha256(tmp_path / study / INDEX, {
+            name: inventory[name] for name in config[DENOVO_SHOWDOWN]["clustered_cells"]
+        } if study == config["benchmark"] else {})
+    joint = build_joint_manifest(output_root=tmp_path, checkpoint_root=tmp_path, inventory_root=tmp_path)
+    assert len({t["output_path"] for t in joint["tasks"]}) == len(joint["tasks"]) == 2 * (3 * len(LADDER_RUNGS) + 10)
+    assert sum("eval_benchmarks" in t for t in joint["tasks"]) == len(tasks)
+    assert joint["studies"][DENOVO_SHOWDOWN]["pending_tasks"] == len(tasks)
 
     saved, scored, legacy, active = tasks[:4]
     name = "mmseqs_natural_M131072_n1"
@@ -929,9 +962,9 @@ def test_showdown_preserves_canonical_receipts_and_in_progress_checkpoints(tmp_p
     seal(sidecar)
     remaining = build_manifest(config, stage=DENOVO_SHOWDOWN)["tasks"]
     assert remaining == build_manifest(config, stage=DENOVO_SHOWDOWN, receipts=tmp_path / "mirror")["tasks"]
-    assert len(remaining) == len(tasks) - 2 + 1
+    assert len(remaining) == len(tasks) - 2
     reruns = [t for t in remaining if DENOVO_SHOWDOWN in Path(t["output_path"]).parts]
-    assert len(reruns) == 3 and {t["dataset"] for t in reruns} == {name, legacy["dataset"], active["dataset"]}
+    assert len(reruns) == 2 and {t["dataset"] for t in reruns} == {legacy["dataset"], active["dataset"]}
     assert all(DENOVO_SHOWDOWN in Path(t["checkpoint_path"]).parts for t in reruns)
     assert not {t["output_path"] for t in tasks[:4]}.intersection(t["output_path"] for t in remaining)
 
@@ -985,8 +1018,8 @@ def test_explicit_priors_share_training_rows_and_preserve_structure_histograms(t
         else:
             assert t["model"]["use_input_3di"] == arm["use_input_3di"]
     sample = {t["dataset"]: t for t in tasks if t["seed_idx"] == 0}
-    assert sample["H_0_struct"]["train_path"] == sample["H_3"]["train_path"]
-    aligned, shuffled = sample["H_3"], sample["H_3_shuffled"]
+    assert sample["structure_baseline"]["train_path"] == sample["structural_3di"]["train_path"]
+    aligned, shuffled = sample["structural_3di"], sample["structural_3di_shuffled"]
     for a, b in zip([aligned["train_path"], *aligned["holdout_F_paths"]],
                     [shuffled["train_path"], *shuffled["holdout_F_paths"]], strict=True):
         with np.load(a) as original, np.load(b) as twin:
@@ -1000,6 +1033,6 @@ def test_explicit_priors_share_training_rows_and_preserve_structure_histograms(t
         db.commit()
     with pytest.raises(ValueError, match="3Di"):
         stage(dict(config, data_root=str(tmp_path / "missing_structure")), source)
-    Path(sample["H_1"]["base_prior_path"]).write_bytes(b"corrupt")
+    Path(sample["unigram"]["base_prior_path"]).write_bytes(b"corrupt")
     with pytest.raises(ValueError, match="sealed archive"):
         stage(config, source)

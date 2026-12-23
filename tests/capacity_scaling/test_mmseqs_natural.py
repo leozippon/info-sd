@@ -237,7 +237,7 @@ def test_standalone_views_pair_folds_match_lengths_and_leave_grid_immutable(tmp_
     assert before == {p: sha256(p.read_bytes()).digest() for p in before}
     extras = {key: [output / f"holdout_{key}_set{i}.npz" for i in range(3)] for key in meta["tracks"]}
     bundle = load_dataset_bundle(tmp_path / "train.npz", holdout_F_paths=prior, extra_holdout_F_paths=extras,
-                                 min_holdout_sequences=2)
+                                 min_holdout_sequences=2, min_extra_holdout_sequences=2)
     for key, folds in bundle.extra_holdout_F.items():
         ids = set(np.concatenate([fold.seq_ids for fold in folds]).astype(int))
         assert ids.isdisjoint({13, 14}) and len(ids & {7, 9, 11}) <= 1
@@ -270,7 +270,10 @@ def test_rectangular_grid_preserves_staged_draws(study, fingerprints):
     assert config["grid"]["depth_widths"] == [512, 1024, 2048]
     assert config["grid"]["staging_depth_widths"] == [64, 256]
     if study == "mmseqs_natural":
-        assert len(grid) == 225 and len(blind) == 11
+        assert len(grid) == 244 and len(blind) == 11
+        triangle = [c for c in grid if c.get("shallow_wide")]
+        assert len(triangle) == 19
+        assert all(c["waves"] == c["breadth"] == ["shallow_wide_triangle"] and not c["depth"] for c in triangle)
         assert config["grid"]["staging_depths"] == [1, 4, 8, 16, 32, 64, 128, 256, 512]
         grid = [c for c in grid if c["M"] in (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
                 and c["n"] in config["grid"]["staging_depths"]]
@@ -315,7 +318,7 @@ def test_singletons_extend_only_n1_without_a_token_floor():
     assert SINGLETON_CONTROL in stage.WAVES
     assert controls == [
         dict(name=f"mmseqs_natural_M{m}_n1", M=m, n=1, breadth=[], depth=[], waves=[SINGLETON_CONTROL],
-             role=SINGLETON_CONTROL, full_spine=m in (131072, 524288), selection_tier="F",
+             role=SINGLETON_CONTROL, max_rung="p36p6m", selection_tier="F",
              extended_max_rung="p107m" if m >= 65536 else None)
         for m in (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288)
     ]
@@ -328,12 +331,12 @@ def test_singletons_extend_only_n1_without_a_token_floor():
     assert not stage.can_stage(dict(first, role="calibration"), inventory, 1_000_000)
 
 
-@pytest.mark.parametrize(("widths", "full"), [
+@pytest.mark.parametrize(("widths", "extended"), [
     ([4096, 4096], []), ([0], []), ([True], []), ([4096.0], []), ([2048], []), ([4096], [8192]),
 ])
-def test_invalid_singleton_widths(widths, full):
+def test_invalid_singleton_widths(widths, extended):
     config = load_config(MMSEQS_CONFIG)
-    config[SINGLETON_CONTROL] = dict(widths=widths, full_spine_widths=full)
+    config[SINGLETON_CONTROL] = dict(widths=widths, extended_widths=extended)
     with pytest.raises(ValueError, match="widths"):
         list(study_cells(config))
 
@@ -505,6 +508,7 @@ def test_natural_floor_checks_all_seeds_before_publishing_and_remembers_exclusio
     config = dict(load_config(MMSEQS_CONFIG), data_root=str(tmp_path), fold_size=8)
     config.pop("blind")
     config.pop(SINGLETON_CONTROL)
+    config.pop("shallow_wide_triangle")
     config["grid"] = dict(breadth_depths=[1], depth_widths=[8],
                           breadth=dict(coarse_anchor=[1, 8, 9], fine_fill=[]),
                           depth=dict(coarse_anchor=[1], fine_fill=[]))
@@ -545,6 +549,7 @@ def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
 
     config = load_config(MMSEQS_CONFIG)
     config.pop(SINGLETON_CONTROL)
+    config.pop("shallow_wide_triangle")
     config.pop("singleton_ar_reference")
     config["blind"] = dict(D_cal=450, multipliers=[8])
     config.pop("chunk_source")
@@ -607,7 +612,7 @@ def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
     # Extend the same locked root. Preserve every old archive and checksum byte for byte.
     paths = [root / "staging_inputs.json", *root.rglob("*.npz"), *root.rglob("*.npz.sha256")]
     before = {p: (p.stat().st_mtime_ns, sha256(p.read_bytes()).digest()) for p in paths}
-    config[SINGLETON_CONTROL] = dict(widths=[12, 16, 17], full_spine_widths=[16])
+    config[SINGLETON_CONTROL] = dict(widths=[12, 16, 17])
     published.clear()
     inventory = stage.stage(config, wave=SINGLETON_CONTROL)
     assert published == [(None, i, m * 50) for i in range(3) for m in (12, 16)]
@@ -619,6 +624,15 @@ def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
               np.load(folder / "mmseqs_natural_M16_n1/train.npz") as large):
             assert len(np.unique(large["cluster_ids"])) == 16
             np.testing.assert_array_equal(small["seq_ids"], large["seq_ids"][:12])
+    config["shallow_wide_triangle"] = {"4": [12]}
+    inventory = stage.stage(config, wave="shallow_wide_triangle", min_tokens=0)
+    assert inventory["mmseqs_natural_M12_n4"] == dict.fromkeys(("0", "1", "2"), 12 * 4 * 50)
+    assert before == {p: (p.stat().st_mtime_ns, sha256(p.read_bytes()).digest()) for p in paths}
+    for seed in range(3):
+        folder = root / f"seed_{seed}"
+        with (np.load(folder / "mmseqs_natural_M8_n4/train.npz") as anchor,
+              np.load(folder / "mmseqs_natural_M12_n4/train.npz") as expanded):
+            np.testing.assert_array_equal(anchor["seq_ids"], expanded["seq_ids"][:32])
     for name, sizes in inventory.items():
         if name == "unstageable_cells":
             continue
