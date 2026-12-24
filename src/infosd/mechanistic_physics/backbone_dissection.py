@@ -50,7 +50,10 @@ def load_final_checkpoint(path, *, base_prior=None, device="cpu", allow_prior_ov
         model = build_backbone(cfg["arch"], cfg["rung"], cfg["objective"], **cfg.get("model", {}))
     has_prior = bool(cfg.get("base_prior_path") or cfg.get("base_prior_kind"))
     if has_prior:
-        if base_prior is None or cfg.get("base_prior_kind", base_prior.meta["kind"]) != base_prior.meta["kind"]:
+        if (
+            base_prior is None
+            or cfg.get("base_prior_kind", base_prior.meta["kind"]) != base_prior.meta["kind"]
+        ):
             raise ValueError("Checkpoint requires its matching frozen prior")
     elif base_prior is not None and not allow_prior_override:
         raise ValueError("Unconditioned checkpoint does not accept an external base prior")
@@ -82,8 +85,10 @@ def _batches(model, split, limit=None, budget=16384):
                 yield batch.input_ids, scored, batch.targets[scored]
 
 
-def _norm(x, layer, fp64):
-    r = torch.rsqrt((x.double() if fp64 else x.float()).square().mean(-1, keepdim=True) + 1e-5)
+def _norm(x, layer, fp64, frozen=None):
+    r = frozen
+    if r is None:
+        r = torch.rsqrt((x.double() if fp64 else x.float()).square().mean(-1, keepdim=True) + 1e-5)
     return x * r.to(x.dtype) * layer.weight.to(x.dtype), r.to(x.dtype)
 
 
@@ -91,19 +96,21 @@ def _linear(x, layer):
     return F.linear(x, layer.weight.to(x.dtype))
 
 
-def _qkv(x, mix, fp64):
+def _qkv(x, mix, fp64, frozen=None):
     q, k, v = _linear(x, mix.qkv).view(*x.shape[:-1], 3, -1, 64).unbind(-3)
-    return _norm(q, mix.q_norm, fp64)[0], _norm(k, mix.k_norm, fp64)[0], v
+    q, rq = _norm(q, mix.q_norm, fp64, frozen.rms_q if frozen else None)
+    k, rk = _norm(k, mix.k_norm, fp64, frozen.rms_k if frozen else None)
+    return q, k, v, rq, rk
 
 
 def _freq(device, dtype):
     return 10000.0 ** (-torch.arange(0, 64, 2, device=device, dtype=dtype) / 64)
 
 
-def _allowed(lag, valid, causal, band):
+def _allowed(lag, valid, causal, band, residue_distance=False):
     allowed = valid[:, None, :] & ((lag >= 0) if causal else True)
     if band is None:
-        return allowed
+        return allowed.expand(-1, lag.size(0), -1)
     if band in ("bos", "drop_bos"):
         allowed[:, :, 0] = False
         return allowed
@@ -115,15 +122,68 @@ def _allowed(lag, valid, causal, band):
         lo, hi, mode = band
     if mode not in ("keep", "drop") or lo < 0 or (hi is not None and hi < lo):
         raise ValueError("Invalid lag band")
+    if causal and residue_distance:
+        lag = lag + 1
     inside = lag.abs() >= lo
     if hi is not None:
         inside &= lag.abs() <= hi
-    return allowed & (inside if mode == "keep" else ~inside)
+    selected = inside if mode == "keep" else ~inside
+    if causal and residue_distance:
+        selected[:, 0] = True  # BOS has no residue coordinate.
+    return allowed & selected
 
 
-def _attention(model, x, mix, valid, fp64, planes, uniform, band, heads, *, alphabet_qk=None):
+def _head_bands(spec, cfg):
+    by_layer = {}
+    for key, value in spec.items():
+        if isinstance(key, tuple) and len(key) == 2:
+            layer, head = key
+            value = {head: value}
+        else:
+            layer = key
+        if layer not in range(cfg.n_layers) or not isinstance(value, dict):
+            raise ValueError("Expected a layer and head mask")
+        for head, band in value.items():
+            if head not in range(cfg.d_model // 64) or head in by_layer.setdefault(layer, {}):
+                raise ValueError("Invalid or duplicate head mask")
+            by_layer[layer][head] = band
+    return by_layer
+
+
+def _random_removal(weights, removed, eligible, seed):
+    """Remove exactly the same attention mass in random order, splitting the last key."""
+    gen = torch.Generator(device=weights.device).manual_seed(seed)
+    order = (
+        torch.rand((1, *weights.shape[1:]), device=weights.device, generator=gen)
+        .argsort(-1)
+        .expand_as(weights)
+    )
+    w = (weights * eligible).gather(-1, order)
+    mass = (weights * removed).sum(-1, keepdim=True)
+    taken = torch.minimum(w, (mass - (w.cumsum(-1) - w)).clamp_min(0))
+    kept = (weights - torch.zeros_like(weights).scatter_(-1, order, taken)).clamp_min(0)
+    return kept / kept.sum(-1, keepdim=True).clamp_min(1e-15)
+
+
+def _attention(
+    model,
+    x,
+    mix,
+    valid,
+    fp64,
+    planes,
+    uniform,
+    band,
+    heads,
+    *,
+    alphabet_qk=None,
+    residue_distance=False,
+    frozen=None,
+    random_seed=None,
+    observed=None,
+):
     if alphabet_qk is None:
-        q, k, v = _qkv(x, mix, fp64)
+        q, k, v, rq, rk = _qkv(x, mix, fp64, frozen)
     else:
         q, k = alphabet_qk
     if planes is not None:
@@ -149,13 +209,32 @@ def _attention(model, x, mix, valid, fp64, planes, uniform, band, heads, *, alph
 
     qr, kr = rotate(q), rotate(k)
     lag = pos[:, None] - pos
-    mask = _allowed(lag, valid, mix.causal, band)[:, None]
+
+    def allowed(spec):
+        return _allowed(lag, valid, mix.causal, spec, residue_distance)
+
+    if isinstance(band, dict):
+        mask = torch.stack([allowed(band.get(h)) for h in range(qr.size(1))], 1)
+    else:
+        mask = allowed(band)[:, None]
+    if residue_distance and not mix.causal and observed is not None and band is not None:
+        mask = mask | (valid & ~observed)[:, None, None, :]
+    if random_seed is not None:
+        full = allowed(None)[:, None]
+        removed, mask = full & ~mask, full
     logits = qr @ kr.transpose(-1, -2) / 8
     if uniform:
         logits = torch.zeros_like(logits)
     logits = logits.masked_fill(~mask, -torch.inf)
     # When an intervention removes every key, the entire attention write vanishes.
     weights = logits.masked_fill(~mask.any(-1, keepdim=True), 0).softmax(-1) * mask * valid[:, None, :, None]
+    if random_seed is not None:
+        eligible = mask.clone()
+        if mix.causal:
+            eligible[..., 0] = False
+        elif observed is not None:
+            eligible = eligible & observed[:, None, None, :] & (lag != 0)
+        weights = _random_removal(weights, removed, eligible, random_seed)
     if alphabet_qk is not None:
         return weights
     if uniform or band is not None or fp64:
@@ -168,6 +247,8 @@ def _attention(model, x, mix, valid, fp64, planes, uniform, band, heads, *, alph
         y[:, list(heads)] = 0
     raw = y.transpose(1, 2).reshape_as(x)
     return SimpleNamespace(
+        rms_q=rq,
+        rms_k=rk,
         q_pre_rope=q,
         k_pre_rope=k,
         v=v,
@@ -192,6 +273,11 @@ def instrumented_forward(
     rope_zero_planes=None,
     uniform_attn_layers=None,
     lag_band_mask=None,
+    residue_distance=False,
+    mass_matched_seed=None,
+    frozen_rms=None,
+    stop_at_layer=None,
+    base_offset=None,
     neuron_ablate=None,
     head_ablate=None,
     neuron_replace=None,
@@ -212,8 +298,10 @@ def instrumented_forward(
     if fp64_rms:
         x = x.double()
     cache = SimpleNamespace(x_emb=x, layers=[])
+    masks = _head_bands(lag_band_mask, cfg) if isinstance(lag_band_mask, dict) else None
     for i, block in enumerate(model.layers):
-        mix_in, r = _norm(x, block.mix_norm, fp64_rms)
+        frozen = frozen_rms.layers[i] if frozen_rms else None
+        mix_in, r = _norm(x, block.mix_norm, fp64_rms, frozen.rms_mix if frozen else None)
         planes = rope_zero_planes.get(i) if isinstance(rope_zero_planes, dict) else rope_zero_planes
         c = _attention(
             model,
@@ -223,8 +311,12 @@ def instrumented_forward(
             fp64_rms,
             planes,
             i in (uniform_attn_layers or ()),
-            lag_band_mask,
+            lag_band_mask if masks is None else masks.get(i),
             (head_ablate or {}).get(i),
+            residue_distance=residue_distance,
+            frozen=frozen,
+            random_seed=None if mass_matched_seed is None else mass_matched_seed + i,
+            observed=input_ids < 20,
         )
         if head_replace and i in head_replace:
             for h, replacement in head_replace[i].items():
@@ -232,7 +324,7 @@ def instrumented_forward(
             c.attn_out = _linear(c.head_values.transpose(1, 2).reshape_as(x), block.mixer.out_proj)
         c.x_in, c.rms_mix = x, r
         c.x_mid = (x + c.attn_out) * valid[..., None]
-        c.ff_in, c.rms_ff = _norm(c.x_mid, block.ff_norm, fp64_rms)
+        c.ff_in, c.rms_ff = _norm(c.x_mid, block.ff_norm, fp64_rms, frozen.rms_ff if frozen else None)
         c.gate, c.up = _linear(c.ff_in, block.ff.w_gate_up).chunk(2, -1)
         c.act = F.silu(c.gate) * c.up
         if neuron_ablate and i in neuron_ablate:
@@ -242,12 +334,47 @@ def instrumented_forward(
         c.ff_out = _linear(c.act, block.ff.w_down)
         c.x_out = x = (c.x_mid + c.ff_out) * valid[..., None]
         cache.layers.append(c)
+        if i == stop_at_layer:
+            return cache
     cache.x_final = x
-    h, cache.rms_final = _norm(x, model.norm, fp64_rms)
+    h, cache.rms_final = _norm(x, model.norm, fp64_rms, frozen_rms.rms_final if frozen_rms else None)
     cache.logits_nn = _linear(h, model.lm_head)
-    cache.base_offset = _base(model, input_ids, cache.logits_nn)
+    cache.base_offset = _base(model, input_ids, cache.logits_nn) if base_offset is None else base_offset
     cache.logits = cache.logits_nn + cache.base_offset
     return cache
+
+
+@torch.no_grad()
+def instrumented_earlier_layer_gain_ablation(
+    model, split, layer, neuron_indices, *, temperature=1.0, max_seqs=128
+):
+    """Zero one write at a time, holding all downstream normalization scales at clean values."""
+    indices = list(neuron_indices)
+    if (
+        layer not in range(len(model.layers) - 1)
+        or not indices
+        or any(n not in range(model.config.d_ff) for n in indices)
+        or not 0 < temperature < math.inf
+    ):
+        raise ValueError("Expected earlier-layer neurons and a positive temperature")
+    totals = torch.zeros(2, len(indices), device=_device(model), dtype=torch.double)
+    count = 0
+    for ids, mask, y in _batches(model, split, max_seqs):
+
+        def loss(trace):
+            return _loss(trace.base_offset[mask] + trace.logits_nn[mask] / temperature, y).sum()
+
+        clean = instrumented_forward(model, ids, fp64_rms=True)
+        baseline = loss(clean)
+        count += len(y)
+        for j, n in enumerate(indices):
+            for arm, frozen in enumerate((None, clean)):
+                changed = instrumented_forward(
+                    model, ids, fp64_rms=True, neuron_ablate={layer: [n]}, frozen_rms=frozen
+                )
+                totals[arm, j] += loss(changed) - baseline
+    total, fixed = totals / count
+    return dict(dL_total=total, dL_frozen_rms=fixed, dL_downstream_rms_mediated=total - fixed)
 
 
 def _center(x):
@@ -301,7 +428,7 @@ def _alphabet(model, fp64):
     if fp64:
         x = x.double()
     block = model.layers[0]
-    q, k, v = _qkv(_norm(x, block.mix_norm, fp64)[0], block.mixer, fp64)
+    q, k, v, _, _ = _qkv(_norm(x, block.mix_norm, fp64)[0], block.mixer, fp64)
     out = block.mixer.out_proj.weight.to(x.dtype).reshape(x.size(1), -1, 64)
     return x, q.transpose(0, 1), k.transpose(0, 1), torch.einsum("bhi,dhi->hbd", v, out)
 
@@ -330,7 +457,9 @@ def reduced_single_layer_forward(model, input_ids, *, valid_mask=None, fp64_rms=
     x, q, k, writes = _alphabet(model, fp64_rms)
     block = model.layers[0]
     tables = (q[0, ids, None, :], k[0, ids, None, :])
-    attn = _attention(model, x[ids], block.mixer, valid, fp64_rms, None, False, None, None, alphabet_qk=tables)
+    attn = _attention(
+        model, x[ids], block.mixer, valid, fp64_rms, None, False, None, None, alphabet_qk=tables
+    )
     pi = attn[:, 0] @ F.one_hot(ids, 21).to(x.dtype)
     logits = _finish(model, (x[ids] + pi @ writes[0]) * valid[..., None], fp64_rms)
     return logits + _base(model, input_ids, logits), pi
@@ -590,7 +719,9 @@ def _cached_ablation(model, c, mask, y, tau, q):
     for subset in torch.arange(len(w), device=x.device).split(32):
         amp = a[:, subset]
         new = z[:, None, :] - amp[..., None] * (w[subset] @ read.T)
-        sq = x.square().sum(-1, keepdim=True) + amp * (amp * w[subset].square().sum(-1) - 2 * (x @ w[subset].T))
+        sq = x.square().sum(-1, keepdim=True) + amp * (
+            amp * w[subset].square().sum(-1) - 2 * (x @ w[subset].T)
+        )
         # Recompute the norm without materializing [tokens, neurons, residual width].
         changed = torch.rsqrt(sq.clamp_min(0) / x.size(-1) + 1e-5)
         diffs = []
@@ -603,7 +734,9 @@ def _cached_ablation(model, c, mask, y, tau, q):
 
 
 @torch.no_grad()
-def dissect_swiglu_neurons(model, split, *, temperature=1.0, max_seqs=256, batch_tokens=16384, seed=0, relp=None):
+def dissect_swiglu_neurons(
+    model, split, *, temperature=1.0, max_seqs=256, batch_tokens=16384, seed=0, relp=None
+):
     cfg = model.config
     read = _readout(model)
     w = torch.stack([b.ff.w_down.weight.T.double() for b in model.layers])
@@ -633,7 +766,8 @@ def dissect_swiglu_neurons(model, split, *, temperature=1.0, max_seqs=256, batch
     cov = cross - mean_act[..., None] * comp[0] / count
     var = (stats[2].sum(-1) - mean_act.square() / count)[..., None] * (comp[1] - comp[0].square() / count)
     composition = (cov.abs() / var.clamp_min(1e-24).sqrt()).amax(-1)
-    sign = torch.where(stats[1].sum(-1) < 0, -1.0, 1.0)
+    fallback = w.gather(-1, w.abs().argmax(-1, keepdim=True)).squeeze(-1)
+    sign = torch.where(torch.where(mean_act == 0, fallback, mean_act) < 0, -1.0, 1.0)
     unit = F.normalize(w, dim=-1) * sign[..., None]
 
     # Flipping the up row interchanges the two up signs within each gate sign.
@@ -767,31 +901,118 @@ def _fingerprints(model, anchors):
     ]
 
 
-def match_seeds_hungarian(models, anchor_sequences, *, bit_masses=None, seed=0, null_draws=128):
+@torch.no_grad()
+def _sequence_fingerprints(model, anchors):
+    """Use equal-width sequence blocks so the matching null permutes entire anchors."""
+    from .circuit_intervention import scored_batches
+
+    read = _readout(model)
+    device = read.device
+    _, _, vh = torch.linalg.svd(read, full_matrices=False)
+    basis = vh[:19]
+    neurons, heads, gain = [], [], []
+    # A separate sequence index lets repeated clusters retain independent measurement rows.
+    from dataclasses import replace
+
+    indexed = replace(anchors, cluster_ids=np.arange(anchors.n_sequences))
+    shape = (anchors.n_sequences, 16)
+    counts = read.new_zeros(shape).flatten()
+    for block in model.layers:
+        neurons.append(read.new_zeros(counts.numel(), model.config.d_ff))
+        gain.append(torch.zeros_like(neurons[-1]))
+        heads.append(read.new_zeros(anchors.n_sequences, model.config.d_model // 64, 8))
+    for ids, mask, _, rows in scored_batches(model, indexed):
+        trace = instrumented_forward(model, ids, fp64_rms=True)
+        row = torch.as_tensor(rows, device=device)
+        r, t = mask.nonzero(as_tuple=True)
+        bins = 16 * row + 16 * t // (ids != 20).sum(1)[r]
+        counts.index_add_(0, bins, torch.ones_like(t, dtype=read.dtype))
+        distance = (
+            t[:, None] - torch.arange(ids.size(1), device=device) + int(model.config.objective == "ar")
+        ).abs()
+        lag = torch.bucketize(distance, t.new_tensor([0, 1, 2, 3, 7, 15, 31]))
+        for i, state in enumerate(trace.layers):
+            act = state.act[mask]
+            neurons[i].index_add_(0, bins, act)
+            w = model.layers[i].ff.w_down.weight.double()
+            # Exact change of squared residual norm after removing this neuron.
+            gain[i].index_add_(0, bins, act * (act * w.square().sum(0) - 2 * (state.x_out[mask] @ w)))
+            weights = state.attn_weights.transpose(1, 2)[mask]
+            profile = weights.new_zeros(*weights.shape[:2], 8).scatter_add_(
+                -1, lag[:, None].expand_as(weights), weights
+            )
+            heads[i].index_add_(0, row, profile)
+
+    def standard(parts):
+        value = torch.stack(parts).transpose(1, 2) / counts.clamp_min(1)
+        return F.normalize(_center(value), dim=-1)
+
+    responses = standard(neurons)
+    gains = standard(gain)
+    profiles = torch.stack(heads).transpose(1, 2)
+    profiles = profiles / profiles.sum(-1, keepdim=True).clamp_min(1)
+    ov, writes = [], []
+    for block in model.layers:
+        x = _norm(model.tok_emb.weight[:20].double(), block.mix_norm, True)[0]
+        v = _linear(x, block.mixer.qkv).chunk(3, -1)[2].reshape(20, -1, 64).transpose(0, 1)
+        out = block.mixer.out_proj.weight.double().T.reshape(-1, 64, read.size(1))
+        ov.append((v @ out @ read.T).flatten(1))
+        writes.append(block.ff.w_down.weight.double().T)
+    w = torch.stack(writes)
+    dark = (F.normalize(w, dim=-1) @ basis.T).square().sum(-1) <= 0.1
+    directions = F.normalize(w @ read.T, dim=-1)
+    return [
+        (F.normalize(_center(profiles.flatten(2)), dim=-1), F.normalize(torch.stack(ov), dim=-1), None, None),
+        (responses, directions, gains, dark),
+    ]
+
+
+def match_seeds_hungarian(
+    models, anchor_sequences, *, bit_masses=None, seed=0, null_draws=128, sequence_null=False
+):
     """Compare each seed to the first. The null permutes the anchor observations."""
     if not isinstance(models, dict):
         models = {f"seed_{i}": m for i, m in enumerate(models)}
     anchors = anchor_sequences if isinstance(anchor_sequences, SequenceSplit) else _split(anchor_sequences)
     first, *rest = models
-    ref = _fingerprints(models[first], anchors)
+
+    def fingerprints(model):
+        if sequence_null:
+            return _sequence_fingerprints(model, anchors)
+        return [(a, b, None, None) for a, b in _fingerprints(model, anchors)]
+
+    ref = fingerprints(models[first])
     if bit_masses is None:
         bit_masses = {key: bit_rooted_relp_attribution(m, anchors) for key, m in models.items()}
     gen = torch.Generator(device=_device(models[first])).manual_seed(seed)
     result = {}
     for key in rest:
-        other = _fingerprints(models[key], anchors)
+        other = fingerprints(models[key])
         result[key] = {}
-        for kind, (a, b), (x, y) in zip(("head", "neuron"), ref, other, strict=True):
+        for kind, (a, b, gain, dark), (x, y, other_gain, other_dark) in zip(
+            ("head", "neuron"), ref, other, strict=True
+        ):
             layers = []
             for i in range(len(a)):
                 direction = b[i] @ y[i].T
-                sim = (a[i] @ x[i].T) * direction
+
+                def similarity(indices):
+                    activation = a[i] @ x[i, :, indices].T
+                    score = activation * direction
+                    if dark is not None:
+                        mediated = activation.abs() * (gain[i] @ other_gain[i, :, indices].T)
+                        score = torch.where(dark[i, :, None] & other_dark[i, None, :], mediated, score)
+                    return score
+
+                sim = similarity(slice(None))
                 rows, cols = linear_sum_assignment(-sim.cpu().numpy())
                 score = sim[rows, cols]
                 null = []
                 for _ in range(null_draws):
-                    indices = torch.randperm(x.size(-1), device=x.device, generator=gen)
-                    null.append(((a[i] @ x[i, :, indices].T) * direction).amax(-1))
+                    blocks = anchors.n_sequences if sequence_null else x.size(-1)
+                    order = torch.randperm(blocks, device=x.device, generator=gen)
+                    indices = torch.arange(x.size(-1), device=x.device).view(blocks, -1)[order].flatten()
+                    null.append(similarity(indices).amax(-1))
                 threshold = torch.quantile(torch.cat(null), 0.99)
                 replicated = score > threshold
                 mass = bit_masses[first][kind + "_relp_bits"][i].abs()
@@ -848,7 +1069,10 @@ def compute_categorical_jacobian(
             masked = row.repeat(length, 1)
             masked[pos, pos] = SPECIAL_TOKEN_ID
             original = torch.cat(
-                [model(masked[idx])[torch.arange(len(idx), device=device), idx] for idx in pos.split(batch_size)]
+                [
+                    model(masked[idx])[torch.arange(len(idx), device=device), idx]
+                    for idx in pos.split(batch_size)
+                ]
             ).double()
             for idx in torch.arange(len(i) * 20, device=device).split(batch_size):
                 if not len(idx):
@@ -903,7 +1127,9 @@ def _synthetic(degrees, rng, length=72):
     return dict(periodic=aligned, phase_shift=shifted, composition_control=rng.permutation(aligned))
 
 
-def run_counterfactual_sequence_probes(model, split, *, temperature=1.0, seed=0, max_seqs=128, n_group_draws=32):
+def run_counterfactual_sequence_probes(
+    model, split, *, temperature=1.0, seed=0, max_seqs=128, n_group_draws=32
+):
     rng = np.random.default_rng(seed)
     rows = [r.cpu().numpy() for r in _sequences(split, max_seqs)]
 
@@ -982,7 +1208,9 @@ def evaluate_megascale_decomposition(
         with gzip.open(megascale_path, "rt") as stream:
             rows = json.load(stream)["domains"]
         anchors = _split([r["wildtype"] for r in rows[:128]])
-        correlations = dissect_swiglu_neurons(model, anchors, temperature=temperature)["composition_correlation"]
+        correlations = dissect_swiglu_neurons(model, anchors, temperature=temperature)[
+            "composition_correlation"
+        ]
         compositional_neurons = {i: r.topk(8).indices.tolist() for i, r in enumerate(correlations)}
     arms["drop_top_compositional_neurons"] = dict(neuron_ablate=compositional_neurons)
 

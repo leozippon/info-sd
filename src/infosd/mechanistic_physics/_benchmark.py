@@ -8,8 +8,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ..capacity_scaling.denovo_showdown import _mutations, _rho
+from ..capacity_scaling.denovo_showdown import _mutations, _rho, build_structural_components
 from ..core.amino_acids import AA20
+from .circuit_statistics import paired_cluster_sign_flip
 
 
 def _mean(values):
@@ -61,19 +62,80 @@ def _interval(values, rng, draws):
     return np.quantile(rng.choice(v, (draws, len(v))).mean(1), [0.025, 0.975]).tolist()
 
 
+def component_summary(values, labels, *, draws=2000, two_sided=False):
+    """Cluster resampling preserves unequal domain counts within each component."""
+    ids, group, counts = np.unique(labels, return_inverse=True, return_counts=True)
+    if not len(ids):
+        return None
+    sums = np.bincount(group, weights=values)
+    keep = np.arange(len(ids)) != counts.argmax()
+    ci = None
+    if draws:
+        idx = np.random.default_rng(0).integers(len(ids), size=(draws, len(ids)))
+        means = sums[idx].sum(1) / counts[idx].sum(1)
+        ci = np.quantile(means, [0.025, 0.975]).tolist()
+    return dict(
+        n_components=len(ids),
+        largest_component=int(counts.max()),
+        component_balanced_mean=float((sums / counts).mean()),
+        bootstrap_ci=ci,
+        leave_largest_out_mean=float(sums[keep].sum() / counts[keep].sum()) if keep.any() else None,
+        exact=len(ids) <= 14,
+        p_sign_flip=paired_cluster_sign_flip(sums, two_sided=two_sided),
+    )
+
+
+def _components(domains, metadata):
+    # Prefer explicit structural components. Fold membership is only a fallback.
+    rows = []
+    for row in domains:
+        extra = metadata.get(row["wt_name"], metadata.get(row["wildtype"], {}))
+        if not isinstance(extra, dict):
+            extra = {"component_id": extra}
+        rows.append({**row.get("metadata", {}), **row, **extra})
+    for key in ("component_id", "fold_id", "cluster_id"):
+        if all(row.get(key) is not None for row in rows):
+            return [str(row[key]) for row in rows]
+    return None
+
+
 @torch.no_grad()
-def score_panel(path, device, scorers, *, mlm=False, bootstrap_draws=2000, batch_tokens=32768):
+def score_panel(
+    path,
+    device,
+    scorers,
+    *,
+    mlm=False,
+    bootstrap_draws=2000,
+    batch_tokens=32768,
+    return_per_domain=False,
+    component_sensitivity=True,
+    domain_metadata=None,
+    strata=("de_novo_design", "seen_pool_natural"),
+    clean_cache=None,
+):
+    """Pair arms by domain. A clean cache belongs to one panel, model and objective."""
     with gzip.open(path, "rt") as stream:
-        domains = json.load(stream)["domains"]
+        panel = json.load(stream)
+    domains = panel["domains"]
+    metadata = domain_metadata or panel.get("domain_metadata", {})
+    if isinstance(metadata, list):
+        metadata = {r["wt_name"]: r for r in metadata}
+    if isinstance(metadata, dict) and ("seq_edges" in metadata or "struct_edges" in metadata):
+        metadata, _ = build_structural_components(
+            [r["wt_name"] for r in domains], metadata.get("seq_edges", ()), metadata.get("struct_edges", ())
+        )
+    included = defaultdict(list)
     records = defaultdict(lambda: defaultdict(list))
     seen = set()
     for row in domains:
         stratum = row["stratum"]
-        if stratum not in ("de_novo_design", "seen_pool_natural"):
+        if stratum not in strata:
             continue
         if row["wt_name"] in seen:
             raise ValueError("Duplicate domain")
         seen.add(row["wt_name"])
+        included[stratum].append(row)
         _, target, (_, sites, aa) = _mutations(dict(row, benchmark="megascale", id=row["wt_name"]))
         if not len(sites):
             raise ValueError("Empty domain variant panel")
@@ -84,6 +146,9 @@ def score_panel(path, device, scorers, *, mlm=False, bootstrap_draws=2000, batch
         batch = max(1, batch_tokens // length)
         sequence = torch.arange(length, device=device)
         for name, score in scorers.items():
+            if name == "clean" and clean_cache is not None and row["wt_name"] in clean_cache:
+                records[stratum][name].append(clean_cache[row["wt_name"]])
+                continue
             if mlm:
                 logits = []
                 for idx in sequence.split(batch):
@@ -115,29 +180,62 @@ def score_panel(path, device, scorers, *, mlm=False, bootstrap_draws=2000, batch
                         )
                     )
                 parts = torch.cat(chunks, 1)
-            records[stratum][name].append(_summary(target[1:], sites, parts.cpu().numpy()))
+            summary = _summary(target[1:], sites, parts.cpu().numpy())
+            records[stratum][name].append(summary)
+            if name == "clean" and clean_cache is not None:
+                clean_cache[row["wt_name"]] = summary
     if not records:
         raise ValueError("No eligible domains")
     rng = np.random.default_rng(0)
     result = {}
     for stratum, arms in records.items():
         clean = arms["clean"]
+        labels = (
+            _components(included[stratum], metadata) if component_sensitivity or return_per_domain else None
+        )
 
-        def summarize(rows):
+        def summarize(rows, *, baseline=False):
             agg = {k: _mean([r[k] for r in rows]) for k in rows[0]}
             scores = [r["rho"] for r in rows]
             paired = [
-                r["rho"] - c["rho"] for r, c in zip(rows, clean, strict=True) if None not in (r["rho"], c["rho"])
+                r["rho"] - c["rho"]
+                for r, c in zip(rows, clean, strict=True)
+                if None not in (r["rho"], c["rho"])
             ]
-            return dict(
+            summary = dict(
                 agg,
                 n_domains=len(rows),
                 rho_ci=_interval(scores, rng, bootstrap_draws),
                 delta_rho=_mean(paired),
                 delta_rho_ci=_interval(paired, rng, bootstrap_draws),
             )
+            if return_per_domain:
+                summary["per_domain"] = [
+                    dict(
+                        wt_name=domain["wt_name"],
+                        component_id=labels[i] if labels else None,
+                        **r,
+                        delta_rho=None if None in (r["rho"], c["rho"]) else r["rho"] - c["rho"],
+                    )
+                    for i, (domain, r, c) in enumerate(zip(included[stratum], rows, clean, strict=True))
+                ]
+            if component_sensitivity:
+                summary["component_sensitivity"] = None
+                if labels is not None:
+                    valid = [
+                        label
+                        for label, r, c in zip(labels, rows, clean, strict=True)
+                        if None not in (r["rho"], c["rho"])
+                    ]
+                    summary["component_sensitivity"] = component_summary(paired, valid, draws=bootstrap_draws)
+                    if baseline:
+                        summary["rho_component_sensitivity"] = component_summary(
+                            [r["rho"] for r in rows if r["rho"] is not None], valid, draws=bootstrap_draws
+                        )
+            return summary
 
         result[stratum] = dict(
-            summarize(clean), interventions={name: summarize(rows) for name, rows in arms.items()}
+            summarize(clean, baseline=True),
+            interventions={name: summarize(rows) for name, rows in arms.items()},
         )
     return result

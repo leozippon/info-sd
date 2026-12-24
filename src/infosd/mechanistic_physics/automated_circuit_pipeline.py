@@ -2,13 +2,16 @@
 
 import ast
 import hashlib
+from http.client import HTTPException
 import json
 import operator
 import os
 import re
 import time
+from pathlib import Path
+from threading import Lock, local
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import numpy as np
@@ -19,8 +22,61 @@ from ..capacity_scaling.backbones import build_backbone
 from ..capacity_scaling.explicit_priors import AA_PHYSICOCHEMICAL_5D
 from .backbone_dissection import _encode, _sequences, _loss, _permutation, _synthetic, instrumented_forward
 
-_RETRY = {401, 403, 429, 500, 502, 503, 504}
+from ._circuit_controls import (
+    PLANTED_RULES as PLANTED_RULES,
+    planted_values as planted_values,
+    run_upgraded_sanity_controls as run_upgraded_sanity_controls,
+)
+from ._circuit_refinement import (
+    EDIT_NAMES as EDIT_NAMES,
+    QuarantinedDossier as QuarantinedDossier,
+    RoundFeedback as RoundFeedback,
+    build_circuit_dossier as build_circuit_dossier,
+    build_round_feedback as build_round_feedback,
+    evaluate_candidate_on_calibration as evaluate_candidate_on_calibration,
+    extract_json_payload as extract_json_payload,
+    partition_train_clusters as partition_train_clusters,
+    run_three_round_refinement as run_three_round_refinement,
+    seal_precommitment_manifest as seal_precommitment_manifest,
+    verify_precommitment_manifest as verify_precommitment_manifest,
+)
+from .circuit_intervention import (
+    counterfactual_edits as counterfactual_edits,
+    bidirectional_unit_measurement as bidirectional_unit_measurement,
+    holm_bonferroni as holm_bonferroni,
+    benjamini_hochberg as benjamini_hochberg,
+    benjamini_yekutieli as benjamini_yekutieli,
+    cluster_bootstrap_pvalue as cluster_bootstrap_pvalue,
+    paired_cluster_sign_flip as paired_cluster_sign_flip,
+    tost_equivalence as tost_equivalence,
+    partial_conjunction_pvalue as partial_conjunction_pvalue,
+    adjudicate_committed_circuit as adjudicate_committed_circuit,
+)
+
+PREFERRED_MODELS = (
+    "gpt-6.3-astra",
+    "gemini-4-carbon",
+    "claude-fable-5-2",
+    "claude-opus-5-6",
+    "DeepSeek-V4-Pro-0813",
+    "gemini-4-neon",
+)
 _KEYS = ("LIGHTING_API_KEY", "LIGHTING_API_KEY_ALT")
+
+
+def load_dotenv_defaults(path=None):
+    """Opt-in literal assignments only. Never expand shell expressions or replace existing values."""
+    path = Path(".env" if path is None else path)
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.strip().partition("=")
+        key, value = key.strip(), value.strip()
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key):
+            continue
+        if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
 
 
 def _require(*names):
@@ -29,15 +85,47 @@ def _require(*names):
         raise EnvironmentError("Missing environment variables " + ", ".join(missing))
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
+class _SafeRedirectHandler(HTTPRedirectHandler):
+    """Never send authorization to a different origin or allow an HTTPS downgrade."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urlsplit(req.full_url), urlsplit(newurl)
+        if (
+            code not in (301, 302, 303, 307, 308)
+            or new.scheme != "https"
+            or not new.hostname
+            or new.username is not None
+        ):
+            return None
+        same = (old.scheme, old.hostname, old.port or 443) == (new.scheme, new.hostname, new.port or 443)
+        preserve = code in (307, 308)
+        data = req.data if preserve else None
+        copied = {
+            k: v
+            for k, v in req.header_items()
+            if k.lower() not in ("host", "content-length")
+            and (preserve or k.lower() != "content-type")
+            and (same or k.lower() not in ("authorization", "x-api-key", "cookie"))
+        }
+        # A POST body can itself contain a private prompt. Do not replay it across origins.
+        if not same and data is not None:
+            return None
+        return Request(newurl, data=data, headers=copied, method=req.get_method() if preserve else "GET")
 
 
-def _request(url, headers, payload=None):
+def _request(url, headers, payload=None, *, timeout=180):
     body = None if payload is None else json.dumps(payload, allow_nan=False).encode()
-    req = Request(url, data=body, headers={"Content-Type": "application/json", **headers})
-    with build_opener(_NoRedirect()).open(req, timeout=30) as response:
+    req = Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (compatible; InfoSD-CircuitDiscovery/1.0)",
+            "Accept": "application/json",
+            **headers,
+        },
+    )
+    with build_opener(_SafeRedirectHandler()).open(req, timeout=timeout) as response:
         data = response.read(4_000_001)
     if len(data) > 4_000_000:
         raise ValueError("Oversized service response")
@@ -48,58 +136,156 @@ def _request(url, headers, payload=None):
     return json.loads(data)
 
 
+_TRANSIENT_ERRORS = (URLError, TimeoutError, OSError, HTTPException, json.JSONDecodeError, UnicodeDecodeError)
+
+
+def _model_ids(data):
+    rows = data.get("data")
+    if not isinstance(rows, list):
+        return set()
+    return {r["id"] for r in rows if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"].strip()}
+
+
+def _completion_text(data):
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None
+    choice = choices[0]
+    message = choice.get("message")
+    if not isinstance(message, dict) or message.get("refusal") or choice.get("finish_reason") == "length":
+        return None
+    content = message.get("content")
+    if isinstance(content, list):
+        content = "".join(
+            part["text"]
+            for part in content
+            if isinstance(part, dict)
+            and part.get("type", "text") in ("text", "output_text")
+            and isinstance(part.get("text"), str)
+        )
+    return content if isinstance(content, str) and content.strip() else None
+
+
 class LightingRelayClient:
     def __init__(self, base_url=None, *, backoff=0.25):
         _require(*_KEYS, *(() if base_url else ("LIGHTING_BASE_URL",)))
         self.base = (base_url or os.environ["LIGHTING_BASE_URL"]).rstrip("/").removesuffix("/v1")
         self.backoff = backoff
         self.model = None
+        self.fallback_models = []
+        self._thread = local()
+
+    @property
+    def last_model(self):
+        """The relay client is shared across refinement workers."""
+        return getattr(self._thread, "last_model", None)
 
     def _send(self, path, payload=None):
-        for attempt in range(4):
-            try:
-                key = os.environ[_KEYS[attempt % 2]]
-                return _request(self.base + "/v1/" + path, {"Authorization": "Bearer " + key}, payload)
-            except HTTPError as e:
-                if e.code not in _RETRY:
-                    raise RuntimeError(f"Relay HTTP error {e.code}") from None
-            except (URLError, TimeoutError):
-                pass
-            if attempt < 3:
-                time.sleep(self.backoff * 2**attempt)
-        raise RuntimeError("Relay retries exhausted")
+        for attempt, key in enumerate(_KEYS * (2 if payload is None else 1)):
+            if attempt:
+                time.sleep(self.backoff * 2 ** (attempt - 1))
+            headers = {"Authorization": "Bearer " + os.environ[key]}
+            while True:
+                try:
+                    data = _request(self.base + "/v1/" + path, headers, payload)
+                except HTTPError as exc:
+                    if payload and exc.code in (400, 422) and "temperature" in payload:
+                        payload = {k: v for k, v in payload.items() if k != "temperature"}
+                        continue
+                    if payload and 400 <= exc.code < 500 and exc.code not in (401, 403, 429):
+                        return None
+                    break
+                except _TRANSIENT_ERRORS:
+                    break
+                if not isinstance(data, dict):
+                    break
+                if payload is None:
+                    if ids := _model_ids(data):
+                        return ids
+                elif (answer := _completion_text(data)) is not None:
+                    model = data.get("model")
+                    self._thread.last_model = (
+                        model if isinstance(model, str) and model.strip() else payload["model"]
+                    )
+                    return answer
+                break
+        if payload is None:
+            raise RuntimeError("Relay model probe exhausted")
+        return None
 
-    def probe_models(self):
-        ids = [row["id"] for row in self._send("models")["data"]]
-        if not ids:
-            raise RuntimeError("Empty model list")
-        self.model = min(ids, key=lambda s: (not re.search(r"reason|think|o[134]|r1|gpt-5", s, re.I), s))
+    def _discover_models(self):
+        ids = self._send("models")
+        self.fallback_models = [m for m in PREFERRED_MODELS if m in ids] or sorted(
+            ids, key=lambda s: (not re.search(r"reason|think|o[134]|r1|gpt-5", s, re.I), s)
+        )
+        self.model = self.fallback_models[0]
         return self.model
 
-    def chat_completion(self, messages, *, model=None, temperature=0.0, max_tokens=1024):
-        payload = dict(
-            model=model or self.model or self.probe_models(),
-            temperature=temperature,
-            max_tokens=max_tokens,
-            messages=messages,
-        )
-        return self._send("chat/completions", payload)["choices"][0]["message"]["content"]
+    def probe_models(self):
+        self._discover_models()
+        self.chat_completion([dict(role="user", content="Reply with OK.")])
+        self.model = self._thread.route
+        return self.model
+
+    def chat_completion(self, messages, *, model=None, temperature=0.0, max_tokens=8192):
+        self._thread.last_model = None
+        first = model or self.model or self._discover_models()
+        for candidate in dict.fromkeys([first, *self.fallback_models]):
+            payload = dict(model=candidate, temperature=temperature, max_tokens=max_tokens, messages=messages)
+            answer = self._send("chat/completions", payload)
+            if answer is not None:
+                self._thread.route = candidate
+                return answer
+        raise RuntimeError("Relay retries exhausted")
 
 
 class TavilyS2LiteratureGrounder:
-    def __init__(self, *, tavily_base_url="https://api.tavily.com", s2_base_url="https://api.semanticscholar.org"):
+    def __init__(
+        self,
+        *,
+        tavily_base_url="https://api.tavily.com",
+        s2_base_url="https://api.semanticscholar.org",
+        s2_min_interval=1.25,
+        backoff=1.0,
+    ):
         _require("TAVILY_API_KEY", *([] if os.environ.get("S2_API_KEY") else ["SEMANTIC_SCHOLAR_API_KEY"]))
         self.tavily = tavily_base_url.rstrip("/")
         self.s2 = s2_base_url.rstrip("/")
+        self.s2_min_interval, self.backoff = s2_min_interval, backoff
+        self._next_s2 = 0.0
+        self._lock = Lock()
+
+    def _fetch(self, url, headers, payload=None):
+        for attempt in range(5):
+            if payload is None:
+                with self._lock:
+                    delay = self._next_s2 - time.monotonic()
+                    if delay > 0:
+                        time.sleep(delay)
+                    self._next_s2 = time.monotonic() + self.s2_min_interval
+            try:
+                return _request(url, headers, payload)
+            except HTTPError as exc:
+                if attempt == 4 or (exc.code != 429 and not 500 <= exc.code < 600):
+                    raise RuntimeError(f"Literature service HTTP error {exc.code}") from None
+                hdr = getattr(exc, "headers", None) or {}
+                retry_after = float(hdr.get("Retry-After", 0) or 0)
+            except _TRANSIENT_ERRORS:
+                if attempt == 4:
+                    raise RuntimeError("Literature service retries exhausted") from None
+                retry_after = 0.0
+            time.sleep(max(self.backoff * 2**attempt, retry_after))
 
     def search(self, query, *, limit=5):
-        web = _request(
+        web = self._fetch(
             self.tavily + "/search",
             {"Authorization": "Bearer " + os.environ["TAVILY_API_KEY"]},
             dict(query=query, max_results=limit),
         )
-        params = urlencode(dict(query=query, limit=limit, fields="title,authors,year,url,externalIds"))
-        papers = _request(
+        params = urlencode(
+            dict(query=query, limit=limit, fields="title,authors,year,url,externalIds,abstract")
+        )
+        papers = self._fetch(
             self.s2 + "/graph/v1/paper/search?" + params,
             {"x-api-key": os.environ.get("SEMANTIC_SCHOLAR_API_KEY") or os.environ["S2_API_KEY"]},
         )
@@ -111,10 +297,110 @@ class TavilyS2LiteratureGrounder:
                 year=r.get("year"),
                 authors=r.get("authors"),
                 doi=(r.get("externalIds") or {}).get("DOI"),
+                excerpt=(r.get("abstract") or r.get("content") or "")[:1200],
             )
             for source, rows in (("tavily", web["results"]), ("semantic_scholar", papers["data"]))
             for r in rows[:limit]
         ]
+
+    def search_multi(self, queries, limit=5):
+        groups = []
+        for query in dict.fromkeys(queries):
+            for ref in self.search(query, limit=limit):
+                keys = {
+                    (kind, value)
+                    for kind, value in (
+                        (
+                            "doi",
+                            re.sub(
+                                r"^(?:https?://(?:dx\.)?doi.org/|doi:\s*)",
+                                "",
+                                (ref.get("doi") or "").casefold(),
+                            ),
+                        ),
+                        ("title", re.sub(r"[\W_]+", "", ref["title"].casefold())),
+                        ("url", (ref.get("url") or "").casefold().rstrip("/")),
+                    )
+                    if value
+                }
+                merged = dict(ref)
+                for i in reversed(range(len(groups))):
+                    previous, record = groups[i]
+                    if keys & previous:
+                        keys |= previous
+                        merged.update({k: v for k, v in record.items() if v and not merged.get(k)})
+                        groups.pop(i)
+                groups.append((keys, merged))
+        return [ref for _, ref in groups]
+
+    @staticmethod
+    def classify_circuit_novelty(circuit_summary, citations):
+        return classify_circuit_novelty(circuit_summary, citations)
+
+
+def classify_circuit_novelty(circuit_summary, citations):
+    """Keep quantitative evidence with each result. Only motif overlap determines the lexical triage."""
+    aliases = {
+        "helix": r"helix|helical|hcos|hsin|hmom|hcross|ridge|groove",
+        "strand": r"strand|beta.sheet|scos",
+        "salt bridge": r"salt[ -]?bridge|ion pair|\bsalt\(",
+        "charge": r"charge|electrostatic|dipole|qprod",
+        "hydropathy": r"hydro(?:pathy|phobic)?|amphipathi",
+        "composition": r"composition|frequenc|frac\(|cnt\(",
+        "volume": r"volume|steric|bulkiness|side.chain size",
+        "polarity": r"polar(?:ity)?\b",
+        "turn": r"\bturns?\b|beta.turn",
+        "residue identity": r"\baa\s*\(|(?:amino.acid|residue) (?:identity|specificity|type)",
+        "residue group": r"\bgrp\s*\(|(?:amino.acid|residue) (?:group|class)|physicochemical group",
+        "residue pair": r"\bpair\s*\(|(?:amino.acid|residue) pair|pairwise|dipeptide",
+        "entropy": r"entrop|ent\(|uncertainty|gini|diversity",
+        "variance": r"\bwvar\s*\(|variance|variability",
+        "masking": r"\bnmask\s*\(|\bmask(?:ed|ing|s)?\b",
+        "repeat": r"repeat|\bsame\s*\(|identical residues?",
+        "terminal": r"\btermin(?:al|us|i)|[nc]_ramp|cdist|[nc]cap",
+        "position": r"\b(?:rel)?pos\b|\bposition",
+    }
+
+    def concepts(text):
+        return {name for name, pattern in aliases.items() if re.search(pattern, text, re.I)}
+
+    if isinstance(circuit_summary, str):
+        circuit_summary = dict(predicate_src=circuit_summary)
+    terms = concepts(circuit_summary.get("predicate_src", "") + " " + circuit_summary.get("summary", ""))
+    fields = (
+        "predicate_src",
+        "skill",
+        "fidelity_mean",
+        "p_holm",
+        "compiled_delta_L_F_struct",
+        "compiled_delta_rho",
+        "replicated_seeds",
+    )
+    ranked = []
+    for ref in citations:
+        content = ref["title"] + " " + (ref.get("excerpt") or "")
+        overlap = terms & concepts(content)
+        direct = bool(
+            terms and overlap == terms and re.search(r"protein|peptide|residue|amino acid", content, re.I)
+        )
+        ranked.append((direct, len(overlap), dict(ref, matched_terms=sorted(overlap))))
+    ranked.sort(key=lambda item: item[:2], reverse=True)
+    matches = [ref for hit, _, ref in ranked if hit]
+    return dict(
+        **{key: circuit_summary.get(key) for key in fields},
+        category="echoed_canonical" if matches else "candidate_uncatalogued",
+        matched_citations=matches,
+        closest_citations=[ref for _, _, ref in ranked[:3]],
+        novelty_criteria=dict(
+            required_concepts=sorted(terms),
+            method="All recognized concepts in one protein-related title or excerpt",
+        ),
+        rationale=(
+            "A retrieved reference describes the same set of recognized motifs."
+            if matches
+            else "No retrieved reference met the motif overlap criterion. This is not evidence of priority."
+        ),
+    )
 
 
 _ALLOWED_DOSSIER_KEYS = frozenset(
@@ -271,7 +557,11 @@ def compile_restricted_predicate(expr):
     def build(node):
         if isinstance(node, ast.Name) and node.id in _NAMES:
             return lambda d: d[node.id]
-        if isinstance(node, ast.Constant) and type(node.value) in (int, float, bool) and abs(node.value) <= 1e6:
+        if (
+            isinstance(node, ast.Constant)
+            and type(node.value) in (int, float, bool)
+            and abs(node.value) <= 1e6
+        ):
             return lambda d: node.value
         if (
             isinstance(node, ast.Subscript)
@@ -326,7 +616,9 @@ def compile_restricted_predicate(expr):
 
 
 def hash_hypothesis_commitment(predicate_src, predictions_dict):
-    raw = json.dumps([predicate_src, predictions_dict], sort_keys=True, separators=(",", ":"), allow_nan=False)
+    raw = json.dumps(
+        [predicate_src, predictions_dict], sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
@@ -387,9 +679,13 @@ def _performance(actual, pred):
     if p > 0.30:
         var = float(actual.var())
         return dict(prevalence=p, r2=1 - float(((actual - pred) ** 2).mean()) / var if var else None)
-    tp, tn, fp, fn = (float(v.sum()) for v in (truth & guess, ~truth & ~guess, ~truth & guess, truth & ~guess))
+    tp, tn, fp, fn = (
+        float(v.sum()) for v in (truth & guess, ~truth & ~guess, ~truth & guess, truth & ~guess)
+    )
     den = np.sqrt((tp + fp) * (tp + fn) * (tn + fp) * (tn + fn))
-    return dict(prevalence=p, f1=2 * tp / max(1, 2 * tp + fp + fn), mcc=(tp * tn - fp * fn) / den if den else 0.0)
+    return dict(
+        prevalence=p, f1=2 * tp / max(1, 2 * tp + fp + fn), mcc=(tp * tn - fp * fn) / den if den else 0.0
+    )
 
 
 def evaluate_hypothesis_predicate(
@@ -569,11 +865,15 @@ def run_pipeline_sanity_controls(*, seed=0, proposals=None):
     if recovery < 0.8 or false_accept > 0:
         raise RuntimeError("Circuit discovery failed sanity controls")
     return dict(
-        planted_recovery_rate=float(recovery), random_false_accept_rate=float(false_accept), n_rules=len(rules)
+        planted_recovery_rate=float(recovery),
+        random_false_accept_rate=float(false_accept),
+        n_rules=len(rules),
     )
 
 
-def run_automated_circuit_discovery(dossiers, heldout, *, ground=False, base_url=None, client=None, grounder=None):
+def run_automated_circuit_discovery(
+    dossiers, heldout, *, ground=False, base_url=None, client=None, grounder=None
+):
     """heldout maps each circuit key to judge arguments sourced independently from the prompt."""
     if client is None:
         required = [*_KEYS]
@@ -606,7 +906,7 @@ def run_automated_circuit_discovery(dossiers, heldout, *, ground=False, base_url
             dict(role="system", content=instruction),
             dict(role="user", content=json.dumps(safe, allow_nan=False)),
         ]
-        proposal = json.loads(client.chat_completion(messages))
+        proposal = extract_json_payload(client.chat_completion(messages))
         src, pred = proposal["predicate"], proposal["predictions"]
         if (
             not isinstance(src, str)

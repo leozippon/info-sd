@@ -441,12 +441,17 @@ class Backbone(nn.Module):
             self.struct_head = nn.Linear(d, 20, bias=False)
 
     def set_base_prior(self, prior):
-        """Attach a frozen, causal protein prior without changing the learned parameter count."""
+        """Attach an objective-matched frozen AA20 prior."""
         if prior is not None:
-            if self.config.objective != "ar" or self.config.vocab_size != VOCAB_SIZE:
-                raise ValueError("A base prior requires an AR model over the protein alphabet")
+            from .explicit_priors import canonical_prior_kind
+
+            if self.config.vocab_size != VOCAB_SIZE:
+                raise ValueError("A base prior requires the protein alphabet")
             if any(True for _ in prior.parameters()):
                 raise ValueError("A base prior must have zero parameters")
+            if (canonical_prior_kind(prior.meta.get("kind", "")) != "unigram"
+                    and prior.meta.get("objective", "ar") != self.config.objective):
+                raise ValueError("Prior objective mismatch between AR model and MLM model")
             prior.to(self.tok_emb.weight.device)
         self.base_prior = prior
 

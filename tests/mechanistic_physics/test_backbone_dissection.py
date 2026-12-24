@@ -216,7 +216,55 @@ def test_relp_quadrant_sign_gauge_invariance(data):
         ff.w_down.weight *= -1.0
     r1 = b.bit_rooted_relp_attribution(m1, data)
     r2 = b.bit_rooted_relp_attribution(m2, data)
-    torch.testing.assert_close(r1["neuron_quadrant_relp_bits"], r2["neuron_quadrant_relp_bits"], atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(
+        r1["neuron_quadrant_relp_bits"], r2["neuron_quadrant_relp_bits"], atol=1e-6, rtol=1e-5
+    )
     torch.testing.assert_close(
         r1["neuron_quadrant_direct_bits"], r2["neuron_quadrant_direct_bits"], atol=1e-6, rtol=1e-5
     )
+
+
+@pytest.mark.parametrize("objective", ["ar", "mlm_15"])
+def test_head_specific_lag_and_frozen_gain(data, objective):
+    m = model("p0646k", objective)
+    ids = torch.tensor([[21, 3, 4, 5, 6]])
+    clean = b.instrumented_forward(m, ids, fp64_rms=True)
+
+    def trace(spec):
+        return b.instrumented_forward(m, ids, fp64_rms=True, residue_distance=True, lag_band_mask=spec)
+
+    masked = trace({(0, 1): (1, 1)})
+    assert masked.logits.equal(trace({0: {1: (1, 1)}}).logits)
+    attn = masked.layers[0].attn_weights[0]
+    assert attn[0].equal(clean.layers[0].attn_weights[0, 0])
+    if objective == "ar":
+        assert (attn[1, :, 0] > 0).all()
+        assert not attn[1].diagonal()[1:].any()
+        assert not trace({(0, 1): "drop_bos"}).layers[0].attn_weights[:, 1, :, 0].any()
+    else:
+        assert not attn[1].diagonal(1).any()
+        assert (attn[1].diagonal() > 0).all()
+    with pytest.raises(ValueError):
+        trace({(0, 9): (1, 1)})
+    gain = b.instrumented_earlier_layer_gain_ablation(m, data, 0, [0, 7])
+    expected = b._evaluate(m, data, 1, None, fp64_rms=True, neuron_ablate={0: [7]}) - b._evaluate(
+        m, data, 1, None, fp64_rms=True
+    )
+    assert gain["dL_total"][1].item() == pytest.approx(expected, abs=1e-12)
+    assert gain["dL_downstream_rms_mediated"].abs().max() > 0
+    torch.testing.assert_close(gain["dL_total"], gain["dL_downstream_rms_mediated"] + gain["dL_frozen_rms"])
+    with pytest.raises(ValueError):
+        b.instrumented_earlier_layer_gain_ablation(m, data, 2, [1])
+
+
+def test_component_resampling_and_missing_labels():
+    from src.infosd.mechanistic_physics._benchmark import component_summary, _components
+
+    summary = component_summary([2.0, 2.0, 4.0, 6.0], ["a", "a", "b", "c"])
+    assert summary["exact"] and summary["p_sign_flip"] == 1 / 8
+    assert summary["component_balanced_mean"] == 4
+    assert summary["leave_largest_out_mean"] == 5
+    assert summary["largest_component"] == 2
+    domains = [dict(wt_name="small", wildtype="AAA"), dict(wt_name="other", wildtype="CCC")]
+    assert _components(domains, {}) is None
+    assert _components(domains, {"AAA": "c", "CCC": "d"}) == ["c", "d"]

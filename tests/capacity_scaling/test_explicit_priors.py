@@ -108,8 +108,13 @@ def test_sealed_prior_and_sequence_boundaries(tmp_path, fit):
     x, y, base = cache_split_logits(model, train, "ar")
     assert x.shape == base.shape
     assert F.cross_entropy(base, y).item() / LN2 == pytest.approx(expected_nll.item())
-    with pytest.raises(ValueError, match="AR model"):
-        build_backbone("dense_transformer", "p0056k").set_base_prior(prior)
+    mlm = build_backbone("dense_transformer", "p0056k")
+    if fit == fit_unigram_prior:
+        mlm.set_base_prior(prior)
+        assert mlm.base_prior is prior
+    else:
+        with pytest.raises(ValueError, match="AR model"):
+            mlm.set_base_prior(prior)
     with pytest.raises(ValueError, match="checksum"):
         load_frozen_base_prior(path, expected_sha256="incorrect")
     path.write_bytes(b"tampered")
